@@ -95,17 +95,37 @@ let lastInjectionSnapshot = null;
 // 重roll / 继续时复用上一次检索：同一聊天、同一条用户消息、同一组检索设置就不再翻一遍书。
 let lastRetrievalCache = null;
 
+function isIgnoredSyntheticMessage(m) {
+    return Boolean(m?._qrf_plot_pending_placeholder || m?.extra?.auto_rewrite_temporary);
+}
+
+function filterEffectiveMessages(msgs) {
+    return Array.isArray(msgs) ? msgs.filter((m) => m && !isIgnoredSyntheticMessage(m)) : [];
+}
+
+function isAutoRewriteTurn(ctx, chat) {
+    const hasMarker = (arr) => Array.isArray(arr) && arr.some((m) =>
+        m?.extra?.auto_rewrite_inplace
+        || m?.extra?.auto_rewrite_temporary
+        || (Array.isArray(m?.swipe_info) && m.swipe_info.some((s) => s?.extra?.auto_rewrite_inplace))
+    );
+    return hasMarker(ctx?.chat) || hasMarker(chat);
+}
+
 function retrievalCacheKey(cfg, ctx, msgs) {
+    const effective = filterEffectiveMessages(msgs);
     let idx = -1;
-    for (let i = (msgs || []).length - 1; i >= 0; i--) {
-        const m = msgs[i];
+    for (let i = effective.length - 1; i >= 0; i--) {
+        const m = effective[i];
         if (m && m.is_user && !m.is_system && m.mes) { idx = i; break; }
     }
     if (idx < 0) return '';
+    const cleanedMes = cleanMessage(effective[idx].mes);
+    if (!cleanedMes) return '';
     return JSON.stringify([
         ctx?.chatId ?? '',
         idx,
-        String(msgs[idx].mes),
+        cleanedMes,
         (cfg.corpus || serverDefaultCorpus || '').trim(),
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
@@ -282,10 +302,10 @@ function getSettings() {
 function cleanMessage(mes) {
     if (!mes) return '';
     let s = String(mes);
-    const taggedUser = s.match(/<本轮用户输入\b[^>]*>([\s\S]*?)<\/本轮用户输入>/i);
+    const taggedUser = s.match(/<本轮用户输入(?:\s[^>]*)?>([\s\S]*?)<\/本轮用户输入>/i);
     if (taggedUser) s = taggedUser[1];
     s = s
-        .replace(/<(thinking|think|thought|inner_thought|inner_voice|心里话|内心独白|内心|details|recall|supplement|bbi_image|tableEdit)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+        .replace(/<(thinking|think|thought|inner_thought|inner_voice|心里话|内心独白|内心|details|recall|supplement|plot|bbi_image|tableEdit)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi, '')
         .replace(/<([a-z0-9_]+_source_reference)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
         .replace(/```html[\s\S]*?```/gi, '')
         .replace(/<[^>]+>/g, '');
@@ -326,8 +346,8 @@ function extractSessionRecall(mes) {
 
 function collectRecentChat(chat, maxTurns) {
     const turns = Math.max(1, Number(maxTurns) || 5);
-    return (chat || [])
-        .filter(m => m && !m.is_system && m.mes && !String(m.mes).startsWith('[Pi 工作流]'))
+    return filterEffectiveMessages(chat)
+        .filter(m => !m.is_system && m.mes && !String(m.mes).startsWith('[Pi 工作流]'))
         .slice(-(turns * 2))
         .map(m => {
             const t = cleanMessage(m.mes);
@@ -837,6 +857,14 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
             outlines: [],
         };
         renderLastPreview(cfg);
+        lastRetrievalCache = cacheKey ? {
+            key: cacheKey,
+            chatId: chatIdAtStart,
+            promptText: '',
+            skip: true,
+            snapshot: lastInjectionSnapshot,
+            pendingPlotReuse: false,
+        } : null;
         console.debug(`[LoreCodex] skipped (${data.took_ms}ms): ${data.reason || 'no hit'}`);
         clear();
         return;
@@ -898,7 +926,14 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
         prompt_chars: promptText.length,
     };
     renderLastPreview(cfg);
-    lastRetrievalCache = cacheKey ? { key: cacheKey, promptText, snapshot: lastInjectionSnapshot } : null;
+    lastRetrievalCache = cacheKey ? {
+        key: cacheKey,
+        chatId: chatIdAtStart,
+        promptText,
+        skip: false,
+        snapshot: lastInjectionSnapshot,
+        pendingPlotReuse: false,
+    } : null;
 
     console.log(`[LoreCodex] Injected [${data.corpus_id}] ${scenes.length} scenes, ${outlines.length} outlines (${data.took_ms}ms, turns=${data.turns})`, data.trace);
     setExtensionPrompt(PROMPT_TAG, promptText, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
@@ -916,12 +951,22 @@ function clearInjection(cfg) {
     setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, normalizeDepth(cfg?.depth), false, extension_prompt_roles.SYSTEM);
 }
 
+function applyCachedRetrieval(cfg, cached, clear) {
+    lastInjectionSnapshot = { ...cached.snapshot, reused: true };
+    renderLastPreview(cfg);
+    if (cached.skip || !cached.promptText) {
+        clear();
+    } else {
+        setExtensionPrompt(PROMPT_TAG, cached.promptText, extension_prompt_types.IN_CHAT, normalizeDepth(cfg.depth), false, extension_prompt_roles.SYSTEM);
+    }
+}
+
 /**
  * 只用字面内容构造检索输入：最后一条用户消息（清理后）。
  * @returns {{ query: string, onDemand: string, sessionRecall: string[] }}
  */
 function buildRetrievalInput(chat) {
-    const lastUserMsg = (chat || []).filter(m => m && m.is_user && !m.is_system && m.mes).slice(-1)[0];
+    const lastUserMsg = filterEffectiveMessages(chat).filter(m => m.is_user && !m.is_system && m.mes).slice(-1)[0];
     const rawQ = lastUserMsg ? cleanMessage(lastUserMsg.mes) : '';
     const query = rawQ.length <= 3500 ? rawQ : (rawQ.slice(0, 1200) + '\n…\n' + rawQ.slice(-2300));
     const onDemand = query && USER_QUOTE_RE.test(query) ? query : '';
@@ -929,44 +974,141 @@ function buildRetrievalInput(chat) {
     return { query, onDemand, sessionRecall };
 }
 
+function buildPrePlotMessages(ctx, userMessage, hasExistingUserMessage = false) {
+    const base = filterEffectiveMessages(ctx?.chat);
+    const rawInput = String(userMessage ?? '');
+    const cleanedInput = cleanMessage(rawInput);
+    if (!cleanedInput) return base;
+    if (hasExistingUserMessage && base.length > 0) {
+        const last = base[base.length - 1];
+        if (last?.is_user && !last.is_system && cleanMessage(last.mes) === cleanedInput) {
+            return base;
+        }
+    }
+    return [
+        ...base,
+        {
+            is_user: true,
+            is_system: false,
+            name: ctx?.name1 || '',
+            mes: rawInput,
+        },
+    ];
+}
+
 let loreRagRunning = false;
 let activeRetrievalAbort = null;
 const RETRIEVAL_TIMEOUT_MS = 90000;
-async function runLoreRetrieval(chat) {
+async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = false } = {}) {
     const cfg = getSettings();
-    if (!cfg.enabled) { clearInjection(cfg); return; }
+    if (!cfg.enabled) {
+        clearInjection(cfg);
+        return { ok: true, skip: true, promptText: '', snapshot: null };
+    }
     if (loreRagRunning) {
         // Abort stale in-flight retrieval instead of silently dropping the new turn.
         if (activeRetrievalAbort) {
             try { activeRetrievalAbort.abort(); } catch (_) {}
         }
         clearInjection(cfg);
-        return;
+        return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
     }
     loreRagRunning = true;
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     activeRetrievalAbort = ctrl;
     const timeoutId = ctrl ? setTimeout(() => ctrl.abort(), RETRIEVAL_TIMEOUT_MS) : null;
+    let onExternalAbort = null;
+    if (ctrl && externalSignal) {
+        if (externalSignal.aborted) ctrl.abort();
+        else if (typeof externalSignal.addEventListener === 'function') {
+            onExternalAbort = () => { try { ctrl.abort(); } catch (_) {} };
+            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+    }
     const clear = () => clearInjection(cfg);
     try {
         const ctx = getContext();
         const chatIdAtStart = ctx?.chatId ?? '';
+        if (!forPrePlot && isAutoRewriteTurn(ctx, chat)) {
+            if (lastRetrievalCache && lastRetrievalCache.chatId === chatIdAtStart) {
+                lastRetrievalCache.pendingPlotReuse = false;
+                applyCachedRetrieval(cfg, lastRetrievalCache, clear);
+                console.log('[LoreCodex] Reused current turn retrieval during Auto-Rewrite');
+                return {
+                    ok: true,
+                    reused: true,
+                    skip: Boolean(lastRetrievalCache.skip),
+                    promptText: lastRetrievalCache.promptText || '',
+                    snapshot: lastInjectionSnapshot,
+                };
+            }
+            console.log('[LoreCodex] Skipped duplicate search during Auto-Rewrite');
+            return { ok: true, reused: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        }
         // 读原始聊天记录：interceptor 传入的 chat 已套用仅作用于提示词的正则并拼入附件，内容和用户原话不一定一致。
-        const msgs = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
+        const msgs = forPrePlot
+            ? (Array.isArray(chat) ? chat : [])
+            : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []));
         const { query, onDemand, sessionRecall } = buildRetrievalInput(msgs);
-        if (!query) { clear(); return; }
+        if (!query) {
+            if (!forPrePlot && lastRetrievalCache?.pendingPlotReuse && lastRetrievalCache.chatId === chatIdAtStart) {
+                lastRetrievalCache.pendingPlotReuse = false;
+                applyCachedRetrieval(cfg, lastRetrievalCache, clear);
+                console.log('[LoreCodex] Reused pre-plot retrieval for injected generation');
+                return {
+                    ok: true,
+                    reused: true,
+                    skip: Boolean(lastRetrievalCache.skip),
+                    promptText: lastRetrievalCache.promptText || '',
+                    snapshot: lastInjectionSnapshot,
+                };
+            }
+            clear();
+            return { ok: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        }
         const cacheKey = retrievalCacheKey(cfg, ctx, msgs);
-        if (cfg.reuseOnReroll !== false && cacheKey && lastRetrievalCache?.key === cacheKey) {
-            // 用户消息没变（重roll、继续、删掉回复后重发）：沿用上次注入，不再调用旁路模型。
-            lastInjectionSnapshot = { ...lastRetrievalCache.snapshot, reused: true };
-            renderLastPreview(cfg);
-            setExtensionPrompt(PROMPT_TAG, lastRetrievalCache.promptText, extension_prompt_types.IN_CHAT, normalizeDepth(cfg.depth), false, extension_prompt_roles.SYSTEM);
-            console.log('[LoreCodex] Reused the previous retrieval (same user message)');
-            return;
+        const fallbackCoreKey = (!forPrePlot && Array.isArray(chat) && chat !== msgs)
+            ? retrievalCacheKey(cfg, ctx, chat)
+            : '';
+        const matchedPrePlot = Boolean(
+            !forPrePlot
+            && lastRetrievalCache?.pendingPlotReuse
+            && lastRetrievalCache.chatId === chatIdAtStart
+            && (
+                (cacheKey && lastRetrievalCache.key === cacheKey)
+                || (fallbackCoreKey && lastRetrievalCache.key === fallbackCoreKey)
+                || (lastRetrievalCache.cleanQuery && query === lastRetrievalCache.cleanQuery)
+            )
+        );
+        if (matchedPrePlot || (cfg.reuseOnReroll !== false && cacheKey && lastRetrievalCache?.key === cacheKey)) {
+            // 推进前已检索或用户消息没变（重roll、继续、删掉回复后重发）：沿用上次结果，不再调用旁路模型。
+            lastRetrievalCache.pendingPlotReuse = Boolean(forPrePlot);
+            applyCachedRetrieval(cfg, lastRetrievalCache, clear);
+            console.log(matchedPrePlot
+                ? '[LoreCodex] Reused pre-plot retrieval for main generation'
+                : '[LoreCodex] Reused the previous retrieval (same user message)');
+            return {
+                ok: true,
+                reused: true,
+                skip: Boolean(lastRetrievalCache.skip),
+                promptText: lastRetrievalCache.promptText || '',
+                snapshot: lastInjectionSnapshot,
+            };
         }
         lastRetrievalCache = null;
         startRetrievalProgress(cfg);
         await runTreeRetrieval(cfg, ctx, msgs, { query, onDemand, sessionRecall, clear, cacheKey, signal: ctrl?.signal || null, chatIdAtStart });
+        if (lastRetrievalCache) {
+            lastRetrievalCache.cleanQuery = query;
+            if (forPrePlot) lastRetrievalCache.pendingPlotReuse = true;
+        }
+        return {
+            ok: !ctrl?.signal?.aborted,
+            reused: false,
+            skip: Boolean(lastRetrievalCache ? lastRetrievalCache.skip : true),
+            promptText: lastRetrievalCache?.promptText || '',
+            snapshot: lastInjectionSnapshot,
+        };
     } catch (err) {
         console.warn('[LoreCodex] retrieval failed:', err);
         lastRetrievalCache = null;
@@ -985,8 +1127,12 @@ async function runLoreRetrieval(chat) {
             outlines: [],
         };
         renderLastPreview(cfg);
+        return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
     } finally {
         if (timeoutId) clearTimeout(timeoutId);
+        if (onExternalAbort && externalSignal && typeof externalSignal.removeEventListener === 'function') {
+            externalSignal.removeEventListener('abort', onExternalAbort);
+        }
         if (activeRetrievalAbort === ctrl) activeRetrievalAbort = null;
         stopRetrievalProgress();
         loreRagRunning = false;
@@ -998,6 +1144,31 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
     if (type === 'quiet') return;
     try { await runLoreRetrieval(chat); }
     catch (e) { console.warn('[LoreCodex]', e); }
+};
+// 供数据库剧情推进等前置规划插件在改写用户输入前提前检索原作走向，并在紧随其后的正式生成中零重复复用。
+globalThis.LoreCodexAPI = {
+    async retrieveBeforePlot({ userMessage = '', hasExistingUserMessage = false, signal = null } = {}) {
+        try {
+            const ctx = getContext();
+            const msgs = buildPrePlotMessages(ctx, userMessage, Boolean(hasExistingUserMessage));
+            return await runLoreRetrieval(msgs, { externalSignal: signal || null, forPrePlot: true });
+        } catch (e) {
+            console.warn('[LoreCodex] pre-plot retrieval failed:', e);
+            return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        }
+    },
+    clearPrePlotLease() {
+        if (lastRetrievalCache) lastRetrievalCache.pendingPlotReuse = false;
+    },
+    getLastRetrieval() {
+        if (!lastRetrievalCache) return null;
+        return {
+            chatId: lastRetrievalCache.chatId || '',
+            skip: Boolean(lastRetrievalCache.skip),
+            promptText: lastRetrievalCache.promptText || '',
+            snapshot: lastInjectionSnapshot,
+        };
+    },
 };
 // 仅供离线测试（scripts/verify_st_extension.mjs）在不挂载设置面板时加载书库。
 globalThis.__loreCodexTestHooks = { refreshCorpora: () => fetchCorporaAndHealth(getSettings()) };

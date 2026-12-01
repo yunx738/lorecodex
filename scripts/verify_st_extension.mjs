@@ -333,11 +333,97 @@ export async function testStExtension() {
       assert.strictEqual(lc.payloads.length, 1, 'a failed retrieval must not be cached');
     }
 
-    console.log('  PASS: interceptor retrieval uses literal user text only; stale injections cleared; quiet/depth handled; progress chip shown/removed; reroll reuses the last retrieval');
+    // 10) Pre-plot retrieval (LoreCodexAPI.retrieveBeforePlot) + ACU plot wrapper reuse:
+    //     searches BEFORE plot advancement so plot tasks receive <lore_source_reference>, then reuses 0-cost on main Generate.
+    {
+      assert.strictEqual(typeof globalThis.LoreCodexAPI?.retrieveBeforePlot, 'function', 'LoreCodexAPI.retrieveBeforePlot must be exposed');
+      lc.context.chatId = 'chat-plot-1';
+      lc.context.chat = [aiMsg('开场白：钟表行的门半掩着。')];
+      lc.prompts.length = 0;
+      lc.payloads.length = 0;
+
+      // Even with reuseOnReroll=false, the main generation of the SAME turn must reuse its pre-plot retrieval once.
+      settings.reuseOnReroll = false;
+      const preRes = await globalThis.LoreCodexAPI.retrieveBeforePlot({
+        userMessage: '推门进入老钟表行寻找线索',
+        hasExistingUserMessage: false,
+      });
+      assert.strictEqual(lc.payloads.length, 1, 'pre-plot runs exactly one tree search');
+      assert.strictEqual(lc.payloads[0].query, '推门进入老钟表行寻找线索', 'pre-plot searches literal user input');
+      assert.strictEqual(preRes.ok, true);
+      assert.strictEqual(preRes.skip, false);
+      assert(preRes.promptText.includes('<lore_source_reference>') && preRes.promptText.includes('苏璃：信号又来了。'), 'pre-plot returns formatted canon reference for plot tasks');
+
+      // Now ACU wraps user input with <本轮用户输入> + <recall> + <plot> and SillyTavern pushes it into chat[1]:
+      const wrappedUser = userMsg(
+        '以下是用户的本轮输入：\n<本轮用户输入>\n推门进入老钟表行寻找线索\n</本轮用户输入>\n\n' +
+        '<recall>\n# 记忆召回\nAM0001(进入钟表行)\n</recall>\n\n<plot>\n推进至苏璃暗号接头\n</plot>',
+      );
+      await run([lc.context.chat[0], wrappedUser], 'normal');
+      assert.strictEqual(lc.payloads.length, 0, 'main generation after plot advancement must reuse pre-plot retrieval without searching again');
+      assert(lc.prompts.filter((x) => x.text).pop()?.text.includes('苏璃：信号又来了。'), 'main generation keeps canon injection');
+      settings.reuseOnReroll = true;
+    }
+
+    // 11) SillyTavern-Auto-Rewrite deduplication (both in-place swipe and temporary feedback message, for both hit and skip):
+    {
+      lc.context.chatId = 'chat-rewrite-1';
+      const uHit = userMsg('询问塔顶暗号');
+      await run([uHit], 'normal');
+      assert.strictEqual(lc.payloads.length, 1, 'round 1 searches once');
+      const round1Prompt = lc.prompts.filter((x) => x.text).pop()?.text;
+      assert(round1Prompt && round1Prompt.includes('苏璃：信号又来了。'));
+
+      // Even if user disabled reuseOnReroll, Auto-Rewrite must NEVER trigger a duplicate search.
+      settings.reuseOnReroll = false;
+
+      // 11a) In-place rewrite (extra.auto_rewrite_inplace on target assistant message):
+      await run([
+        uHit,
+        { ...aiMsg('初稿字数不足'), extra: { auto_rewrite_inplace: { id: 'rw_1', round: 1 } } },
+      ], 'swipe');
+      assert.strictEqual(lc.payloads.length, 0, 'Auto-Rewrite in-place swipe must not search again');
+      assert.strictEqual(lc.prompts.filter((x) => x.text).pop()?.text, round1Prompt, 'Auto-Rewrite in-place preserves round 1 canon injection');
+
+      // 11b) Non-inplace fallback rewrite (temporary user feedback message with extra.auto_rewrite_temporary):
+      await run([
+        uHit,
+        aiMsg('初稿字数不足'),
+        {
+          ...userMsg('上一轮正文我不太满意，请重新认真写一遍，把字数补足。'),
+          extra: { auto_rewrite_temporary: { id: 'rw_2', sourceIndex: 1 } },
+        },
+      ], 'normal');
+      assert.strictEqual(lc.payloads.length, 0, 'Auto-Rewrite fallback feedback turn must not search the rewrite instruction');
+      assert.strictEqual(lc.prompts.filter((x) => x.text).pop()?.text, round1Prompt, 'Auto-Rewrite fallback preserves round 1 canon injection');
+
+      // 11c) Round 1 returned skip:true (no canon hit) -> Auto-Rewrite must ALSO reuse the skip and not search again:
+      const okResult = lc.searchResult;
+      lc.searchResult = () => ({ corpus_id: 'demo', skip: true, reason: 'no hit', scenes: [], outlines: [], took_ms: 1, turns: 1 });
+      try {
+        const uSkip = userMsg('随口打个招呼');
+        await run([uSkip], 'normal');
+        assert.strictEqual(lc.payloads.length, 1, 'round 1 no-hit searches once');
+        assert(lc.prompts.every((x) => x.text === ''), 'round 1 no-hit clears injection');
+
+        await run([
+          uSkip,
+          { ...aiMsg('你好呀'), extra: { auto_rewrite_inplace: { id: 'rw_3', round: 1 } } },
+        ], 'swipe');
+        assert.strictEqual(lc.payloads.length, 0, 'Auto-Rewrite after a skipped retrieval must not search a second time');
+        assert(lc.prompts.every((x) => x.text === ''), 'Auto-Rewrite after a skipped retrieval keeps injection cleared');
+      } finally {
+        lc.searchResult = okResult;
+        settings.reuseOnReroll = true;
+      }
+    }
+
+    console.log('  PASS: interceptor retrieval uses literal user text only; stale injections cleared; quiet/depth handled; progress chip shown/removed; reroll, pre-plot & Auto-Rewrite reuse verified');
   } finally {
     fs.rmSync(stRoot, { recursive: true, force: true });
     delete globalThis.__lc;
     delete globalThis.__loreCodexTestHooks;
+    delete globalThis.LoreCodexAPI;
     delete globalThis.loreCodexGenerateInterceptor;
   }
 }
