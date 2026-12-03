@@ -65,12 +65,14 @@ const defaultSettings = {
     chatBase: '',
     chatKey: '',
     chatModel: '',
-    embedBase: '',
-    embedKey: '',
-    embedModel: '',
     rerankBase: '',
     rerankKey: '',
     rerankModel: '',
+    decisionKeys: '',
+    decisionBase: '',
+    decisionModel: 'gemini-decision-1',
+    fastEngine: 'auto',
+    customRetrievalPrompt: '',
     maxTokens: '',
     temperature: '',
     reasoningEffort: '',
@@ -131,10 +133,11 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
         cfg.chatModel || '',
-        cfg.embedModel || '',
-        cfg.embedBase || '',
         cfg.rerankModel || '',
         cfg.rerankBase || '',
+        cfg.fastEngine || 'auto',
+        cfg.decisionModel || '',
+        cfg.customRetrievalPrompt || '',
         normalizeMaxOrder(cfg.maxOrder),
         normalizeMaxScenes(cfg.maxScenes),
         normalizeMaxTurns(cfg.maxTurns),
@@ -366,12 +369,14 @@ function buildApiConfig(cfg) {
     if (cfg.chatBase) out.chatBase = cfg.chatBase.trim();
     if (cfg.chatKey) out.chatKey = cfg.chatKey.trim();
     if (cfg.chatModel) out.chatModel = cfg.chatModel.trim();
-    if (cfg.embedBase) out.embedBase = cfg.embedBase.trim();
-    if (cfg.embedKey) out.embedKey = cfg.embedKey.trim();
-    if (cfg.embedModel) out.embedModel = cfg.embedModel.trim();
     if (cfg.rerankBase) out.rerankBase = cfg.rerankBase.trim();
     if (cfg.rerankKey) out.rerankKey = cfg.rerankKey.trim();
     if (cfg.rerankModel) out.rerankModel = cfg.rerankModel.trim();
+    if (cfg.decisionKeys) out.decisionKeys = cfg.decisionKeys.trim();
+    if (cfg.decisionBase) out.decisionBase = cfg.decisionBase.trim();
+    if (cfg.decisionModel) out.decisionModel = cfg.decisionModel.trim();
+    if (cfg.fastEngine) out.fastEngine = cfg.fastEngine.trim();
+    if (cfg.customRetrievalPrompt) out.customRetrievalPrompt = cfg.customRetrievalPrompt.trim();
     out.retrievalMode = cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
     const mt = Number(cfg.maxTokens);
     if (Number.isFinite(mt) && mt > 0) out.maxTokens = Math.floor(mt);
@@ -458,12 +463,14 @@ function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' } = {}
             chatBase: cfg.chatBase || '',
             chatKey: cfg.chatKey || '',
             chatModel: cfg.chatModel || 'deepseek-chat',
-            embedBase: cfg.embedBase || '',
-            embedKey: cfg.embedKey || '',
-            embedModel: cfg.embedModel || '',
             rerankBase: cfg.rerankBase || '',
             rerankKey: cfg.rerankKey || '',
             rerankModel: cfg.rerankModel || '',
+            decisionKeys: cfg.decisionKeys || '',
+            decisionBase: cfg.decisionBase || '',
+            decisionModel: cfg.decisionModel || 'gemini-decision-1',
+            fastEngine: cfg.fastEngine || 'auto',
+            customRetrievalPrompt: cfg.customRetrievalPrompt || '',
             retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
             maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
             temperature: optionalTempOrNull(cfg.temperature),
@@ -1197,12 +1204,14 @@ jQuery(async () => {
             localMode: Boolean(cfg.localMode),
             storageMode: normalizeStorageMode(cfg.storageMode),
             retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
-            embedBase: cfg.embedBase || '',
-            embedKey: cfg.embedKey ? '***' : '',
-            embedModel: cfg.embedModel || '',
             rerankBase: cfg.rerankBase || '',
             rerankKey: cfg.rerankKey ? '***' : '',
             rerankModel: cfg.rerankModel || '',
+            decisionKeys: cfg.decisionKeys ? '***' : '',
+            decisionBase: cfg.decisionBase || '',
+            decisionModel: cfg.decisionModel || 'gemini-decision-1',
+            fastEngine: cfg.fastEngine || 'auto',
+            customRetrievalPrompt: cfg.customRetrievalPrompt || '',
             ragServer: cfg.ragServer || 'http://127.0.0.1:5240',
             corpus: cfg.corpus || '',
             maxOrder: normalizeMaxOrder(cfg.maxOrder),
@@ -1525,13 +1534,6 @@ jQuery(async () => {
                     cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
                     cfg.llmStream = localCfg.llmStream !== false;
                     if (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent') cfg.retrievalMode = localCfg.retrievalMode;
-                    if (localCfg.embedBase !== undefined) cfg.embedBase = String(localCfg.embedBase || '').trim();
-                    if (localCfg.embedKey !== undefined) {
-                        const ek = String(localCfg.embedKey || '').trim();
-                        if (!ek) cfg.embedKey = '';
-                        else if (!/^\*+$/.test(ek)) cfg.embedKey = ek;
-                    }
-                    if (localCfg.embedModel !== undefined) cfg.embedModel = String(localCfg.embedModel || '').trim();
                     if (localCfg.rerankBase !== undefined) cfg.rerankBase = String(localCfg.rerankBase || '').trim();
                     if (localCfg.rerankKey !== undefined) {
                         const rk = String(localCfg.rerankKey || '').trim();
@@ -1539,6 +1541,15 @@ jQuery(async () => {
                         else if (!/^\*+$/.test(rk)) cfg.rerankKey = rk;
                     }
                     if (localCfg.rerankModel !== undefined) cfg.rerankModel = String(localCfg.rerankModel || '').trim();
+                    if (localCfg.decisionKeys !== undefined) {
+                        const dk = String(localCfg.decisionKeys || '').trim();
+                        if (!dk) cfg.decisionKeys = '';
+                        else if (!/^\*+$/.test(dk)) cfg.decisionKeys = dk;
+                    }
+                    if (localCfg.decisionBase !== undefined) cfg.decisionBase = String(localCfg.decisionBase || '').trim();
+                    if (localCfg.decisionModel !== undefined) cfg.decisionModel = String(localCfg.decisionModel || '').trim() || 'gemini-decision-1';
+                    if (localCfg.fastEngine !== undefined) cfg.fastEngine = String(localCfg.fastEngine || 'auto').trim();
+                    if (localCfg.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(localCfg.customRetrievalPrompt || '').trim();
                 } else {
                     if ((cfg.maxTokens === '' || cfg.maxTokens === undefined || cfg.maxTokens === null) && Number(localCfg.maxTokens) > 0) {
                         cfg.maxTokens = Number(localCfg.maxTokens);
@@ -1552,9 +1563,6 @@ jQuery(async () => {
                     if (!cfg.retrievalMode && (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent')) {
                         cfg.retrievalMode = localCfg.retrievalMode;
                     }
-                    if (!cfg.embedBase && localCfg.embedBase) cfg.embedBase = String(localCfg.embedBase).trim();
-                    if (!cfg.embedKey && localCfg.embedKey && !/^\*+$/.test(localCfg.embedKey)) cfg.embedKey = String(localCfg.embedKey).trim();
-                    if (!cfg.embedModel && localCfg.embedModel) cfg.embedModel = String(localCfg.embedModel).trim();
                     if (!cfg.rerankBase && localCfg.rerankBase) cfg.rerankBase = String(localCfg.rerankBase).trim();
                     if (!cfg.rerankKey && localCfg.rerankKey && !/^\*+$/.test(localCfg.rerankKey)) cfg.rerankKey = String(localCfg.rerankKey).trim();
                     if (!cfg.rerankModel && localCfg.rerankModel) cfg.rerankModel = String(localCfg.rerankModel).trim();
@@ -1876,13 +1884,6 @@ jQuery(async () => {
                 cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
                 cfg.llmStream = localCfg.llmStream !== false;
                 if (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent') cfg.retrievalMode = localCfg.retrievalMode;
-                if (localCfg.embedBase !== undefined) cfg.embedBase = String(localCfg.embedBase || '').trim();
-                if (localCfg.embedKey !== undefined) {
-                    const ek = String(localCfg.embedKey || '').trim();
-                    if (!ek) cfg.embedKey = '';
-                    else if (!/^\*+$/.test(ek)) cfg.embedKey = ek;
-                }
-                if (localCfg.embedModel !== undefined) cfg.embedModel = String(localCfg.embedModel || '').trim();
                 if (localCfg.rerankBase !== undefined) cfg.rerankBase = String(localCfg.rerankBase || '').trim();
                 if (localCfg.rerankKey !== undefined) {
                     const rk = String(localCfg.rerankKey || '').trim();
@@ -1890,6 +1891,15 @@ jQuery(async () => {
                     else if (!/^\*+$/.test(rk)) cfg.rerankKey = rk;
                 }
                 if (localCfg.rerankModel !== undefined) cfg.rerankModel = String(localCfg.rerankModel || '').trim();
+                if (localCfg.decisionKeys !== undefined) {
+                    const dk = String(localCfg.decisionKeys || '').trim();
+                    if (!dk) cfg.decisionKeys = '';
+                    else if (!/^\*+$/.test(dk)) cfg.decisionKeys = dk;
+                }
+                if (localCfg.decisionBase !== undefined) cfg.decisionBase = String(localCfg.decisionBase || '').trim();
+                if (localCfg.decisionModel !== undefined) cfg.decisionModel = String(localCfg.decisionModel || '').trim() || 'gemini-decision-1';
+                if (localCfg.fastEngine !== undefined) cfg.fastEngine = String(localCfg.fastEngine || 'auto').trim();
+                if (localCfg.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(localCfg.customRetrievalPrompt || '').trim();
             }
         }
         lastRetrievalCache = null;
@@ -1917,13 +1927,6 @@ jQuery(async () => {
             if (p.localMode !== undefined) cfg.localMode = Boolean(p.localMode);
             if (p.storageMode !== undefined) cfg.storageMode = normalizeStorageMode(p.storageMode);
             if (p.retrievalMode !== undefined) cfg.retrievalMode = p.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
-            if (p.embedBase !== undefined) cfg.embedBase = String(p.embedBase || '').trim();
-            if (p.embedKey !== undefined) {
-                const k = String(p.embedKey || '').trim();
-                if (!k) cfg.embedKey = '';
-                else if (!/^\*+$/.test(k)) cfg.embedKey = k;
-            }
-            if (p.embedModel !== undefined) cfg.embedModel = String(p.embedModel || '').trim();
             if (p.rerankBase !== undefined) cfg.rerankBase = String(p.rerankBase || '').trim();
             if (p.rerankKey !== undefined) {
                 const k = String(p.rerankKey || '').trim();
@@ -1931,6 +1934,15 @@ jQuery(async () => {
                 else if (!/^\*+$/.test(k)) cfg.rerankKey = k;
             }
             if (p.rerankModel !== undefined) cfg.rerankModel = String(p.rerankModel || '').trim();
+            if (p.decisionKeys !== undefined) {
+                const dk = String(p.decisionKeys || '').trim();
+                if (!dk) cfg.decisionKeys = '';
+                else if (!/^\*+$/.test(dk)) cfg.decisionKeys = dk;
+            }
+            if (p.decisionBase !== undefined) cfg.decisionBase = String(p.decisionBase || '').trim();
+            if (p.decisionModel !== undefined) cfg.decisionModel = String(p.decisionModel || '').trim() || 'gemini-decision-1';
+            if (p.fastEngine !== undefined) cfg.fastEngine = String(p.fastEngine || 'auto').trim();
+            if (p.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(p.customRetrievalPrompt || '').trim();
             if (p.ragServer !== undefined) cfg.ragServer = String(p.ragServer || '').trim() || 'http://127.0.0.1:5240';
             if (p.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(p.maxOrder);
             if (p.maxScenes !== undefined) cfg.maxScenes = normalizeMaxScenes(p.maxScenes);

@@ -59,12 +59,25 @@ function parseOptionalReasoningEffort(val) {
   return s || null;
 }
 
+function normalizeRetrievalMode(val) {
+  return String(val || '').trim().toLowerCase() === 'low-cost' ? 'low-cost' : 'agent';
+}
+
 const defaultCfg = {
   port: 5240,
   defaultCorpus: 'demo-chronicles',
+  retrievalMode: 'agent',
   chatBase: 'https://api.openai.com/v1',
   chatKey: '',
   chatModel: 'deepseek-chat',
+  rerankBase: '',
+  rerankKey: '',
+  rerankModel: '',
+  decisionKeys: '',
+  decisionBase: '',
+  decisionModel: 'gemini-decision-1',
+  fastEngine: 'auto',
+  customRetrievalPrompt: '',
   maxTokens: null,
   temperature: null,
   reasoningEffort: null,
@@ -79,15 +92,24 @@ if (fs.existsSync(CFG_FILE)) {
     console.warn('[server] failed to parse config.json:', err.message);
   }
 }
+runtimeCfg.retrievalMode = normalizeRetrievalMode(runtimeCfg.retrievalMode);
 runtimeCfg.maxTokens = parseOptionalMaxTokens(runtimeCfg.maxTokens ?? runtimeCfg.max_tokens);
 runtimeCfg.temperature = parseOptionalTemperature(runtimeCfg.temperature);
 runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(runtimeCfg.reasoningEffort ?? runtimeCfg.reasoning_effort);
 runtimeCfg.llmStream = runtimeCfg.llmStream !== false;
 
 if (process.env.PORT) runtimeCfg.port = Number(process.env.PORT) || runtimeCfg.port;
+if (process.env.RETRIEVAL_MODE) runtimeCfg.retrievalMode = normalizeRetrievalMode(process.env.RETRIEVAL_MODE);
 if (process.env.CHAT_BASE) runtimeCfg.chatBase = process.env.CHAT_BASE;
 if (process.env.CHAT_KEY) runtimeCfg.chatKey = process.env.CHAT_KEY;
 if (process.env.CHAT_MODEL) runtimeCfg.chatModel = process.env.CHAT_MODEL;
+if (process.env.RERANK_BASE) runtimeCfg.rerankBase = cleanApiBaseUrl(process.env.RERANK_BASE);
+if (process.env.RERANK_KEY) runtimeCfg.rerankKey = process.env.RERANK_KEY.trim();
+if (process.env.RERANK_MODEL) runtimeCfg.rerankModel = process.env.RERANK_MODEL.trim();
+if (process.env.DECISION_KEYS) runtimeCfg.decisionKeys = process.env.DECISION_KEYS.trim();
+if (process.env.DECISION_BASE) runtimeCfg.decisionBase = process.env.DECISION_BASE.trim();
+if (process.env.DECISION_MODEL) runtimeCfg.decisionModel = process.env.DECISION_MODEL.trim();
+if (process.env.FAST_ENGINE) runtimeCfg.fastEngine = process.env.FAST_ENGINE.trim().toLowerCase();
 if (process.env.CHAT_MAX_TOKENS !== undefined) runtimeCfg.maxTokens = parseOptionalMaxTokens(process.env.CHAT_MAX_TOKENS);
 if (process.env.CHAT_TEMPERATURE !== undefined) runtimeCfg.temperature = parseOptionalTemperature(process.env.CHAT_TEMPERATURE);
 if (process.env.CHAT_REASONING_EFFORT !== undefined) runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(process.env.CHAT_REASONING_EFFORT);
@@ -167,6 +189,36 @@ function isLocalOrAllowedOrigin(origin) {
   }
 }
 
+function isAllowedHostHeader(req) {
+  const rawHost = String(req?.headers?.host || '').trim();
+  if (!rawHost) return false;
+  const extraHosts = String(process.env.ALLOWED_HOSTS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (extraHosts.includes('*') || extraHosts.includes(rawHost.toLowerCase())) return true;
+  let hostname = '';
+  try {
+    hostname = new URL(`http://${rawHost}`).hostname.toLowerCase();
+  } catch (_) {
+    return false;
+  }
+  if (!hostname) return false;
+  if (extraHosts.includes(hostname)) return true;
+  if (isPrivateOrLocalHostname(hostname)) return true;
+  const extraOrigins = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (extraOrigins.includes('*')) return true;
+  for (const eo of extraOrigins) {
+    try {
+      if (new URL(eo).hostname.toLowerCase() === hostname) return true;
+    } catch (_) {}
+  }
+  return false;
+}
+
 function getCorsHeaders(req) {
   const origin = req?.headers?.origin;
   if (origin && isLocalOrAllowedOrigin(origin, req)) {
@@ -178,35 +230,74 @@ function getCorsHeaders(req) {
   return {};
 }
 
-function saveCfg(patch) {
+const ENDPOINT_KEY_PAIRS = [
+  { baseField: 'chatBase', keyField: 'chatKey', allowClearBase: false },
+  { baseField: 'rerankBase', keyField: 'rerankKey', allowClearBase: true },
+];
+
+function applyCfgPatch(target, patch) {
   if (!patch || typeof patch !== 'object') return;
-  const prevBase = normalizeBaseUrl(runtimeCfg.chatBase);
-  const hasNewKey =
-    typeof patch.chatKey === 'string' && Boolean(patch.chatKey.trim()) && !/^\*+$/.test(patch.chatKey.trim());
-  for (const k of ['chatBase', 'chatKey', 'chatModel', 'defaultCorpus']) {
-    if (typeof patch[k] === 'string') {
-      const v = k === 'chatBase' ? cleanApiBaseUrl(patch[k]) : patch[k].trim();
-      if (v && !/^\*+$/.test(v)) runtimeCfg[k] = v;
+  for (const { baseField, keyField, allowClearBase } of ENDPOINT_KEY_PAIRS) {
+    const prevBase = normalizeBaseUrl(target[baseField]);
+    const rawKey = typeof patch[keyField] === 'string' ? patch[keyField].trim() : '';
+    const hasNewKey = Boolean(rawKey) && !/^\*+$/.test(rawKey);
+    if (typeof patch[baseField] === 'string') {
+      const cleaned = cleanApiBaseUrl(patch[baseField]);
+      if (cleaned) {
+        target[baseField] = cleaned;
+      } else if (allowClearBase) {
+        target[baseField] = '';
+      }
+    }
+    if (hasNewKey) {
+      target[keyField] = rawKey;
+    }
+    if (typeof patch[baseField] === 'string' && normalizeBaseUrl(target[baseField]) !== prevBase && !hasNewKey) {
+      target[keyField] = '';
     }
   }
-  if (typeof patch.chatBase === 'string' && normalizeBaseUrl(runtimeCfg.chatBase) !== prevBase && !hasNewKey) {
-    runtimeCfg.chatKey = '';
+  for (const k of ['chatModel', 'defaultCorpus']) {
+    if (typeof patch[k] === 'string') {
+      const v = patch[k].trim();
+      if (v && !/^\*+$/.test(v)) target[k] = v;
+    }
+  }
+  for (const k of ['rerankModel', 'decisionModel', 'decisionBase', 'fastEngine', 'customRetrievalPrompt']) {
+    if (typeof patch[k] === 'string') {
+      target[k] = patch[k].trim();
+    }
+  }
+  if (typeof patch.decisionKeys === 'string') {
+    const dk = patch.decisionKeys.trim();
+    if (!dk) target.decisionKeys = '';
+    else if (!/^\*+$/.test(dk)) target.decisionKeys = dk;
+  }
+  if (typeof patch.retrievalMode === 'string') {
+    target.retrievalMode = normalizeRetrievalMode(patch.retrievalMode);
   }
   if ('maxTokens' in patch || 'max_tokens' in patch) {
-    runtimeCfg.maxTokens = parseOptionalMaxTokens(patch.maxTokens ?? patch.max_tokens);
+    target.maxTokens = parseOptionalMaxTokens(patch.maxTokens ?? patch.max_tokens);
   }
   if ('temperature' in patch) {
-    runtimeCfg.temperature = parseOptionalTemperature(patch.temperature);
+    target.temperature = parseOptionalTemperature(patch.temperature);
   }
   if ('reasoningEffort' in patch || 'reasoning_effort' in patch) {
-    runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(patch.reasoningEffort ?? patch.reasoning_effort);
+    target.reasoningEffort = parseOptionalReasoningEffort(patch.reasoningEffort ?? patch.reasoning_effort);
   }
   if ('llmStream' in patch) {
-    runtimeCfg.llmStream = patch.llmStream !== false;
+    target.llmStream = patch.llmStream !== false;
   }
+}
+
+function saveCfg(patch) {
+  if (!patch || typeof patch !== 'object') return;
+  applyCfgPatch(runtimeCfg, patch);
   delete runtimeCfg.disableThinking;
   delete runtimeCfg.max_tokens;
   delete runtimeCfg.reasoning_effort;
+  delete runtimeCfg.embedBase;
+  delete runtimeCfg.embedKey;
+  delete runtimeCfg.embedModel;
   try {
     writeJsonAtomic(CFG_FILE, runtimeCfg);
   } catch (err) {
@@ -216,38 +307,18 @@ function saveCfg(patch) {
 
 function mergeCfg(patch) {
   const out = { ...runtimeCfg };
-  if (patch && typeof patch === 'object') {
-    const prevBase = normalizeBaseUrl(runtimeCfg.chatBase);
-    const hasNewKey =
-      typeof patch.chatKey === 'string' && Boolean(patch.chatKey.trim()) && !/^\*+$/.test(patch.chatKey.trim());
-    for (const k of ['chatBase', 'chatKey', 'chatModel', 'defaultCorpus']) {
-      if (typeof patch[k] === 'string') {
-        const v = k === 'chatBase' ? cleanApiBaseUrl(patch[k]) : patch[k].trim();
-        if (v && !/^\*+$/.test(v)) out[k] = v;
-      }
-    }
-    if (typeof patch.chatBase === 'string' && normalizeBaseUrl(out.chatBase) !== prevBase && !hasNewKey) {
-      out.chatKey = '';
-    }
-    if ('maxTokens' in patch || 'max_tokens' in patch) {
-      out.maxTokens = parseOptionalMaxTokens(patch.maxTokens ?? patch.max_tokens);
-    }
-    if ('temperature' in patch) {
-      out.temperature = parseOptionalTemperature(patch.temperature);
-    }
-    if ('reasoningEffort' in patch || 'reasoning_effort' in patch) {
-      out.reasoningEffort = parseOptionalReasoningEffort(patch.reasoningEffort ?? patch.reasoning_effort);
-    }
-    if ('llmStream' in patch) {
-      out.llmStream = patch.llmStream !== false;
-    }
-  }
+  applyCfgPatch(out, patch);
   return out;
 }
 
 function safeCfg() {
   const out = { ...runtimeCfg };
+  delete out.embedBase;
+  delete out.embedKey;
+  delete out.embedModel;
   if (out.chatKey) out.chatKey = '***';
+  if (out.rerankKey) out.rerankKey = '***';
+  if (out.decisionKeys) out.decisionKeys = '***';
   return out;
 }
 
@@ -558,6 +629,10 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
 
+    if (!isAllowedHostHeader(req)) {
+      return send({ error: 'forbidden host' }, 403);
+    }
+
     const parsedUrl = new URL(req.url, 'http://localhost');
     const pathname = parsedUrl.pathname;
 
@@ -706,6 +781,57 @@ const server = http.createServer(async (req, res) => {
         return send({ error: '文件解码为空' }, 400);
       }
 
+      // Direct hydration path for index-only `.loreindex.json` paired with a local source novel.
+      const fnameLower = String(payload.filename || '').toLowerCase();
+      if (fnameLower.endsWith('.loreindex.json') || payload.sourceContentBase64) {
+        const srcB64 = String(payload.sourceContentBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
+        if (!srcB64) {
+          return send({ error: '导入 .loreindex.json 仅索引包时必须同时提供本地原著文件 (.txt / .md / .epub)' }, 400);
+        }
+        const srcBuf = Buffer.from(srcB64, 'base64');
+        const srcName = String(payload.sourceFilename || 'novel.txt');
+        const { pathToFileURL } = require('url');
+        const importerMod = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
+        const indexJson = JSON.parse(fileBuffer.toString('utf8'));
+        const rawText = srcName.toLowerCase().endsWith('.epub')
+          ? await importerMod.extractEpubTextInBrowser(new Uint8Array(srcBuf))
+          : importerMod.decodeTextBufferAuto(new Uint8Array(srcBuf));
+        const hydrated = importerMod.hydrateLoreIndexWithNovel({
+          indexPack: indexJson,
+          rawText,
+          corpusId,
+          name: String(payload.name || '').trim() || corpusId,
+          cleanAds: payload.cleanAds !== false,
+          stripBlocks: String(payload.stripBlocks || ''),
+        });
+        const outDir = path.join(CORPORA_DIR, corpusId);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.writeFileSync(path.join(outDir, 'corpus.json'), JSON.stringify(hydrated.config, null, 2), 'utf8');
+        fs.writeFileSync(path.join(outDir, 'tree_index.json'), JSON.stringify(hydrated.indexData, null, 2), 'utf8');
+        fs.writeFileSync(path.join(outDir, 'tree_texts.json'), JSON.stringify(hydrated.textsData, null, 2), 'utf8');
+        fs.writeFileSync(path.join(outDir, 'graph.json'), JSON.stringify(hydrated.graphData || [], null, 2), 'utf8');
+        corpusManager.reload();
+        const hr = hydrated.hydrationReport;
+        const job = {
+          id: `job_hydrate_${Date.now()}`,
+          status: 'done',
+          kind: 'loreindex',
+          corpusId,
+          filename: payload.filename || `${corpusId}.loreindex.json`,
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          hydrationReport: hr,
+          logs: [
+            `[loreindex] 锚点缝合完成：对齐 ${hr.matchedArcs}/${hr.totalArcs} 章，${hr.matchedScenes}/${hr.totalScenes} 幕 (${hr.matchRate}%)，锚点精确命中 ${hr.anchorHits} 幕`,
+            ...(hr.missingArcsCount ? [`[loreindex] 未匹配 ${hr.missingArcsCount} 章：${hr.missingArcsSample.join('、')}`] : []),
+          ],
+          error: '',
+        };
+        importJobs.unshift(job);
+        importJobMap.set(job.id, job);
+        return send({ ok: true, job }, 200);
+      }
+
       const job = startImportJob({
         kind,
         corpusId,
@@ -828,18 +954,37 @@ const server = http.createServer(async (req, res) => {
         if (Array.isArray(loadedGraph)) graphData = loadedGraph;
       } catch (_) {}
     }
-    const pack = {
-      format: 'lorecodex-pack-v2',
-      id: cid,
-      config: meta?.config || {},
-      indexData: JSON.parse(fs.readFileSync(idxFile, 'utf8')),
-      textsData: JSON.parse(fs.readFileSync(txtFile, 'utf8')),
-      graphData,
-      exportedAt: new Date().toISOString(),
-    };
+    const indexData = JSON.parse(fs.readFileSync(idxFile, 'utf8'));
+    const textsData = JSON.parse(fs.readFileSync(txtFile, 'utf8'));
+    const isIndexOnly = parsedUrl.searchParams.get('mode') === 'index';
+    let pack;
+    let downloadName;
+    if (isIndexOnly) {
+      const { pathToFileURL } = require('url');
+      const importerMod = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
+      pack = importerMod.buildLoreIndexPack({
+        id: cid,
+        config: meta?.config || {},
+        indexData,
+        textsData,
+        graphData,
+      });
+      downloadName = `${cid}.loreindex.json`;
+    } else {
+      pack = {
+        format: 'lorecodex-pack-v2',
+        id: cid,
+        config: meta?.config || {},
+        indexData,
+        textsData,
+        graphData,
+        exportedAt: new Date().toISOString(),
+      };
+      downloadName = `${cid}.lorepack.json`;
+    }
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
-      'Content-Disposition': `attachment; filename="${cid}.lorepack.json"`,
+      'Content-Disposition': `attachment; filename="${downloadName}"`,
       ...getCorsHeaders(req),
     });
     return res.end(JSON.stringify(pack));
@@ -985,6 +1130,45 @@ const server = http.createServer(async (req, res) => {
       return send({ ok: true, config: safeCfg() });
     } catch (e) {
       return send({ error: e.message }, e.statusCode || 400);
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/purge-vectors') {
+    if (!isLocalOrAllowedOrigin(req.headers.origin, req)) {
+      return send({ error: 'origin not allowed' }, 403);
+    }
+    try {
+      let removedFiles = 0;
+      let freedBytes = 0;
+      if (fs.existsSync(CORPORA_DIR)) {
+        for (const ent of fs.readdirSync(CORPORA_DIR, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          const dir = path.join(CORPORA_DIR, ent.name);
+          for (const f of fs.readdirSync(dir)) {
+            if (f === 'toc_vectors.json' || /^toc_vectors\..+\.json$/i.test(f) || /\.vectors\.json$/i.test(f)) {
+              const full = path.join(dir, f);
+              try {
+                const st = fs.statSync(full);
+                fs.unlinkSync(full);
+                removedFiles += 1;
+                freedBytes += st.size || 0;
+              } catch (_) {}
+            }
+          }
+        }
+      }
+      const hadLegacyCfg = Boolean(runtimeCfg.embedBase || runtimeCfg.embedKey || runtimeCfg.embedModel);
+      delete runtimeCfg.embedBase;
+      delete runtimeCfg.embedKey;
+      delete runtimeCfg.embedModel;
+      if (hadLegacyCfg && fs.existsSync(CFG_FILE)) {
+        try {
+          writeJsonAtomic(CFG_FILE, runtimeCfg);
+        } catch (_) {}
+      }
+      return send({ ok: true, removedFiles, freedBytes, clearedConfig: hadLegacyCfg });
+    } catch (e) {
+      return send({ error: e.message }, 500);
     }
   }
 

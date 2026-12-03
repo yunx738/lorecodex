@@ -17,10 +17,13 @@ import {
   fetchJob,
   fetchCorpora,
   exportCorpusLorepack,
+  exportCorpusLoreIndex,
   setLocalStorageMode,
-  fetchTocVectorStatus,
-  buildTocVectors,
-  importTocVectors,
+  purgeLegacyVectors,
+  getWorkshopUrl,
+  setWorkshopUrl,
+  fetchWorkshopRegistry,
+  installWorkshopPackWithLocalSource,
 } from './api.js';
 
 function formatDurationZh(ms) {
@@ -439,20 +442,9 @@ export async function openSettingsModal() {
   `);
 
   try {
-    const [cfg, vecStatus] = await Promise.all([
-      fetchConfig(),
-      state.corpusId
-        ? fetchTocVectorStatus(state.corpusId).catch(() => ({ supported: false, count: 0, total: 0 }))
-        : Promise.resolve({ supported: false, count: 0, total: 0 }),
-    ]);
+    const cfg = await fetchConfig();
     if (seq !== modalSeq) return;
-    const vecOpen = Boolean(cfg.embedModel || cfg.embedBase || cfg.rerankModel || cfg.rerankBase || cfg.retrievalMode === 'low-cost');
-    const totalScenes = Number(state.index?.stats?.scenes) || vecStatus.total || vecStatus.count;
-    const vecSummary = vecStatus.supported
-      ? vecStatus.count > 0
-        ? `当前书库已建 ${vecStatus.count}/${totalScenes} 幕书腰向量${vecStatus.model ? `（${vecStatus.model}）` : ''}`
-        : '当前书库尚未构建目录书腰向量'
-      : '';
+    const vecOpen = Boolean(cfg.rerankModel || cfg.rerankBase || cfg.decisionKeys || (cfg.fastEngine && cfg.fastEngine !== 'auto') || cfg.retrievalMode === 'low-cost' || cfg.customRetrievalPrompt);
     const corpusOptions = state.corpora
       .map((c) => `<option value="${esc(c.id)}" ${c.id === cfg.defaultCorpus ? 'selected' : ''}>${esc(c.name)} (${esc(c.id)})</option>`)
       .join('');
@@ -510,35 +502,30 @@ export async function openSettingsModal() {
           <span>流式请求（推荐）：长时间思考不会被超时或中转站掐断。若接口不支持流式，关掉即可。</span>
         </label>
         <details style="margin-top:10px;border:1px solid var(--rule);border-radius:8px;padding:8px 10px;" ${vecOpen ? 'open' : ''}>
-          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);">检索模式、Embedding 向量与 Rerank 精排（可选）</summary>
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);">检索模式与零向量高速引擎（Decision / Rerank，可选）</summary>
           <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
             <div class="fld-row-2">
               <div class="fld-group">
                 <label class="fld">默认检索模式</label>
                 <select id="cfgRetrievalMode" class="fld-sel">
                   <option value="agent" ${cfg.retrievalMode !== 'low-cost' ? 'selected' : ''}>多轮深挖 Agent（默认）</option>
-                  <option value="low-cost" ${cfg.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮（四路交火+可选精排 → 1次Chat）</option>
+                  <option value="low-cost" ${cfg.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮（高速定位 → 1次Chat）</option>
                 </select>
               </div>
               <div class="fld-group">
-                <label class="fld">Embedding 模型名称</label>
-                <input id="cfgEmbedModel" type="text" value="${esc(cfg.embedModel || '')}" placeholder="如 BAAI/bge-m3 或 text-embedding-3-small" />
+                <label class="fld">零向量高速检索内核</label>
+                <select id="cfgFastEngine" class="fld-sel">
+                  <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' ? 'selected' : ''}>自动选择（有 Decision Key 走决策，仅配 Rerank 走小分块并发）</option>
+                  <option value="decision" ${cfg.fastEngine === 'decision' ? 'selected' : ''}>Gemini Decision 动态分池并行（1.7s · 256K 全局语义）</option>
+                  <option value="chunked-rerank" ${cfg.fastEngine === 'chunked-rerank' ? 'selected' : ''}>小分块高并发 Rerank（1.1s · 推荐免费 BGE-M3，免代理）</option>
+                  <option value="legacy" ${cfg.fastEngine === 'legacy' ? 'selected' : ''}>纯本地词法 + grep（离线）</option>
+                </select>
               </div>
             </div>
             <div class="fld-row-2">
               <div class="fld-group">
-                <label class="fld">Embedding Base URL（留空复用上方 Base）</label>
-                <input id="cfgEmbedBase" type="text" value="${esc(cfg.embedBase || '')}" placeholder="留空默认复用上方 API Base" />
-              </div>
-              <div class="fld-group">
-                <label class="fld">Embedding API Key（同域名可留空）</label>
-                <input id="cfgEmbedKey" type="password" value="" placeholder="${cfg.embedKey ? '已配置密钥（留空不变）' : '留空复用上方 Key（仅同域名）'}" />
-              </div>
-            </div>
-            <div class="fld-row-2">
-              <div class="fld-group">
-                <label class="fld">Rerank 模型名称（可选 · 正文精排）</label>
-                <input id="cfgRerankModel" type="text" value="${esc(cfg.rerankModel || '')}" placeholder="如 BAAI/bge-reranker-v2-m3（留空关闭）" />
+                <label class="fld">Rerank 模型名称（可选 · 小分块高并发精排）</label>
+                <input id="cfgRerankModel" type="text" value="${esc(cfg.rerankModel || '')}" placeholder="如 BAAI/bge-reranker-v2-m3（硅基流动免费）" />
               </div>
               <div class="fld-group">
                 <label class="fld">Rerank Base URL（留空复用上方 Base）</label>
@@ -547,22 +534,51 @@ export async function openSettingsModal() {
             </div>
             <div class="fld-group">
               <label class="fld">Rerank API Key（同域名可留空）</label>
-              <input id="cfgRerankKey" type="password" value="" placeholder="${cfg.rerankKey ? '已配置密钥（留空不变）' : '留空复用同域名 Embedding/Chat Key'}" />
+              <input id="cfgRerankKey" type="password" value="" placeholder="${cfg.rerankKey ? '已配置密钥（留空不变）' : '留空复用同域名 Chat Key'}" />
             </div>
-            ${
-              vecStatus.supported && state.corpusId
-                ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                    <span id="cfgVecStatus" class="pane-sub" style="margin:0;">${esc(vecSummary)}</span>
-                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                      <button id="cfgBuildVecBtn" type="button" class="btn-sm">构建/更新书腰向量</button>
-                      <button id="cfgImportVecBtn" type="button" class="btn-sm">导入向量 JSON</button>
-                      <input id="cfgImportVecFile" type="file" accept=".json,application/json" style="display:none;" />
-                    </div>
-                  </div>`
-                : ''
-            }
+            <div class="fld-group" style="margin-top:6px;padding-top:8px;border-top:1px dashed var(--rule);">
+              <label class="fld">Gemini Decision API Keys（可选 · 支持任意多个 Key 换行或逗号分隔自动分池与轮转）</label>
+              <textarea id="cfgDecisionKeys" rows="3" placeholder="${cfg.decisionKeys ? '已配置 Decision Key（留空不变）' : '每行一个 AI Studio Key，数量不限（多 Key 自动动态拆池并行并轮转均衡 TPM）'}"></textarea>
+            </div>
+            <div class="fld-row-2">
+              <div class="fld-group">
+                <label class="fld">Decision 模型名（默认 gemini-decision-1）</label>
+                <input id="cfgDecisionModel" type="text" value="${esc(cfg.decisionModel || 'gemini-decision-1')}" placeholder="gemini-decision-1" />
+              </div>
+              <div class="fld-group">
+                <label class="fld">Decision Endpoint（留空走官方地址）</label>
+                <input id="cfgDecisionBase" type="text" value="${esc(cfg.decisionBase || '')}" placeholder="https://generativelanguage.googleapis.com/v1beta/decisions" />
+              </div>
+            </div>
+            <div class="fld-group" style="margin-top:6px;padding-top:8px;border-top:1px dashed var(--rule);">
+              <label class="fld" style="display:flex;justify-content:space-between;align-items:center;">
+                <span>自定义检索补充提示词（可选 · 同时生效于 Agent 与单轮模式）</span>
+                <button type="button" id="cfgClearRetrievalPromptBtn" class="btn-mini" style="font-size:11px;padding:1px 6px;">清空恢复默认</button>
+              </label>
+              <textarea id="cfgCustomRetrievalPrompt" rows="3" placeholder="留空即使用内置默认。附加在检索系统提示词末尾（不会破坏底层工具与 JSON 输出协议），例如：导读控制在 150 字以内；优先关注角色间的台词原话与情感细节；纯日常对话不要轻易跳过。">${esc(cfg.customRetrievalPrompt || '')}</textarea>
+              <details style="margin-top:6px;">
+                <summary style="cursor:pointer;font-size:11px;color:var(--ink-2);">查看内置默认检索提示词（只读参考）</summary>
+                <pre style="margin:6px 0 0;padding:8px;max-height:220px;overflow:auto;font-size:11px;line-height:1.45;white-space:pre-wrap;background:var(--bg-2,rgba(128,128,128,.08));border:1px solid var(--rule);border-radius:6px;color:var(--ink-2);">${esc(`【多轮深挖 Agent 默认规则】
+1. 跳过判定：纯无关闲聊或未收录原创设定直接输出 {"skip":true,"reason":"..."}；涉及过往经历、设定或台词细节时主动检索。
+2. 寻路：若【图书馆管理员笔记】与当前问题相关，首轮直接 read_scene 核实；总结人物完整过往优先调用 get_character_timeline；查询具体事件/细节优先调用 crossfire_search（单主题 1 次，上限 2 次；冷门词可并行 grep_scenes），Turn 2 批量 read_scene（1~10 个）精读核实。selected_nodes 须经 read_scene 核实，严禁编造。
+3. 选幕：紧扣当前对话直接焦点，严禁发散联想外围大设定或无关背景词；定点查证 1~3 幕，宏观/群像/势力过往 4~10 幕并跨阶段覆盖，宏观脉络可填 selected_arcs。
+4. 原作未载：未命中先翻相关人物目录一轮；仍找不到即停搜，guide 只写“此事原作未载”及原作能对上的部分，不否定或纠正用户。
+5. 停止调工具后仅输出单个严格 JSON（含 skip / selected_nodes / selected_arcs / timeline_note / guide / memory_note）。
+
+【低成本单轮 (low-cost) 默认规则】
+1) 纯日常闲聊或原作未载的同人/原创设定设 skip=true。
+2) 优先采信多路交叉命中或附带精确「正文线索」的幕；scene_node_ids 精选 1~3 幕注入完整原文；跨章节问题把其他阶段放入 outline_node_ids（最多 8 条）。
+3) 所有 node_id 必须来自候选列表，严禁编造。
+
+（你上方填写的自定义指令将附加在末尾，并在不破坏上述工具核实与 JSON 协议的前提下优先遵循）`)}</pre>
+              </details>
+            </div>
           </div>
         </details>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px dashed var(--line);border-radius:6px;margin-top:4px;">
+          <span style="font-size:12px;color:var(--ink-muted);">旧版遗留的目录向量缓存（<code>toc_vectors.json</code> / 本地向量存储）已停用，可一键清理释放空间。</span>
+          <button id="cfgPurgeVectorsBtn" type="button" class="btn-sm btn-danger" style="white-space:nowrap;">清除已有向量数据</button>
+        </div>
         <div id="cfgStatus" class="pane-sub"></div>
       </div>
       <div class="modal-foot">
@@ -571,6 +587,10 @@ export async function openSettingsModal() {
       </div>
     `;
     $('#modalDialog').querySelectorAll('[data-close-modal]').forEach((b) => b.addEventListener('click', closeModal));
+    $('#cfgClearRetrievalPromptBtn')?.addEventListener('click', () => {
+      const el = $('#cfgCustomRetrievalPrompt');
+      if (el) el.value = '';
+    });
 
     $('#toggleCfgKey').addEventListener('click', () => {
       const inp = $('#cfgKey');
@@ -643,28 +663,32 @@ export async function openSettingsModal() {
           reasoningEffort: reVal || null,
           llmStream: $('#cfgStream') ? $('#cfgStream').checked : true,
           retrievalMode: $('#cfgRetrievalMode')?.value === 'low-cost' ? 'low-cost' : 'agent',
-          embedBase: ($('#cfgEmbedBase')?.value || '').trim(),
-          embedModel: ($('#cfgEmbedModel')?.value || '').trim(),
           rerankBase: ($('#cfgRerankBase')?.value || '').trim(),
           rerankModel: ($('#cfgRerankModel')?.value || '').trim(),
+          fastEngine: ($('#cfgFastEngine')?.value || 'auto').trim(),
+          decisionModel: ($('#cfgDecisionModel')?.value || 'gemini-decision-1').trim(),
+          decisionBase: ($('#cfgDecisionBase')?.value || '').trim(),
+          customRetrievalPrompt: ($('#cfgCustomRetrievalPrompt')?.value || '').trim(),
         };
         const newKey = $('#cfgKey').value.trim();
         if (newKey) patch.chatKey = newKey;
-        const newEmbedKey = ($('#cfgEmbedKey')?.value || '').trim();
-        if (newEmbedKey) patch.embedKey = newEmbedKey;
         const newRerankKey = ($('#cfgRerankKey')?.value || '').trim();
         if (newRerankKey) patch.rerankKey = newRerankKey;
+        const newDecisionKeys = ($('#cfgDecisionKeys')?.value || '').trim();
+        if (newDecisionKeys) patch.decisionKeys = newDecisionKeys;
         const res = await saveConfig(patch);
         if (window.parent && window.parent !== window) {
           const stSync = {
             retrievalMode: patch.retrievalMode,
-            embedBase: patch.embedBase,
-            embedModel: patch.embedModel,
             rerankBase: patch.rerankBase,
             rerankModel: patch.rerankModel,
+            fastEngine: patch.fastEngine,
+            decisionModel: patch.decisionModel,
+            decisionBase: patch.decisionBase,
+            customRetrievalPrompt: patch.customRetrievalPrompt,
           };
-          if (newEmbedKey) stSync.embedKey = newEmbedKey;
           if (newRerankKey) stSync.rerankKey = newRerankKey;
+          if (newDecisionKeys) stSync.decisionKeys = newDecisionKeys;
           await requestStParent('lorecodex:st-save-settings', { patch: stSync }, 'lorecodex:st-settings-saved', 4000).catch(() => {});
         }
         state.modelName = res.config?.chatModel || patch.chatModel;
@@ -679,60 +703,28 @@ export async function openSettingsModal() {
       }
     });
 
-    $('#cfgBuildVecBtn')?.addEventListener('click', async () => {
-      const btn = $('#cfgBuildVecBtn');
-      const statusEl = $('#cfgVecStatus');
-      const embedModel = ($('#cfgEmbedModel')?.value || '').trim();
-      const embedBase = ($('#cfgEmbedBase')?.value || '').trim();
-      const embedKey = ($('#cfgEmbedKey')?.value || '').trim();
-      if (!embedModel) {
-        if (statusEl) statusEl.textContent = '请先填写 Embedding 模型名称';
-        return;
-      }
+    $('#cfgPurgeVectorsBtn')?.addEventListener('click', async () => {
+      const ok = window.confirm('确定要清除所有历史遗留的向量数据与旧 Embedding 配置吗？\n\n此操作不会影响任何书库原文、目录或手账记忆。');
+      if (!ok) return;
+      const btn = $('#cfgPurgeVectorsBtn');
       btn.disabled = true;
-      if (statusEl) statusEl.textContent = '正在增量构建目录书腰向量...';
+      $('#cfgStatus').textContent = '正在清除旧向量数据...';
       try {
-        const res = await buildTocVectors(state.corpusId, {
-          chatBase: ($('#cfgBase')?.value || '').trim(),
-          chatKey: ($('#cfgKey')?.value || '').trim(),
-          embedBase,
-          embedKey,
-          embedModel,
-          onProgress: (p) => {
-            if (seq !== modalSeq || !statusEl) return;
-            statusEl.textContent = `向量构建中：${p.done}/${p.total} 幕 (${p.percent}%)...`;
-          },
-        });
+        const res = await purgeLegacyVectors();
         if (seq !== modalSeq) return;
-        if (statusEl) {
-          statusEl.textContent = `已就绪：${res.total} 幕（本轮新增 ${res.embedded}，复用 ${res.skipped}，${res.dims} 维）`;
-        }
-        showToast(`目录书腰向量已就绪（${res.total} 幕）`, 'ok');
+        const count = Number(res?.removedFiles ?? res?.totalRemoved ?? 0);
+        const msg = count > 0
+          ? `已清除 ${count} 份旧向量数据${res?.clearedConfig ? '及旧 Embedding 配置' : ''}`
+          : res?.clearedConfig
+            ? '未发现旧向量文件，已清理旧 Embedding 配置字段'
+            : '未发现残留的旧向量数据';
+        $('#cfgStatus').textContent = msg;
+        showToast(msg, 'ok');
       } catch (e) {
-        if (seq === modalSeq && statusEl) statusEl.textContent = '构建失败: ' + e.message;
+        if (seq === modalSeq) $('#cfgStatus').textContent = '清除失败: ' + e.message;
+        showToast('清除失败: ' + e.message, 'err');
       } finally {
         if (seq === modalSeq) btn.disabled = false;
-      }
-    });
-
-    $('#cfgImportVecBtn')?.addEventListener('click', () => $('#cfgImportVecFile')?.click());
-    $('#cfgImportVecFile')?.addEventListener('change', async (ev) => {
-      const file = ev.target.files?.[0];
-      ev.target.value = '';
-      if (!file) return;
-      const statusEl = $('#cfgVecStatus');
-      if (statusEl) statusEl.textContent = '正在导入向量 JSON...';
-      try {
-        const parsed = JSON.parse(await file.text());
-        const res = await importTocVectors(state.corpusId, parsed);
-        if (seq !== modalSeq) return;
-        const modelInp = $('#cfgEmbedModel');
-        if (modelInp && !modelInp.value.trim() && res.model) modelInp.value = res.model;
-        if (statusEl) statusEl.textContent = `已导入：${res.count} 幕（${res.model}，${res.dims} 维）`;
-        showToast(`已导入 ${res.count} 幕书腰向量`, 'ok');
-      } catch (e) {
-        if (seq === modalSeq && statusEl) statusEl.textContent = '导入失败: ' + e.message;
-        showToast('导入失败: ' + e.message, 'err');
       }
     });
   } catch (e) {
@@ -788,11 +780,6 @@ export async function openLibraryModal() {
       if (seq !== modalSeq || myLibSeq !== libSeq) return;
       state.corpora = listRes.corpora || [];
       const rows = state.corpora;
-      const vecEntries = await Promise.all(
-        rows.map(async (c) => [c.id, await fetchTocVectorStatus(c.id).catch(() => ({ supported: false, count: 0 }))]),
-      );
-      if (seq !== modalSeq || myLibSeq !== libSeq) return;
-      const vecMap = new Map(vecEntries);
 
       const cardsHtml = rows.length
         ? rows
@@ -808,11 +795,6 @@ export async function openLibraryModal() {
                   : llmScenes >= scenes
                   ? `<span class="lib-badge ok">LLM 目录已就绪 (${llmScenes}/${scenes})</span>`
                   : `<span class="lib-badge warn">待建 LLM 目录 (${llmScenes}/${scenes} 幕)</span>`;
-              const vs = vecMap.get(c.id);
-              const vecBadge =
-                vs && vs.supported && vs.count > 0
-                  ? `<span class="lib-badge ok" title="${esc(vs.model || '目录书腰向量')}">书腰向量 (${vs.count}/${scenes || vs.total || vs.count})</span>`
-                  : '';
               return `
                 <div class="lib-card ${isCur ? 'current' : ''}" data-lib-id="${esc(c.id)}">
                   <div class="lib-card-main">
@@ -824,13 +806,13 @@ export async function openLibraryModal() {
                     <div class="lib-card-meta">
                       <span>${arcs} 卷 · ${scenes} 幕 · ${fmtChars(st.total_chars || 0)}</span>
                       ${llmBadge}
-                      ${vecBadge}
                     </div>
                   </div>
                   <div class="lib-card-actions">
                     <button type="button" class="btn-sm" data-lib-open="${esc(c.id)}" ${isCur ? 'disabled' : ''}>${isCur ? '当前' : '打开'}</button>
                     <button type="button" class="btn-sm ${llmScenes < scenes ? 'btn-seal' : ''}" data-lib-upgrade="${esc(c.id)}">LLM 建目录</button>
-                    <button type="button" class="btn-sm" data-lib-export="${esc(c.id)}">导出</button>
+                    <button type="button" class="btn-sm" data-lib-export="${esc(c.id)}" title="导出完整书库包（含原文）">导出</button>
+                    <button type="button" class="btn-sm" data-lib-export-index="${esc(c.id)}" title="仅导出目录摘要、别名表与锚点（不含原著正文，便于创意工坊合规分享）">导出索引</button>
                     <button type="button" class="btn-sm btn-danger" data-lib-delete="${esc(c.id)}">删除</button>
                   </div>
                 </div>`;
@@ -875,6 +857,11 @@ export async function openLibraryModal() {
       $('#modalDialog').querySelectorAll('[data-lib-export]').forEach((btn) => {
         btn.addEventListener('click', () => {
           exportCorpusLorepack(btn.dataset.libExport).catch((e) => showToast('导出失败: ' + e.message, 'err'));
+        });
+      });
+      $('#modalDialog').querySelectorAll('[data-lib-export-index]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          exportCorpusLoreIndex(btn.dataset.libExportIndex).catch((e) => showToast('导出索引失败: ' + e.message, 'err'));
         });
       });
       $('#modalDialog').querySelectorAll('[data-lib-delete]').forEach((btn) => {
@@ -1075,6 +1062,7 @@ export async function openCorpusModal(initialTab = 'basic') {
         <div style="display:flex;gap:6px;margin-right:auto;">
           <button id="ccDeleteBtn" type="button" class="btn-sm btn-danger" title="永久删除当前书库">删除此书库</button>
           <button id="ccExportPackBtn" type="button" class="btn-sm" title="导出为单个 .lorepack.json 文件，可直接导入 TauriTavern / 手机内置免服务端引擎">导出 .lorepack</button>
+          <button id="ccExportIndexBtn" type="button" class="btn-sm" title="仅导出目录、摘要、别名与锚点 (.loreindex.json)，不含原著正文，适合合规分享">导出仅索引 (.loreindex)</button>
         </div>
         <button data-close-modal>取消</button>
         <button id="ccSaveBtn" class="btn-seal">保存并热重载语料</button>
@@ -1088,6 +1076,9 @@ export async function openCorpusModal(initialTab = 'basic') {
     });
     $('#ccExportPackBtn')?.addEventListener('click', () => {
       exportCorpusLorepack(c.id).catch((e) => showToast('导出失败: ' + e.message, 'err'));
+    });
+    $('#ccExportIndexBtn')?.addEventListener('click', () => {
+      exportCorpusLoreIndex(c.id).catch((e) => showToast('导出索引失败: ' + e.message, 'err'));
     });
     const renderEditorRows = (containerId, rows, placeholder, emptyHint, rowKind) => {
       const wrap = $(containerId);
@@ -1550,10 +1541,20 @@ export function openImportModal() {
     <div class="modal-body">
       <div id="impDropzone" class="dropzone">
         <div style="font-weight:600;margin-bottom:4px;">点击选择或拖拽文件到此处</div>
-        <div class="pane-sub">支持单文件典籍包 (.lorepack.json)、小说 (.txt / .md / .epub) 或世界书 / 角色卡 (.json)</div>
+        <div class="pane-sub">支持单文件典籍包 (.lorepack.json)、仅索引分享包 (.loreindex.json)、小说 (.txt / .md / .epub) 或世界书 / 角色卡 (.json)</div>
         <div id="impFileInfo" style="margin-top:8px;font-family:var(--mono);font-size:11.5px;color:var(--seal);"></div>
       </div>
       <input id="impFileInput" type="file" accept=".txt,.md,.epub,.json,.jsonl" style="display:none;" />
+
+      <div id="impIndexSourceWrap" style="display:none;flex-direction:column;gap:6px;padding:10px 12px;border:1px dashed var(--seal);border-radius:var(--radius-sm);background:var(--paper-soft, rgba(160,120,60,0.06));">
+        <div style="font-size:12.5px;font-weight:600;">配套本地原著文件（用于与 .loreindex.json 锚点缝合）</div>
+        <div class="pane-sub" style="margin:0;">仅索引包不含原著正文；请选择本地自备的 .txt / .md / .epub 原著，系统将按章节名与首句锚点自动对齐并保留全部 LLM 摘要与别名表。</div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button id="impIndexSourceBtn" type="button" class="btn-sm btn-seal">选择本地原著 (.txt / .md / .epub)</button>
+          <span id="impIndexSourceInfo" style="font-family:var(--mono);font-size:11.5px;color:var(--ink-soft);">尚未选择原著文件</span>
+        </div>
+        <input id="impIndexSourceInput" type="file" accept=".txt,.md,.epub" style="display:none;" />
+      </div>
 
       <div class="fld-row-2">
         <div class="fld-group">
@@ -1699,7 +1700,7 @@ export function openImportModal() {
   const runFileSplitPreview = async (file, { keepLoreSelection = false } = {}) => {
     const wrap = $('#impSplitPreviewWrap');
     if (!wrap) return;
-    if (!file || file.name.toLowerCase().endsWith('.lorepack.json')) {
+    if (!file || file.name.toLowerCase().endsWith('.lorepack.json') || file.name.toLowerCase().endsWith('.loreindex.json')) {
       wrap.style.display = 'none';
       wrap.innerHTML = '';
       return;
@@ -1794,14 +1795,24 @@ export function openImportModal() {
     }
     const lower = file.name.toLowerCase();
     const isLorepack = lower.endsWith('.lorepack.json');
-    if (isLorepack) {
+    const isLoreIndex = lower.endsWith('.loreindex.json');
+    const idxSrcWrap = $('#impIndexSourceWrap');
+    if (idxSrcWrap) idxSrcWrap.style.display = isLoreIndex ? 'flex' : 'none';
+    if (!isLoreIndex) {
+      selectedIndexSourceFile = null;
+      const srcInfo = $('#impIndexSourceInfo');
+      if (srcInfo) srcInfo.textContent = '尚未选择原著文件';
+    }
+    if (isLoreIndex) {
+      $('#impFileInfo').textContent = `已选择仅索引包: ${file.name} (${(file.size / 1024).toFixed(1)} KB)，请在下方选择配套本地原著后点击「开始导入」`;
+    } else if (isLorepack) {
       $('#impFileInfo').textContent = `已选择典籍包: ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)，点击下方「开始导入」即可直接入库`;
     } else {
       $('#impFileInfo').textContent = `已选择: ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
     }
     const startBtn = $('#impStartBtn');
     if (startBtn) startBtn.disabled = false;
-    const stem = file.name.replace(/\.lorepack\.json$/i, '').replace(/\.[^.]+$/, '');
+    const stem = file.name.replace(/\.(?:lorepack|loreindex)\.json$/i, '').replace(/\.[^.]+$/, '');
     const slug = suggestCorpusId(stem, state.corpora.map((c) => c.id));
     const curId = $('#impCorpusId').value.trim();
     const curName = $('#impName').value.trim();
@@ -1813,11 +1824,27 @@ export function openImportModal() {
       $('#impName').value = stem;
       lastAutoName = stem;
     }
-    if (isLorepack || lower.endsWith('.json') || lower.endsWith('.jsonl')) $('#impKind').value = 'lore';
+    if (isLoreIndex) $('#impKind').value = 'novel';
+    else if (isLorepack || lower.endsWith('.json') || lower.endsWith('.jsonl')) $('#impKind').value = 'lore';
     else $('#impKind').value = 'novel';
     updateModeUi();
     runFileSplitPreview(file);
   };
+
+  let selectedIndexSourceFile = null;
+  const idxSrcInput = $('#impIndexSourceInput');
+  $('#impIndexSourceBtn')?.addEventListener('click', () => {
+    if (!idxSrcInput) return;
+    idxSrcInput.value = '';
+    idxSrcInput.click();
+  });
+  idxSrcInput?.addEventListener('change', (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    selectedIndexSourceFile = f;
+    const srcInfo = $('#impIndexSourceInfo');
+    if (srcInfo) srcInfo.textContent = `${f.name} (${(f.size / 1024).toFixed(1)} KB)`;
+  });
 
   const dz = $('#impDropzone');
   const fi = $('#impFileInput');
@@ -1871,7 +1898,14 @@ export function openImportModal() {
     $('#impJobStatus').textContent = '正在读取文件并启动导入...';
 
     try {
+      const isLoreIndex = selectedFile.name.toLowerCase().endsWith('.loreindex.json');
+      if (isLoreIndex && !selectedIndexSourceFile) {
+        startBtn.disabled = false;
+        $('#impJobWrap').style.display = 'none';
+        return showToast('请先选择配套的本地原著文件 (.txt / .md / .epub)', 'err');
+      }
       const contentBase64 = await readBase64(selectedFile);
+      const sourceContentBase64 = isLoreIndex && selectedIndexSourceFile ? await readBase64(selectedIndexSourceFile) : '';
       if (seq !== modalSeq) return;
       const isLorepack = selectedFile.name.toLowerCase().endsWith('.lorepack.json');
       const res = await importCorpus({
@@ -1880,6 +1914,8 @@ export function openImportModal() {
         name: $('#impName').value.trim() || corpusId,
         filename: selectedFile.name,
         contentBase64,
+        sourceFilename: isLoreIndex && selectedIndexSourceFile ? selectedIndexSourceFile.name : '',
+        sourceContentBase64,
         category: $('#impCategory').value.trim(),
         mergeInto,
         appendTo,
@@ -1889,7 +1925,7 @@ export function openImportModal() {
         filterGameStats: $('#impFilterStats').checked,
         cleanAds: $('#impCleanAds')?.checked !== false,
         stripBlocks: $('#impStripBlocks')?.value || '',
-        selectedUids: kind === 'lore' && !isLorepack ? selectedLoreUids() : null,
+        selectedUids: kind === 'lore' && !isLorepack && !isLoreIndex ? selectedLoreUids() : null,
       });
       if (seq !== modalSeq) return;
 
@@ -2256,15 +2292,15 @@ export async function openStSettingsModal() {
             <option value="low-cost" ${st.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮终审（四路交火+可选精排 → 固定1次Chat）</option>
           </select>
           <div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;line-height:1.45;">
-            低成本模式不切文章、只对目录书腰与正文做多路召回，再由 1 次轻量 Chat 终审挑幕并注入完整原文（未配 Embedding/Rerank 时也可纯本地运行）。
+            低成本模式不切文章、只对目录书腰与正文做多路召回，再由 1 次轻量 Chat 终审挑幕并注入完整原文（未配 Decision/Rerank 时也可纯本地运行）。
           </div>
         </div>
         <div class="fld-group" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--rule);border-radius:8px;">
           <div style="font-size:11.5px;color:var(--ink-muted);line-height:1.5;">
-            <div><b>Embedding：</b>${st.embedModel ? esc(st.embedModel) : '未配置（纯本地运行）'}</div>
             <div><b>Rerank 精排：</b>${st.rerankModel ? esc(st.rerankModel) : '未配置（跳过精排）'}</div>
+            <div><b>高速引擎：</b>${esc(st.fastEngine || 'auto')}${st.decisionKeys ? '（已配 Gemini Decision Keys）' : ''}</div>
           </div>
-          <button type="button" id="stOpenModelConfigBtn" class="btn-sm" style="white-space:nowrap;">去配置向量 / Rerank →</button>
+          <button type="button" id="stOpenModelConfigBtn" class="btn-sm" style="white-space:nowrap;">去配置 Decision / Rerank →</button>
         </div>
 
         <details class="adv-details">
@@ -2333,7 +2369,7 @@ export async function openStSettingsModal() {
         if (match) orderSel.value = v;
       });
     }
-    $('#stOpenModelConfigBtn')?.addEventListener('click', () => openConfigModal());
+    $('#stOpenModelConfigBtn')?.addEventListener('click', () => openSettingsModal());
 
     $('#saveStSettingsBtn').addEventListener('click', async () => {
       const btn = $('#saveStSettingsBtn');
@@ -2388,4 +2424,155 @@ export async function openStSettingsModal() {
       <div class="modal-body" style="color:var(--seal);">${esc(e.message)}</div>`;
     $('#modalDialog').querySelectorAll('[data-close-modal]').forEach((b) => b.addEventListener('click', closeModal));
   }
+}
+
+export async function openWorkshopModal() {
+  const seq = openDialog(`
+    <div class="modal-head">
+      <span class="modal-title">LoreCodex 创意工坊（在线索引库）</span>
+      <button class="btn-ghost" data-close-modal>✕</button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <input id="wsUrlInput" type="url" value="${esc(getWorkshopUrl())}" placeholder="https://workshop.lena114.cc.cd" style="flex:1;min-width:220px;" />
+        <button id="wsRefreshBtn" type="button" class="btn-sm btn-seal">刷新工坊</button>
+        <a id="wsOpenWebBtn" class="btn-sm" href="${esc(getWorkshopUrl())}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">打开工坊网页 / 上传 ↗</a>
+      </div>
+      <div style="padding:10px 12px;border:1px solid var(--rule);border-radius:var(--radius-sm);background:var(--surface-soft, rgba(128,128,128,0.05));font-size:12.5px;line-height:1.65;">
+        <div style="font-weight:600;margin-bottom:4px;">如何使用创意工坊（零 LLM 建库费）</div>
+        <div>① <b>找书用</b>：在下方选书点「搭配原著安装」，选择您自备的原著 <code>.txt / .md / .epub</code>，3 秒按章节与锚点无损合体；</div>
+        <div>② <b>分享书</b>：点右上角「打开工坊网页 / 上传」，把您已有的 <code>.lorepack.json</code> 或「导出仅索引 (.loreindex)」直接拖入网页即可（浏览器本地自动剥离正文，原著绝不上传）。</div>
+      </div>
+      <input id="wsSearchInput" type="search" placeholder="筛选书名、作者或标签..." />
+      <div id="wsListWrap" style="display:flex;flex-direction:column;gap:10px;max-height:54vh;overflow-y:auto;">
+        <div class="pane-sub">正在连接创意工坊...</div>
+      </div>
+      <input id="wsLocalSourceInput" type="file" accept=".txt,.md,.epub" style="display:none;" />
+    </div>
+    <div class="modal-foot">
+      <button data-close-modal>关闭</button>
+    </div>
+  `);
+
+  $('#modalDialog').querySelectorAll('[data-close-modal]').forEach((b) => b.addEventListener('click', closeModal));
+
+  let allPacks = [];
+  let pendingPack = null;
+  const srcInput = $('#wsLocalSourceInput');
+
+  const renderPacks = () => {
+    const wrap = $('#wsListWrap');
+    if (!wrap || seq !== modalSeq) return;
+    const kw = ($('#wsSearchInput')?.value || '').trim().toLowerCase();
+    const list = kw
+      ? allPacks.filter((p) =>
+          `${p.title || ''} ${p.author || ''} ${(p.tags || []).join(' ')} ${p.category || ''}`.toLowerCase().includes(kw)
+        )
+      : allPacks;
+
+    if (!list.length) {
+      wrap.innerHTML = `<div class="pane-sub" style="padding:20px;text-align:center;border:1px dashed var(--rule);border-radius:var(--radius-sm);">当前工坊还没有匹配的索引典籍；可点击右上角「打开工坊网页 / 上传」捐赠第一部 <code>.loreindex.json</code>！</div>`;
+      return;
+    }
+
+    wrap.innerHTML = list.map((p) => {
+      const cov = Number(p.llm_coverage) || 0;
+      const charsStr = (Number(p.total_chars) || 0) >= 10000
+        ? `${((Number(p.total_chars) || 0) / 10000).toFixed(1)} 万字`
+        : `${Number(p.total_chars) || 0} 字`;
+      const gzKb = Math.max(1, Math.round((Number(p.gzip_size) || 0) / 1024));
+      const coverHtml = p.has_cover && p.cover_url
+        ? `<img src="${esc(p.cover_url)}" alt="" style="width:50px;height:74px;object-fit:cover;border-radius:4px;flex-shrink:0;border:1px solid var(--rule);" />`
+        : `<div style="width:50px;height:74px;border-radius:4px;flex-shrink:0;background:var(--accent-soft, rgba(160,120,60,0.14));display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;color:var(--seal);">${esc(String(p.title || '典').slice(0, 1))}</div>`;
+      return `
+        <div class="lib-card" style="display:flex;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--rule);border-radius:var(--radius-sm);">
+          ${coverHtml}
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <b style="font-size:13.5px;">${esc(p.title)}</b>
+              <span class="pane-sub" style="margin:0;">${esc(p.author || '佚名')} · ${esc(p.category || '典籍')}</span>
+              <span class="lib-badge" style="font-size:11px;">LLM ${cov}%</span>
+            </div>
+            <div class="pane-sub" style="margin:0;">
+              ${p.arcs_count || 0} 章 / ${p.scenes_count || 0} 幕 · ${charsStr} · 索引 ${gzKb} KB · ${p.downloads || 0} 下载
+            </div>
+            ${p.source_hint ? `<div class="pane-sub" style="margin:0;color:var(--ink-soft);">推荐原著：${esc(p.source_hint)}</div>` : ''}
+          </div>
+          <button type="button" class="btn-sm btn-seal" data-ws-install="${esc(p.id)}" style="flex-shrink:0;">搭配原著安装</button>
+        </div>`;
+    }).join('');
+
+    wrap.querySelectorAll('[data-ws-install]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = allPacks.find((x) => x.id === btn.dataset.wsInstall);
+        if (!target || !srcInput) return;
+        pendingPack = target;
+        srcInput.value = '';
+        srcInput.click();
+      });
+    });
+  };
+
+  srcInput?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !pendingPack) return;
+    const packMeta = pendingPack;
+    pendingPack = null;
+    const cid = suggestCorpusId(packMeta.slug || packMeta.id, state.corpora.map((c) => c.id));
+    showToast(`正在从工坊拉取《${packMeta.title}》索引并与本地原著缝合...`, 'ok');
+    try {
+      const res = await installWorkshopPackWithLocalSource({
+        packMeta,
+        sourceFile: file,
+        corpusId: cid,
+        name: packMeta.title,
+      });
+      const jobId = res?.job?.id;
+      let finalJob = res?.job;
+      if (jobId && finalJob?.status === 'running') {
+        for (let i = 0; i < 60; i++) {
+          await new Promise((r) => setTimeout(r, 300));
+          const poll = await fetchJob(jobId);
+          finalJob = poll?.job || finalJob;
+          if (finalJob.status === 'done' || finalJob.status === 'error') break;
+        }
+      }
+      if (finalJob?.status === 'error') {
+        throw new Error(finalJob.error || '缝合失败');
+      }
+      const hr = finalJob?.hydrationReport;
+      const rateStr = hr ? `（对齐 ${hr.matchedArcs}/${hr.totalArcs} 章，${hr.matchRate}%）` : '';
+      showToast(`《${packMeta.title}》缝合入库成功！${rateStr}`, 'ok');
+      const listRes = await fetchCorpora();
+      state.corpora = listRes.corpora || [];
+      await actions.switchCorpus?.(cid);
+      if (seq === modalSeq) closeModal();
+    } catch (err) {
+      showToast('工坊安装失败: ' + err.message, 'err');
+    }
+  });
+
+  const loadRegistry = async () => {
+    const wrap = $('#wsListWrap');
+    const urlVal = ($('#wsUrlInput')?.value || '').trim();
+    const saved = setWorkshopUrl(urlVal);
+    const openWeb = $('#wsOpenWebBtn');
+    if (openWeb) openWeb.href = saved;
+    if (wrap) wrap.innerHTML = '<div class="pane-sub">正在拉取创意工坊目录...</div>';
+    try {
+      const reg = await fetchWorkshopRegistry(saved);
+      if (seq !== modalSeq) return;
+      allPacks = reg.packs || [];
+      renderPacks();
+    } catch (e) {
+      if (seq !== modalSeq) return;
+      if (wrap) {
+        wrap.innerHTML = `<div class="pane-sub" style="color:var(--seal);padding:12px;border:1px dashed var(--seal);border-radius:var(--radius-sm);">连接工坊失败：${esc(e.message)}</div>`;
+      }
+    }
+  };
+
+  $('#wsRefreshBtn')?.addEventListener('click', loadRegistry);
+  $('#wsSearchInput')?.addEventListener('input', renderPacks);
+  loadRegistry();
 }

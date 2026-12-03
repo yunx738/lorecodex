@@ -46,6 +46,7 @@ function normalizeCorpusConfig(raw, corpusId) {
       enabled: Boolean(sg.enabled),
       order_label: String(sg.order_label || '章节进度').trim(),
       default_max_order: normalizeOrder(sg.default_max_order),
+      hard_cap: normalizeOrder(sg.hard_cap),
     },
     hierarchy: {
       auto_series_threshold: Math.max(20, Number(hier.auto_series_threshold) || 250),
@@ -197,6 +198,38 @@ function buildTools({ corpusConfig, stats, categories, seriesList, toneTags, has
     },
   });
 
+  tools.push({
+    type: 'function',
+    function: {
+      name: 'crossfire_search',
+      description: '【首选全库高速定位雷达】一步完成跨卷全库目录语义定位与正文精排（支持 Gemini Decision 三池决策 / 小分块高并发 Rerank / 混合交火），直接返回最相关的 Top 18~24 幕 node_id 与摘要。凡涉及人物性格/过往、跨章剧情、事件来龙去脉，Turn 1 应优先调用本工具（传入提炼后的干净查询意图），可并行 1 次 grep_scenes 补扫精确专有名词或冷门台词，避免多轮翻目录。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '提炼后的干净查询意图（消解代词、带上角色名或核心事件）' },
+          limit: { type: 'integer', description: '返回候选条数（3~24，默认 18）' },
+        },
+        required: ['query'],
+      },
+    },
+  });
+
+  tools.push({
+    type: 'function',
+    function: {
+      name: 'get_character_timeline',
+      description: '【人物全量时间线 · 100% 覆盖无遗漏】按时间线一次性列出指定角色（自动展开全部别名）在整本书中出场过的全部篇章与每一幕摘要。凡涉及“总结某人一整本书做过什么 / 从头到尾的完整过往 / 人物弧光”，Turn 1 应直接调用本工具拿全量编年史，再挑最关键的 4~10 幕批量 read_scene 精读原文。',
+      parameters: {
+        type: 'object',
+        properties: {
+          character: { type: 'string', description: '角色名或别名（如 可露凯、AR15、黑眼、星渊）' },
+          category: { type: 'string', description: '可选：限定分类/分部（留空则全书 100% 覆盖）' },
+        },
+        required: ['character'],
+      },
+    },
+  });
+
   if (hasFallback) {
     tools.push({
       type: 'function',
@@ -231,6 +264,7 @@ function buildSystemPrompt({
   hasFallback = false,
   visibleArcsCount = 0,
   queryContext = '',
+  customRetrievalPrompt = '',
 }) {
   const autoThreshold = corpusConfig?.hierarchy?.auto_series_threshold || 250;
   const needSeriesFirst = hasSeriesTool && visibleArcsCount > autoThreshold;
@@ -281,14 +315,19 @@ function buildSystemPrompt({
     ? '\n  "selected_chunks": ["可选 chunk_id，否则 []"],'
     : '';
 
+  const customPromptText = String(customRetrievalPrompt || '').trim();
+  const customBlock = customPromptText
+    ? `\n\n【用户自定义检索指令（在不破坏上述工具核实与严格 JSON 输出协议的前提下优先遵循）】\n${customPromptText}`
+    : '';
+
   return `你是《${corpusConfig.name}》树形记忆检索 Agent，负责核实原著文本供正文衔接（${stats.arcs} 卷 / ${stats.scenes} 幕 / ${formatCharCount(stats.total_chars)}；分类：${categories.join('、') || '通用'}${toneTags.length ? `；tone：${toneTags.join('、')}` : ''}）。
 ${corpusConfig.world_premise}
 ${spoilerBlock}${glossaryBlock}
 【规则】
 ${gateRule}未收录原创/外部设定${ocHint}直接 skip。
-2. 寻路：若【图书馆管理员笔记】与当前问题相关，首轮直接 \`read_scene\` 核实所列节点；否则${turn1Rule}${fallbackStep}。\`read_scene\` 尽量批量读（最多 10 个），\`selected_nodes\` 必须经 \`read_scene\` 核实，严禁编造。
-3. 选幕（上限 ${maxScenes} 幕${maxChars ? ` / ${maxChars.toLocaleString()} 字` : ''}）：定点查证 1~3 幕（注意连读相邻幕）；宏观/群像/势力过往 4~10 幕并跨阶段全分支覆盖，宏观脉络可填 \`selected_arcs\`（1~10 个）${toneRoutingExtra}。
-4. 原作未载：对话提及的往事可能来自同人、角色卡或本局经历。\`grep_scenes\` 未命中先翻相关人物目录（\`list_story_arcs\` + \`get_arc_scenes\`）一轮；仍找不到即停搜，最多再 \`read_scene\` 一次补原作人物/地点背景后输出（无背景则 skip）。\`guide\` 只写“此事原作未载”及原作能对上的部分，不否定或纠正用户。
+2. 寻路：若【图书馆管理员笔记】与当前问题相关，首轮直接 \`read_scene\` 核实所列节点；否则：**总结某人物全书/跨代完整过往或性格弧光时，Turn 1 优先调用 \`get_character_timeline\` 拿 100% 覆盖全量编年史**；查询具体事件、因果或细节时，**Turn 1 优先调用 \`crossfire_search\`（单主题只调 1 次；仅当存在独立第二子主题或首轮明显未命中时最多补 1 次，上限 2 次；传入提炼后的干净查询意图，一步直达全库 Top 18~24 候选幕；若有精确冷门词/台词可并行 1 次 \`grep_scenes\`）**${fallbackStep}，Turn 2 直接批量 \`read_scene\`（最多 10 个）精读核实，其余细节补漏优先用本地零成本的 \`grep_scenes\` / \`get_arc_scenes\` / \`get_character_timeline\`。\`selected_nodes\` 必须经 \`read_scene\` 核实，严禁编造。
+3. 选幕（上限 ${maxScenes} 幕${maxChars ? ` / ${maxChars.toLocaleString()} 字` : ''}）：紧扣当前对话直接焦点，**严禁发散联想外围大设定或无关背景词**（够答即停、勿画蛇添足）；定点查证 1~3 幕（注意连读相邻幕）；宏观/群像/势力过往 4~10 幕并跨阶段覆盖，宏观脉络可填 \`selected_arcs\`（1~10 个）${toneRoutingExtra}。
+4. 原作未载：对话提及的往事可能来自同人、角色卡或本局经历。\`grep_scenes\` 未命中可先尝试 \`crossfire_search\` 或翻相关人物目录（\`list_story_arcs\` + \`get_arc_scenes\`）一轮；仍找不到即停搜，最多再 \`read_scene\` 一次补原作人物/地点背景后输出（无背景则 skip）。\`guide\` 只写“此事原作未载”及原作能对上的部分，不否定或纠正用户。
 5. 停止调工具后仅输出单个严格 JSON：
 {
   "skip": false,
@@ -297,7 +336,7 @@ ${gateRule}未收录原创/外部设定${ocHint}直接 skip。
   "timeline_note": "时间线阶段或跨度",
   "guide": "结构化导读并标注 [node_id]",
   "memory_note": {"topic": "可选：8~24字主题（仅核实有复用价值的原文时填）", "triggers": ["3~6个角色+场景线索词"], "summary": "1句话路标"}
-}`;
+}${customBlock}`;
 }
 
 /** 本局记忆召回：数据库插件附在用户消息里的「编号(摘要)」条目，由扩展端提取后传入。 */
