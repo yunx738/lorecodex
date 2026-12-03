@@ -2329,6 +2329,10 @@ export async function openStSettingsModal() {
               <span><b>重roll 时复用上次检索</b>（用户消息没变就不再调用旁路模型）</span>
             </label>
             <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;">
+              <input id="stRetrieveBeforePlot" type="checkbox" ${st.retrieveBeforePlot !== false ? 'checked' : ''} style="width:auto;" />
+              <span><b>推进前找原作参考</b>（开启：数据库剧情推进前先检索并注入原作；关闭：纯召回省 token，仅在正式生成前检索）</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;">
               <input id="stLocalMode" type="checkbox" ${st.localMode !== false ? 'checked' : ''} style="width:auto;" />
               <span><b>使用纯前端免后台引擎</b>（取消勾选则连接下方外部 Node 服务端）</span>
             </label>
@@ -2388,6 +2392,7 @@ export async function openStSettingsModal() {
           storageMode: nextStorageMode,
           retrievalMode: $('#stRetrievalMode')?.value === 'low-cost' ? 'low-cost' : 'agent',
           reuseOnReroll: $('#stReuseOnReroll').checked,
+          retrieveBeforePlot: $('#stRetrieveBeforePlot').checked,
           ragServer: $('#stRagServer').value.trim() || 'http://127.0.0.1:5240',
           customXmlTag: $('#stXmlTag').value.trim(),
           customHeader: $('#stHeader').value,
