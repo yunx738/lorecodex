@@ -3234,6 +3234,82 @@ async function testMcpAndBrowserEngine() {
         });
         assert.strictEqual(chunkOut.candidates[0]?.node_id, 's2', 'runChunkedRerankSearch must rank highest-scoring scene #1');
         assert.strictEqual(chunkOut.vectorStatus, 'chunked-rerank');
+
+        // 5n) SubQ SystemOne compatibility (single-pool <=120 arcs, Bearer auth, state field) & large-arc climax preservation (>8 scenes)
+        let subqShot1 = 0;
+        let subqShot2 = 0;
+        let subqSawScene17 = false;
+        const bigArc = {
+          arc: { arc_id: 'big1', category: '主线', title: '主线第15章《希岸深渊》', characters: ['欧菲露妮'], description: '乐园计划终局' },
+          scenes: Array.from({ length: 20 }, (_, i) => ({
+            node_id: `b_${i + 1}`,
+            title: i === 16 ? '欧菲露妮的告别与遗忘' : `过渡幕${i + 1}`,
+            summary: i === 16 ? '欧菲露妮把自己留在希岸空间' : '常规推进',
+            order: i + 1,
+          })),
+        };
+        globalThis.fetch = async (url, init = {}) => {
+          assert(String(url).endsWith('/v1/systemone'), 'SystemOne base URL must resolve to /v1/systemone');
+          assert(String(init.headers?.Authorization || '').startsWith('Bearer sk-'), 'Custom/SystemOne key must send Bearer auth header');
+          const body = JSON.parse(String(init.body || '{}'));
+          assert.strictEqual(typeof body.state, 'string', 'SubQ payload must use state instead of input');
+          const qKeys = Object.keys(body.questions || {});
+          const answers = {};
+          if (qKeys.some((k) => k.startsWith('a_'))) {
+            subqShot1 += 1;
+            for (const k of qKeys) {
+              assert(body.questions[k].criteria?.true && body.questions[k].criteria?.false, 'SubQ noul must include criteria');
+              answers[k] = { type: 'noul', noul: 0.9 };
+            }
+          } else {
+            subqShot2 += 1;
+            if (body.state.includes('欧菲露妮的告别与遗忘')) subqSawScene17 = true;
+            for (const k of qKeys) {
+              const idx = Number(k.slice(2));
+              const m = body.state.match(new RegExp(`\\[S${idx}\\][^\\n]*`));
+              const isClimax = m && m[0].includes('欧菲露妮的告别与遗忘');
+              answers[k] = { type: 'score', score: isClimax ? 2.9 : 0.2 };
+            }
+          }
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 320, output_tokens: 0 } }) };
+        };
+        const subqOut = await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', [bigArc], {
+          decisionBase: 'https://api.subq.ai/v1',
+          decisionKeys: 'sk-subq-test',
+          decisionModel: 'subq-snap-1.2',
+          limit: 5,
+        });
+        assert.strictEqual(subqShot1, 1, 'SubQ with <=120 arcs must use single unpooled Shot 1');
+        assert.strictEqual(subqShot2, 1, 'SubQ must run 1 Shot 2 scoring call');
+        assert.strictEqual(subqSawScene17, true, 'Large-arc scene #17/20 must NOT be truncated away in Shot 2');
+        assert.strictEqual(subqOut.candidates[0]?.node_id, 'b_17', 'Climax scene #17/20 must rank #1');
+        assert.strictEqual(subqOut.inputTokens, 640, 'SubQ usage.input_tokens must be accumulated');
+
+        // 5o) Advanced retrievalLimits: 0 = explicitly unlimited, honored verbatim without silent clamping
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit(0, 120), Infinity, '0 must resolve to Infinity (unlimited)');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit('0', 120), Infinity, '"0" must resolve to Infinity');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit(250, 120), 250, 'custom positive limit must be preserved verbatim');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit('', 120), 120, 'blank must fall back to default');
+        const unlimOut = await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', [bigArc], {
+          decisionBase: 'https://custom-relay.example.com/v1/systemone',
+          decisionKeys: 'sk-custom-test',
+          decisionModel: 'custom-decision-v2',
+          retrievalLimits: { decisionBatchSize: 0, shot2Budget: 0, maxPerArc: 0 },
+          limit: 6,
+        });
+        assert.strictEqual(unlimOut.candidates.length, 6, 'maxPerArc=0 must allow all 6 scenes from the same arc without capping');
+
+        // 5p) Unified prompts.js: dynamic fastEngine routing, dynamic retrievalLimits, zero corpus-specific examples
+        const legacyTools = shared.prompts.buildAgentTools({ corpusName: '测试书库', fastEngine: 'legacy', retrievalLimits: { maxReadScenes: 0, maxExpandArcs: 0 } });
+        const legacyToolsJson = JSON.stringify(legacyTools);
+        assert(!legacyToolsJson.includes('可露凯') && !legacyToolsJson.includes('AR15'), 'generic tool schema must not hardcode corpus character names');
+        assert(legacyToolsJson.includes('不限数量'), 'retrievalLimits=0 must be reflected in tool descriptions');
+        const legacyPrompt = shared.prompts.buildAgentSystemPrompt({ corpusConfig: { name: '测试书库' }, stats: { arcs: 10, scenes: 20, total_chars: 10000 }, fastEngine: 'legacy' });
+        const decPrompt = shared.prompts.buildAgentSystemPrompt({ corpusConfig: { name: '测试书库' }, stats: { arcs: 10, scenes: 20, total_chars: 10000 }, fastEngine: 'decision' });
+        assert(legacyPrompt.includes('以翻树'), 'legacy mode prompt must prioritize tree navigation over crossfire_search');
+        assert(decPrompt.includes('crossfire_search') && decPrompt.includes('get_arc_scenes'), 'decision mode prompt must combine crossfire_search with get_arc_scenes');
+        const lcFullPrompt = shared.prompts.buildLowCostSystemPrompt({ corpusConfig: { name: '测试书库' }, fullText: true, maxScenes: 6 });
+        assert(lcFullPrompt.includes('完整无损原文') && lcFullPrompt.includes('最多 6 幕'), 'low-cost fullText prompt must reflect full-text mode and user maxScenes');
       } finally {
         globalThis.fetch = origFetch;
       }

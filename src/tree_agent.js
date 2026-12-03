@@ -489,6 +489,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const bm25fIdx = getBm25fIndex(retrieval);
     const signals = bm25fIdx.extractQuerySignals(q, '', { expandAliases: grepEngine.expandAliases });
     const { grepHits, grepHitMap } = runGrepCrossFire(signals, obiById, maxOrder, { defaultLimit: 18, cameoBoost: false });
+    const fastBm25Hits = bm25fIdx.searchGroups(signals.bm25Groups || [], { allowedIds: new Set(obiById.keys()), limit: 80 });
 
     // Fast zero-vector engines: Gemini Decision (with instant failover to chunked-rerank on 429)
     const fastEngine = typeof retrieval.resolveFastEngine === 'function' ? retrieval.resolveFastEngine(effectiveCfg) : 'legacy';
@@ -507,6 +508,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           decisionModel: effectiveCfg.decisionModel,
           aliases: corpusConfig.aliases || [],
           grepHits,
+          bm25Hits: fastBm25Hits,
+          retrievalLimits: effectiveCfg.retrievalLimits,
           limit: cap,
         });
         if (decRes.candidates.length) {
@@ -528,6 +531,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           rerankModel: effectiveCfg.rerankModel,
           aliases: corpusConfig.aliases || [],
           grepHits,
+          bm25Hits: fastBm25Hits,
+          retrievalLimits: effectiveCfg.retrievalLimits,
           limit: cap,
         });
         if (rrRes.candidates.length) {
@@ -771,7 +776,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
         const toneStr = (arc.tone_tags || []).length ? ` | 氛围:${arc.tone_tags.slice(0, 2).join(',')}` : '';
         const keyStr = keyPreview ? ` | 节选:${keyPreview}` : '';
         rows.push(
-          `[${arc.arc_id}] ${orderStr}${arc.title} | 人物:${(arc.characters || []).slice(0, 5).join(',')}${toneStr}${keyStr}${hitSceneNote} | ${String(arc.description || '').slice(0, 48)}`
+          `[${arc.arc_id}] ${orderStr}${arc.title} | 人物:${(arc.characters || []).join(',')}${toneStr}${keyStr}${hitSceneNote} | ${String(arc.description || '')}`
         );
       }
 
@@ -795,7 +800,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
 
     if (name === 'get_arc_scenes') {
       const rawAids = args?.arc_ids ?? args?.arc_id ?? [];
-      const aids = (Array.isArray(rawAids) ? rawAids : [rawAids]).map((x) => String(x)).filter(Boolean).slice(0, 5);
+      const rawExp = effectiveCfg?.retrievalLimits?.maxExpandArcs;
+      const expCap = rawExp === 0 || rawExp === '0' ? Infinity : (Number(rawExp) > 0 ? Math.floor(Number(rawExp)) : 12);
+      const rawAidsList = (Array.isArray(rawAids) ? rawAids : [rawAids]).map((x) => String(x)).filter(Boolean);
+      const aids = Number.isFinite(expCap) ? rawAidsList.slice(0, expCap) : rawAidsList;
       const out = [];
       let sceneCount = 0;
 
@@ -848,7 +856,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     if (name === 'read_scene') {
       const rawSids =
         args?.scene_node_ids ?? args?.node_ids ?? args?.scene_ids ?? args?.node_id ?? args?.scene_id ?? args?.id ?? [];
-      const sids = (Array.isArray(rawSids) ? rawSids : [rawSids]).map(normalizeNodeId).filter(Boolean).slice(0, 10);
+      const rawRead = effectiveCfg?.retrievalLimits?.maxReadScenes;
+      const readCap = rawRead === 0 || rawRead === '0' ? Infinity : (Number(rawRead) > 0 ? Math.floor(Number(rawRead)) : 10);
+      const rawSidsList = (Array.isArray(rawSids) ? rawSids : [rawSids]).map(normalizeNodeId).filter(Boolean);
+      const sids = Number.isFinite(readCap) ? rawSidsList.slice(0, readCap) : rawSidsList;
       const focusQuery = String(args?.focus_query || '').trim();
       const focusTerms = focusQuery
         ? [
@@ -1020,6 +1031,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       const tl = state.retrieval.buildCharacterTimeline(ch, getVisibleArcs(maxOrder), {
         aliases: corpusConfig.aliases || [],
         category: args?.category || '',
+        maxChars: effectiveCfg?.retrievalLimits?.timelineMaxChars,
       });
       tl.arcIds.forEach((id) => state.traversal.listedArcs.add(id));
       return {
@@ -1088,32 +1100,50 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     };
   }
 
-  function buildArcOutlines(wantedArcIds, maxOrder) {
-    const ids = [...new Set((wantedArcIds || []).map((x) => String(x).trim()).filter((id) => arcMap.has(id)))].slice(0, 10);
-    const allowedIds = ids.filter((aid) => isOrderAllowed(arcMap.get(aid)?.order, maxOrder));
-    if (!allowedIds.length) return [];
-    const perArcBudget = Math.max(800, Math.floor(10000 / allowedIds.length));
+  function buildArcOutlines(wantedArcIds, maxOrder, { readSceneIds = null, selectedNodeIds = null, guide = '' } = {}) {
+    const selectedSet = new Set(selectedNodeIds || []);
+    const interpretedSet = new Set();
+    for (const id of readSceneIds || []) {
+      const s = String(id || '').trim();
+      if (s && !selectedSet.has(s)) interpretedSet.add(s);
+    }
+    const guideMatches = String(guide || '').match(/\[(\d{3,6}|[a-zA-Z0-9_-]{2,24})\]/g) || [];
+    for (const raw of guideMatches) {
+      const id = raw.slice(1, -1).trim();
+      if (id && !selectedSet.has(id) && nodeMap.has(id)) interpretedSet.add(id);
+    }
 
-    return allowedIds
+    const arcIdOrder = [];
+    const seenArcs = new Set();
+    const addArc = (aid) => {
+      const k = String(aid || '').trim();
+      if (!k || seenArcs.has(k) || !arcMap.has(k)) return;
+      if (!isOrderAllowed(arcMap.get(k)?.order, maxOrder)) return;
+      seenArcs.add(k);
+      arcIdOrder.push(k);
+    };
+    for (const x of wantedArcIds || []) addArc(x);
+    for (const nid of interpretedSet) {
+      const rec = nodeMap.get(nid);
+      if (rec?.arc_id) addArc(rec.arc_id);
+    }
+    if (!arcIdOrder.length) return [];
+
+    return arcIdOrder
       .map((aid) => {
         const arc = arcMap.get(aid);
-        const scenes = (arc.scenes || []).filter((s) => isOrderAllowed(effectiveSceneOrder(s, arc), maxOrder));
-        if (!scenes.length && (arc.scenes || []).length > 0) return null;
-        const lines = [];
-        let used = 0;
-        const sumCap = scenes.length > 18 ? 70 : 120;
-        for (let i = 0; i < scenes.length; i++) {
-          const s = scenes[i];
+        const visibleScenes = (arc.scenes || []).filter((s) => isOrderAllowed(effectiveSceneOrder(s, arc), maxOrder));
+        if (!visibleScenes.length && (arc.scenes || []).length > 0) return null;
+        // Only pass scenes actually read or cited by the model (never dump unrelated filler scenes from the arc)
+        const relevantScenes = visibleScenes.filter((s) => interpretedSet.has(String(s.node_id)));
+        const lines = relevantScenes.map((s) => {
           const sum = String(s.summary || '').replace(/\s+/g, ' ').trim();
-          const shortSum = sum.length > sumCap ? sum.slice(0, sumCap) + '…' : sum;
-          const line = `${i + 1}. [${s.node_id}] ${s.title}${shortSum ? `：${shortSum}` : ''}`;
-          if (used + line.length > perArcBudget && lines.length >= 3) {
-            lines.push(`…（本卷共 ${scenes.length} 幕，后续 ${scenes.length - i} 幕从略）`);
-            break;
-          }
-          lines.push(line);
-          used += line.length + 1;
-        }
+          return `- [${s.node_id}] ${s.title}${sum ? `：${sum}` : ''}`;
+        });
+        const outlineText = lines.length
+          ? lines.join('\n')
+          : (String(arc.description || '').trim() ? `（卷总览）${String(arc.description).trim()}` : '');
+        if (!outlineText) return null;
         return {
           arc_id: aid,
           title: arc.title,
@@ -1121,9 +1151,9 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           category: arc.category,
           order: arc.order ?? null,
           description: arc.description || '',
-          scene_count: scenes.length,
+          scene_count: relevantScenes.length || visibleScenes.length,
           total_chars: arc.total_chars || 0,
-          outline_text: lines.join('\n'),
+          outline_text: outlineText,
         };
       })
       .filter(Boolean);
@@ -1300,7 +1330,11 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
         : String(rawAnswer || '').replace(/```[\s\S]*?```/g, '').trim().slice(0, 600);
     const timeline_note =
       parsed && typeof parsed.timeline_note === 'string' ? parsed.timeline_note.trim() : '';
-    const outlines = buildArcOutlines(Array.isArray(parsed?.selected_arcs) ? parsed.selected_arcs : [], maxOrder);
+    const outlines = buildArcOutlines(Array.isArray(parsed?.selected_arcs) ? parsed.selected_arcs : [], maxOrder, {
+      readSceneIds: state.traversal.readScenes,
+      selectedNodeIds: finalScenes.map((s) => s.node_id),
+      guide,
+    });
     const usedFallback = finalChunks.length > 0 || state.fallbackHits.size > 0;
 
     if (!finalScenes.length && !finalChunks.length && !outlines.length && !guide) {
@@ -1421,7 +1455,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     };
   }
 
-  async function searchLowCost(payload, effectiveCfg, { t0, maxOrder, maxScenes, pov, visibleArcs, retrieval }) {
+  async function searchLowCost(payload, effectiveCfg, { t0, maxOrder, maxScenes, pov, visibleArcs, retrieval, prompts }) {
     const query = String(payload.query || '').trim();
     const recentChat = Array.isArray(payload.recentChat) ? payload.recentChat : [];
     const sessionRecall = Array.isArray(payload.sessionRecall) ? payload.sessionRecall : [];
@@ -1531,6 +1565,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           decisionModel: effectiveCfg.decisionModel,
           aliases: corpusConfig.aliases || [],
           grepHits: fastGrep,
+          bm25Hits,
+          retrievalLimits: effectiveCfg.retrievalLimits,
           limit: 22,
         });
         if (fastRes.candidates.length) {
@@ -1557,6 +1593,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           rerankModel: effectiveCfg.rerankModel,
           aliases: corpusConfig.aliases || [],
           grepHits: fastGrep,
+          bm25Hits,
+          retrievalLimits: effectiveCfg.retrievalLimits,
           limit: 22,
         });
         if (fastRes.candidates.length) {
@@ -1676,17 +1714,23 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       };
     }
 
-    const sourceLabelMap = { vector: '向量', bm25: '词法', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排' };
+    const feedFullText = Boolean(effectiveCfg?.retrievalLimits?.lowCostFullText);
+    const sourceLabelMap = { bm25: '词法', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排', decision: '决策' };
     const candBlock = candidates
       .map((c, idx) => {
         const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (sourceLabelMap[s] || s)));
         if (c._grep?.cameo) tags.push('客串');
         const tagStr = tags.length ? `[${tags.join('+')}]` : '';
         const head = `${idx + 1}. [${c.node_id}]${c.order ? `(序${c.order})` : ''}${tagStr} ${c.text}`;
+        if (feedFullText) {
+          const rawEntry = Object.prototype.hasOwnProperty.call(textsData, c.node_id) ? textsData[c.node_id] : null;
+          const body = stripMarkup(typeof rawEntry === 'string' ? rawEntry : String(rawEntry?.text || '')).trim();
+          return body ? `${head}\n${body}` : head;
+        }
         const snip = c._grep?.snippet ? `\n   ↳ 正文线索: ${c._grep.snippet.slice(0, 120)}` : '';
         return head + snip;
       })
-      .join('\n');
+      .join(feedFullText ? '\n\n' : '\n');
     const recentBlock = recentChat
       .slice(-5)
       .map((m) => {
@@ -1695,39 +1739,24 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       })
       .filter(Boolean)
       .join('\n');
-    const glossaryList = Array.isArray(corpusConfig.glossary) ? corpusConfig.glossary : [];
-    const queryLow = queryContext.toLowerCase();
-    const filteredGlossary = glossaryList.length <= 8
-      ? glossaryList
-      : glossaryList.filter((entry) => {
-          const head = String(entry || '').replace(/^[\s\-•*·]+/, '').split(/[:：]/)[0].trim().toLowerCase();
-          return head && (queryLow.includes(head) || signals.canonicalEntities.some((e) => head.includes(e.toLowerCase())));
-        }).slice(0, 8);
-    const glossaryBlock = filteredGlossary.length ? `\n【相关设定术语】\n${filteredGlossary.join('\n')}\n` : '';
-    const premiseBlock = corpusConfig.world_premise ? `\n【世界观前提】\n${String(corpusConfig.world_premise).slice(0, 260)}\n` : '';
     const librarianHints = formatLibrarianHints(matchedNotes);
     const normRecall = normalizeSessionRecall(sessionRecall);
-    const repLimit = Math.min(maxScenes, 3);
-    const customPromptText = String(effectiveCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '').trim();
-    const customBlock = customPromptText
-      ? `\n【用户自定义检索指令（在不破坏严格 JSON 输出与候选 node_id 约束的前提下优先遵循）】\n${customPromptText}\n`
-      : '';
-    const sysPrompt =
-      `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由「领域词法 BM25F + 正文精确扫描 + 邻幕脉络」为你初筛出最多 24 条跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
-      `请先通览全部候选书腰与正文线索把握完整脉络，结合最近对话消解指代，只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
-      `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"],"guide":"完整脉络导读（跨章节大题可写3~5句覆盖全阶段，skip时为空）"}\n` +
-      `规则：\n` +
-      `1) 若当前消息只是纯日常闲聊或原作未载的同人/原创设定，务必设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
-      `2) 优先采信多路交叉命中（如[决策/精排+词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最具代表性的 1~${repLimit} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（最多 8 条，只注入精炼脉络大纲不塞原文）。\n` +
-      `3) 所有 node_id 必须来自下方候选列表，严禁编造。\n` +
-      (pov ? `4) 当前检索视角角色：${pov}。\n` : '') +
-      customBlock;
+    const sysPrompt = prompts.buildLowCostSystemPrompt({
+      corpusConfig,
+      queryContext,
+      canonicalEntities: signals.canonicalEntities || [],
+      maxScenes,
+      pov,
+      fastEngine,
+      fullText: feedFullText,
+      customRetrievalPrompt: effectiveCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
+    });
     const userPrompt =
       (normRecall.length ? `【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解指代）\n${normRecall.join('\n')}\n\n` : '') +
       (librarianHints ? `${librarianHints}\n\n` : '') +
       (recentBlock ? `【近期对话】（仅用于理解上下文指代，不要把前几轮旧话题当成检索目标）\n${recentBlock}\n\n` : '') +
       `【本轮用户输入】\n${query || onDemand}\n\n` +
-      `【候选目录书腰（仅可从中挑选 node_id）】\n${candBlock}`;
+      `【${feedFullText ? '候选完整原文' : '候选目录书腰'}（仅可从中挑选 node_id）】\n${candBlock}`;
 
     const tReq = Date.now();
     const res = await callChat({
@@ -1908,22 +1937,24 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       throw new Error('chatBase or chatKey not configured');
     }
 
-    const { retrieval } = await loadSharedEngine();
+    const { retrieval, prompts } = await loadSharedEngine();
     const visibleArcs = getVisibleArcs(maxOrder);
     const retrievalMode = String(payload.retrievalMode || effectiveCfg?.retrievalMode || 'agent').trim().toLowerCase();
     if (retrievalMode === 'low-cost') {
-      return searchLowCost(payload, effectiveCfg, { t0, maxOrder, maxScenes, pov, visibleArcs, retrieval });
+      return searchLowCost(payload, effectiveCfg, { t0, maxOrder, maxScenes, pov, visibleArcs, retrieval, prompts });
     }
     const hasFallback = typeof fallbackSearchFn === 'function';
     const hasSeriesTool = seriesList.length >= 2;
-    const tools = buildTools({
-      corpusConfig,
-      stats,
+    const activeFastEngine = typeof retrieval.resolveFastEngine === 'function' ? retrieval.resolveFastEngine(effectiveCfg) : 'legacy';
+    const tools = prompts.buildAgentTools({
+      corpusName: corpusConfig.name,
       categories,
       seriesList,
       toneTags,
       hasSeriesTool,
       hasFallback,
+      fastEngine: activeFastEngine,
+      retrievalLimits: effectiveCfg.retrievalLimits,
     });
 
     const queryContext = [query, onDemand, pov, ...recentChat.slice(-6).map((m) => String(m?.text || ''))]
@@ -1942,11 +1973,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     });
     const librarianHints = formatLibrarianHints(matchedNotes);
 
-    const sysPrompt = buildSystemPrompt({
+    const sysPrompt = prompts.buildAgentSystemPrompt({
       corpusConfig,
       stats,
       categories,
-      seriesList,
       toneTags,
       onDemand: Boolean(onDemand),
       maxScenes,
@@ -1956,6 +1986,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       hasFallback,
       visibleArcsCount: visibleArcs.length,
       queryContext,
+      fastEngine: activeFastEngine,
+      retrievalLimits: effectiveCfg.retrievalLimits,
       customRetrievalPrompt: effectiveCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
     });
 
