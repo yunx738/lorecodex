@@ -426,8 +426,9 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
   }
 
   function getRerankConfig(effectiveCfg) {
+    const isLegacy = String(effectiveCfg?.fastEngine || 'auto').trim().toLowerCase() === 'legacy';
     const rerankModel = String(effectiveCfg?.rerankModel || '').trim();
-    const hasRerankCfg = Boolean(
+    const hasRerankCfg = !isLegacy && Boolean(
       rerankModel
       && String(effectiveCfg?.rerankBase || effectiveCfg?.chatBase || '').trim()
       && String(effectiveCfg?.rerankKey || effectiveCfg?.chatKey || '').trim()

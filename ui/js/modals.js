@@ -518,7 +518,7 @@ export async function openSettingsModal() {
                   <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' ? 'selected' : ''}>自动选择（有 Decision Key 走决策，仅配 Rerank 走小分块并发）</option>
                   <option value="decision" ${cfg.fastEngine === 'decision' ? 'selected' : ''}>Gemini Decision 动态分池并行（1.7s · 256K 全局语义）</option>
                   <option value="chunked-rerank" ${cfg.fastEngine === 'chunked-rerank' ? 'selected' : ''}>小分块高并发 Rerank（1.1s · 推荐免费 BGE-M3，免代理）</option>
-                  <option value="legacy" ${cfg.fastEngine === 'legacy' ? 'selected' : ''}>纯本地词法 + grep（离线）</option>
+                  <option value="legacy" ${cfg.fastEngine === 'legacy' ? 'selected' : ''}>纯本地词法 + grep（离线，关闭 Decision 与 Rerank）</option>
                 </select>
               </div>
             </div>

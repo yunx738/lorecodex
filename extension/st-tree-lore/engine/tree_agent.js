@@ -676,8 +676,9 @@ export function createBrowserTreeAgent(pack) {
         const hasLexicalAnchor = signals.primaryEntities.length > 0 || signals.quotedPhrases.length > 0 || signals.recentEntities.length > 0;
         const bm25Weight = hasLexicalAnchor ? 1.2 : 1.0;
 
+        const fastEngine = resolveFastEngine(apiCfg);
         const rerankModel = String(apiCfg.rerankModel || '').trim();
-        const hasRerankCfg = Boolean(
+        const hasRerankCfg = fastEngine !== 'legacy' && Boolean(
             rerankModel
             && String(apiCfg.rerankBase || apiCfg.chatBase || '').trim()
             && String(apiCfg.rerankKey || apiCfg.chatKey || '').trim()
@@ -705,7 +706,6 @@ export function createBrowserTreeAgent(pack) {
         // Zero-vector fast engines (Decision / Chunked Rerank) or optional Stage-2 Cross-Encoder Rerank
         let rerankStatus = hasRerankCfg ? 'skipped' : 'off';
         let rankedFused = [];
-        const fastEngine = resolveFastEngine(apiCfg);
         if (fastEngine === 'decision' || fastEngine === 'chunked-rerank') {
             const fastGrep = [
                 ...grepHits.map((g) => ({ node_id: g.node_id, score: g.score || 1, snippet: grepHitMap.get(g.node_id)?.snippet || '' })),
@@ -1205,7 +1205,7 @@ export function createBrowserTreeAgent(pack) {
         const grepHits = [...grepHitMap.values()].sort((a, b) => b.boost - a.boost);
 
         const rerankModel = String(apiCfg.rerankModel || '').trim();
-        const hasRerankCfg = Boolean(
+        const hasRerankCfg = fastEngine !== 'legacy' && Boolean(
             rerankModel
             && String(apiCfg.rerankBase || apiCfg.chatBase || '').trim()
             && String(apiCfg.rerankKey || apiCfg.chatKey || '').trim()
