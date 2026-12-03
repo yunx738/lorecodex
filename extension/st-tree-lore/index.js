@@ -76,6 +76,7 @@ const defaultSettings = {
     reasoningEffort: '',
     llmStream: true,
     reuseOnReroll: true,
+    retrieveBeforePlot: true,
     customXmlTag: '',
     customHeader: '',
     customPriorityRule: '',
@@ -1149,6 +1150,10 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
 globalThis.LoreCodexAPI = {
     async retrieveBeforePlot({ userMessage = '', hasExistingUserMessage = false, signal = null } = {}) {
         try {
+            const cfg = getSettings();
+            if (cfg.retrieveBeforePlot === false) {
+                return { ok: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+            }
             const ctx = getContext();
             const msgs = buildPrePlotMessages(ctx, userMessage, Boolean(hasExistingUserMessage));
             return await runLoreRetrieval(msgs, { externalSignal: signal || null, forPrePlot: true });
@@ -1207,6 +1212,7 @@ jQuery(async () => {
             depth: normalizeDepth(cfg.depth),
             pov: cfg.pov || '',
             reuseOnReroll: cfg.reuseOnReroll !== false,
+            retrieveBeforePlot: cfg.retrieveBeforePlot !== false,
             customXmlTag: cfg.customXmlTag || '',
             customHeader: cfg.customHeader || '',
             customPriorityRule: cfg.customPriorityRule || '',
@@ -1217,6 +1223,7 @@ jQuery(async () => {
 
     const syncUiFromCfg = () => {
         $('#lorecodex_enabled').prop('checked', Boolean(cfg.enabled));
+        $('#lorecodex_preplot').prop('checked', cfg.retrieveBeforePlot !== false);
         $('#lorecodex_corpus').val(cfg.corpus || '');
         const needsApi = !String(cfg.chatBase || '').trim() || !String(cfg.chatModel || '').trim();
         $('#lorecodex_api_banner').toggle(needsApi);
@@ -1614,6 +1621,15 @@ jQuery(async () => {
                         <button type="button" id="lorecodex_bind_toggle" class="lorecodex-ghost-btn lorecodex-bind-btn">绑角色</button>
                     </div>
 
+                    <div class="lorecodex-row" style="justify-content:space-between;align-items:center;">
+                        <span class="lorecodex-muted" style="font-size:0.86em;">推进前找原作</span>
+                        <label class="lorecodex-switch" title="开启：数据库剧情推进前先检索并注入原作参考（适合推进影响剧情）；关闭：推进阶段不检索（适合纯召回省 token），仅在正式生成正文前检索">
+                            <input id="lorecodex_preplot" type="checkbox" ${cfg.retrieveBeforePlot !== false ? 'checked' : ''} />
+                            <span class="lorecodex-switch-track"></span>
+                            <span class="lorecodex-switch-label">推进前</span>
+                        </label>
+                    </div>
+
                     <div id="lorecodex_active_badges" class="lorecodex-row" style="gap:5px;display:none;"></div>
                 </div>
 
@@ -1770,6 +1786,14 @@ jQuery(async () => {
         saveSettingsDebounced();
     });
 
+    $('#lorecodex_preplot').on('change', function () {
+        cfg.retrieveBeforePlot = Boolean($(this).prop('checked'));
+        if (!cfg.retrieveBeforePlot && lastRetrievalCache) {
+            lastRetrievalCache.pendingPlotReuse = false;
+        }
+        saveSettingsDebounced();
+    });
+
     $('#lorecodex_theme_toggle').on('click', () => {
         cfg.uiTheme = cfg.uiTheme === 'paper' ? 'lamp' : 'paper';
         saveSettingsDebounced();
@@ -1915,6 +1939,7 @@ jQuery(async () => {
             if (p.depth !== undefined) cfg.depth = Math.max(0, Number(p.depth) || 0);
             if (p.pov !== undefined) cfg.pov = String(p.pov || '').trim();
             if (p.reuseOnReroll !== undefined) cfg.reuseOnReroll = Boolean(p.reuseOnReroll);
+            if (p.retrieveBeforePlot !== undefined) cfg.retrieveBeforePlot = Boolean(p.retrieveBeforePlot);
             if (p.customXmlTag !== undefined) cfg.customXmlTag = String(p.customXmlTag || '');
             if (p.customHeader !== undefined) cfg.customHeader = String(p.customHeader || '');
             if (p.customPriorityRule !== undefined) cfg.customPriorityRule = String(p.customPriorityRule || '');

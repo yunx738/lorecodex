@@ -363,6 +363,27 @@ export async function testStExtension() {
       assert.strictEqual(lc.payloads.length, 0, 'main generation after plot advancement must reuse pre-plot retrieval without searching again');
       assert(lc.prompts.filter((x) => x.text).pop()?.text.includes('苏璃：信号又来了。'), 'main generation keeps canon injection');
       settings.reuseOnReroll = true;
+
+      // 10b) When retrieveBeforePlot=false (e.g. pure recall preset), pre-plot must skip searching and defer to main Generate:
+      settings.retrieveBeforePlot = false;
+      lc.context.chatId = 'chat-plot-off-1';
+      lc.context.chat = [aiMsg('开场白：港口起雾了。')];
+      lc.prompts.length = 0;
+      lc.payloads.length = 0;
+      const offPreRes = await globalThis.LoreCodexAPI.retrieveBeforePlot({
+        userMessage: '在码头打听货船去向',
+        hasExistingUserMessage: false,
+      });
+      assert.strictEqual(lc.payloads.length, 0, 'retrieveBeforePlot=false must not search during plot phase');
+      assert.strictEqual(offPreRes.promptText, '', 'retrieveBeforePlot=false must return empty promptText to plot tasks');
+      const recallWrappedUser = userMsg(
+        '以下是用户的本轮输入：\n<本轮用户输入>\n在码头打听货船去向\n</本轮用户输入>\n\n' +
+        '<recall>\n# 记忆召回\nAM0010(货船昨夜停靠三号码头)\n</recall>',
+      );
+      await run([lc.context.chat[0], recallWrappedUser], 'normal');
+      assert.strictEqual(lc.payloads.length, 1, 'main generation runs retrieval once when pre-plot was disabled');
+      assert.deepStrictEqual(lc.payloads[0].sessionRecall, ['AM0010 货船昨夜停靠三号码头'], 'deferred main retrieval receives pure-recall sessionRecall');
+      settings.retrieveBeforePlot = true;
     }
 
     // 11) SillyTavern-Auto-Rewrite deduplication (both in-place swipe and temporary feedback message, for both hit and skip):
