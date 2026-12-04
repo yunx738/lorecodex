@@ -1827,7 +1827,7 @@ export function createBrowserTreeAgent(pack) {
         const guideRefs = guide.match(/\[(\d{3,6}|[a-zA-Z0-9_-]{2,24})\]/g) || [];
         for (const raw of guideRefs) {
             const id = raw.slice(1, -1).trim();
-            if (id && !pickedIds.has(id) && nodeMap.has(id)) interpretedIds.add(id);
+            if (id && !pickedIds.has(id) && sceneMetaMap.has(id)) interpretedIds.add(id);
         }
         const wantedArcIds = [...new Set(
             (Array.isArray(parsed?.selected_arcs) ? parsed.selected_arcs : [])
@@ -1843,8 +1843,8 @@ export function createBrowserTreeAgent(pack) {
         };
         for (const aid of wantedArcIds) addOutlineArc(aid);
         for (const nid of interpretedIds) {
-            const rec = nodeMap.get(nid);
-            if (rec?.arc?.arc_id) addOutlineArc(rec.arc.arc_id);
+            const rec = sceneMetaMap.get(nid);
+            if (rec?.arc_id) addOutlineArc(rec.arc_id);
         }
         const finalOutlines = [];
         for (const aid of outlineArcIdOrder) {
