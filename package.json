@@ -1,6 +1,6 @@
 {
   "name": "lorecodex",
-  "version": "3.3.0",
+  "version": "3.4.1",
   "description": "Vectorless tree-reasoning, millisecond in-RAM grep, and sidecar memory agent for long-form fiction, game lore, SillyTavern / TauriTavern, and DeepSeek Harness / MCP agents.",
   "main": "src/dsh_plugin.js",
   "exports": {
@@ -29,6 +29,7 @@
     "test": "node scripts/verify.mjs --offline",
     "build:demo": "node scripts/create_demo_corpus.mjs",
     "build:releases": "node scripts/build_releases.mjs",
+    "sync:ui": "node scripts/sync_ui.mjs",
     "verify": "node scripts/verify.mjs"
   },
   "keywords": [

@@ -11,12 +11,14 @@ const [
     { SlashCommand },
     { SlashCommandParser },
     engineMod,
+    worldInfoMod,
 ] = await Promise.all([
     import(new URL('script.js', stRootUrl).href),
     import(new URL('scripts/extensions.js', stRootUrl).href),
     import(new URL('scripts/slash-commands/SlashCommand.js', stRootUrl).href),
     import(new URL('scripts/slash-commands/SlashCommandParser.js', stRootUrl).href),
     import(new URL('browser_engine.js', import.meta.url).href),
+    import(new URL('scripts/world-info.js', stRootUrl).href).catch(() => null),
 ]);
 
 const {
@@ -44,10 +46,18 @@ const {
     formatDurationZh,
     setBrowserStorageMode,
     normalizeBrowserStorageMode,
+    normalizeCustomHeaders,
+    resolveMaskedCustomHeaders,
+    parseLoreSenseWorldbook,
+    runSemanticWorldbookSearch,
+    clearLoreSenseSwipeCache,
+    packWorldbookEntries,
+    formatLoreSensePayload,
 } = engineMod;
 
 const MODULE_NAME = 'st_tree_lore';
 const PROMPT_TAG = 'lorecodex_context';
+const LORESENSE_PROMPT_TAG = 'loresense_worldbook';
 
 const defaultSettings = {
     enabled: true,
@@ -78,6 +88,7 @@ const defaultSettings = {
     temperature: '',
     reasoningEffort: '',
     llmStream: true,
+    customHeaders: {},
     reuseOnReroll: true,
     retrieveBeforePlot: true,
     customXmlTag: '',
@@ -85,6 +96,8 @@ const defaultSettings = {
     customPriorityRule: '',
     charBindings: {},
     uiTheme: 'lamp',
+    loreSenseEnabled: false,
+    loreSenseMode: 'auto',
 };
 
 let corporaCache = [];
@@ -389,6 +402,8 @@ function buildApiConfig(cfg) {
     const re = normalizeReasoningEffort(cfg.reasoningEffort);
     if (re) out.reasoningEffort = re;
     out.llmStream = cfg.llmStream !== false;
+    const ch = normalizeCustomHeaders(cfg.customHeaders);
+    if (Object.keys(ch).length) out.customHeaders = ch;
     return out;
 }
 
@@ -460,28 +475,103 @@ function buildWorkbenchUrls(cfg, { runId = '', corpusId = '', action = '' } = {}
     };
 }
 
+function buildLocalApiConfigPayload(cfg) {
+    return {
+        defaultCorpus: cfg.corpus || '',
+        chatBase: cfg.chatBase || '',
+        chatKey: cfg.chatKey || '',
+        chatModel: cfg.chatModel || 'deepseek-chat',
+        rerankBase: cfg.rerankBase || '',
+        rerankKey: cfg.rerankKey || '',
+        rerankModel: cfg.rerankModel || '',
+        decisionKeys: cfg.decisionKeys || '',
+        decisionBase: cfg.decisionBase || '',
+        decisionModel: cfg.decisionModel || 'gemini-decision-1',
+        fastEngine: cfg.fastEngine || 'auto',
+        customRetrievalPrompt: cfg.customRetrievalPrompt || '',
+        retrievalLimits: cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {},
+        retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
+        maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
+        temperature: optionalTempOrNull(cfg.temperature),
+        reasoningEffort: optionalReasoningOrNull(cfg.reasoningEffort),
+        llmStream: cfg.llmStream !== false,
+        customHeaders: normalizeCustomHeaders(cfg.customHeaders),
+    };
+}
+
+function applyMaskedKey(cfg, field, rawVal, overwrite) {
+    if (rawVal === undefined) return;
+    const val = String(rawVal || '').trim();
+    if (overwrite) {
+        if (!val) cfg[field] = '';
+        else if (!/^\*+$/.test(val)) cfg[field] = val;
+    } else if (!cfg[field] && val && !/^\*+$/.test(val)) {
+        cfg[field] = val;
+    }
+}
+
+function applySharedApiConfig(cfg, src, {
+    overwrite = true,
+    includeChat = true,
+    overwriteChatKey = true,
+    includeTuning = true,
+    includeRetrieval = true,
+} = {}) {
+    if (!src || typeof src !== 'object') return;
+    if (includeChat) {
+        if ((overwrite || !cfg.chatBase) && src.chatBase) cfg.chatBase = src.chatBase;
+        if ((overwrite && overwriteChatKey ? true : !cfg.chatKey) && src.chatKey && !/^\*+$/.test(src.chatKey)) {
+            cfg.chatKey = src.chatKey;
+        }
+        if ((overwrite || !cfg.chatModel) && src.chatModel) cfg.chatModel = src.chatModel;
+    }
+    if (includeTuning) {
+        if (overwrite) {
+            cfg.maxTokens = Number(src.maxTokens) > 0 ? Number(src.maxTokens) : '';
+            cfg.temperature = normalizeTemperature(src.temperature);
+            cfg.reasoningEffort = normalizeReasoningEffort(src.reasoningEffort);
+            cfg.llmStream = src.llmStream !== false;
+        } else {
+            if ((cfg.maxTokens === '' || cfg.maxTokens === undefined || cfg.maxTokens === null) && Number(src.maxTokens) > 0) {
+                cfg.maxTokens = Number(src.maxTokens);
+            }
+            if (normalizeTemperature(cfg.temperature) === '' && normalizeTemperature(src.temperature) !== '') {
+                cfg.temperature = normalizeTemperature(src.temperature);
+            }
+            if (!normalizeReasoningEffort(cfg.reasoningEffort) && normalizeReasoningEffort(src.reasoningEffort)) {
+                cfg.reasoningEffort = normalizeReasoningEffort(src.reasoningEffort);
+            }
+        }
+    }
+    if (includeRetrieval) {
+        if (overwrite) {
+            if (src.retrievalMode !== undefined) cfg.retrievalMode = src.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
+            if (src.rerankBase !== undefined) cfg.rerankBase = String(src.rerankBase || '').trim();
+            applyMaskedKey(cfg, 'rerankKey', src.rerankKey, true);
+            if (src.rerankModel !== undefined) cfg.rerankModel = String(src.rerankModel || '').trim();
+            applyMaskedKey(cfg, 'decisionKeys', src.decisionKeys, true);
+            if (src.decisionBase !== undefined) cfg.decisionBase = String(src.decisionBase || '').trim();
+            if (src.decisionModel !== undefined) cfg.decisionModel = String(src.decisionModel || '').trim() || 'gemini-decision-1';
+            if (src.fastEngine !== undefined) cfg.fastEngine = String(src.fastEngine || 'auto').trim();
+            if (src.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(src.customRetrievalPrompt || '').trim();
+            if (src.retrievalLimits !== undefined) cfg.retrievalLimits = src.retrievalLimits && typeof src.retrievalLimits === 'object' ? src.retrievalLimits : {};
+        } else {
+            if (!cfg.retrievalMode && (src.retrievalMode === 'low-cost' || src.retrievalMode === 'agent')) {
+                cfg.retrievalMode = src.retrievalMode;
+            }
+            if (!cfg.rerankBase && src.rerankBase) cfg.rerankBase = String(src.rerankBase).trim();
+            applyMaskedKey(cfg, 'rerankKey', src.rerankKey, false);
+            if (!cfg.rerankModel && src.rerankModel) cfg.rerankModel = String(src.rerankModel).trim();
+        }
+    }
+    if (overwrite && src.customHeaders !== undefined) {
+        cfg.customHeaders = resolveMaskedCustomHeaders(src.customHeaders, cfg.customHeaders, true);
+    }
+}
+
 function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' } = {}) {
     if (cfg.chatBase || cfg.chatKey || cfg.chatModel) {
-        idbSetMeta('local_api_config', {
-            defaultCorpus: cfg.corpus || '',
-            chatBase: cfg.chatBase || '',
-            chatKey: cfg.chatKey || '',
-            chatModel: cfg.chatModel || 'deepseek-chat',
-            rerankBase: cfg.rerankBase || '',
-            rerankKey: cfg.rerankKey || '',
-            rerankModel: cfg.rerankModel || '',
-            decisionKeys: cfg.decisionKeys || '',
-            decisionBase: cfg.decisionBase || '',
-            decisionModel: cfg.decisionModel || 'gemini-decision-1',
-            fastEngine: cfg.fastEngine || 'auto',
-            customRetrievalPrompt: cfg.customRetrievalPrompt || '',
-            retrievalLimits: cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {},
-            retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
-            maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
-            temperature: optionalTempOrNull(cfg.temperature),
-            reasoningEffort: optionalReasoningOrNull(cfg.reasoningEffort),
-            llmStream: cfg.llmStream !== false,
-        }).catch(() => {});
+        idbSetMeta('local_api_config', buildLocalApiConfigPayload(cfg)).catch(() => {});
     }
     const { embedUrl, standaloneUrl } = buildWorkbenchUrls(cfg, { runId, corpusId, action });
     const cid = String(corpusId || cfg.corpus || serverDefaultCorpus || '').trim();
@@ -1152,11 +1242,144 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
     }
 }
 
+const LORESENSE_DEFAULT_DEPTH = 3;
+const LORESENSE_DEFAULT_MAX_CHARS = 16000;
+const LORESENSE_DEFAULT_VIBE_FLOOR = 0.25;
+let loreSenseHadInjection = false;
+let lastLoreSenseSummary = '';
+
+function updateLoreSenseStatusText(text) {
+    lastLoreSenseSummary = text || '';
+    const el = $('#lorecodex_loresense_status');
+    if (el && el.length) el.text(lastLoreSenseSummary);
+}
+
+function clearLoreSenseInjection() {
+    if (!loreSenseHadInjection) return;
+    loreSenseHadInjection = false;
+    setExtensionPrompt(LORESENSE_PROMPT_TAG, '', extension_prompt_types.IN_CHAT, LORESENSE_DEFAULT_DEPTH, false, extension_prompt_roles.SYSTEM);
+}
+
+async function loadActiveStWorldbookEntries(ctx) {
+    if (!worldInfoMod || typeof worldInfoMod.loadWorldInfo !== 'function' || typeof parseLoreSenseWorldbook !== 'function') {
+        return [];
+    }
+    const names = new Set();
+    if (Array.isArray(worldInfoMod.selected_world_info)) {
+        worldInfoMod.selected_world_info.forEach((n) => n && names.add(String(n)));
+    }
+    const charWorld = ctx?.characters?.[ctx?.characterId]?.data?.extensions?.world;
+    if (charWorld) names.add(String(charWorld));
+    const entries = [];
+    for (const name of names) {
+        try {
+            const raw = await worldInfoMod.loadWorldInfo(name);
+            if (!raw) continue;
+            const parsed = parseLoreSenseWorldbook(raw, { bookId: `st:${name}`, bookName: name });
+            for (const e of parsed.entries || []) entries.push({ ...e, _bookSource: 'st' });
+        } catch (err) {
+            console.warn(`[LoreCodex/LoreSense] Failed loading ST World Info "${name}":`, err);
+        }
+    }
+    return entries;
+}
+
+async function runLoreSenseWorldbook(chat) {
+    const cfg = getSettings();
+    if (!cfg.loreSenseEnabled) {
+        clearLoreSenseInjection();
+        return;
+    }
+    if (typeof runSemanticWorldbookSearch !== 'function') return;
+
+    const ctx = getContext();
+    const chatId = String(ctx?.chatId || 'default');
+    try {
+        const entries = await loadActiveStWorldbookEntries(ctx);
+        if (!entries.length) {
+            clearLoreSenseInjection();
+            updateLoreSenseStatusText('未检测到激活的 ST 世界书');
+            return;
+        }
+
+        const stateKey = `loresense_state:${chatId}`;
+        const runtimeState = await idbGetMeta(stateKey, {});
+        const msgs = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
+
+        const result = await runSemanticWorldbookSearch({
+            entries,
+            chatMessages: msgs,
+            runtimeState,
+            config: {
+                mode: cfg.loreSenseMode || 'auto',
+                vibeFloor: LORESENSE_DEFAULT_VIBE_FLOOR,
+                rerankBase: cfg.rerankBase || '',
+                rerankKey: cfg.rerankKey || '',
+                rerankModel: cfg.rerankModel || '',
+                decisionBase: cfg.decisionBase || '',
+                decisionKeys: cfg.decisionKeys || '',
+                decisionModel: cfg.decisionModel || '',
+                llmBase: cfg.chatBase || '',
+                llmKey: cfg.chatKey || '',
+                llmModel: cfg.chatModel || '',
+                maxTokens: cfg.maxTokens,
+                temperature: cfg.temperature,
+                reasoningEffort: cfg.reasoningEffort,
+                customHeaders: normalizeCustomHeaders(cfg.customHeaders),
+                retrievalLimits: cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {},
+            },
+            context: {
+                chatId,
+                charName: ctx?.name2 || '',
+                userName: ctx?.name1 || '',
+                sceneNote: ctx?.chatMetadata?.note_prompt || '',
+            },
+        });
+
+        // Guard against CHAT_CHANGED race: drop stale results if user switched chats while retrieval was in flight.
+        if (String(getContext()?.chatId || 'default') !== chatId) return;
+
+        if (result.nextRuntimeState) {
+            await idbSetMeta(stateKey, result.nextRuntimeState).catch(() => {});
+        }
+
+        if (result.skipped) {
+            clearLoreSenseInjection();
+            updateLoreSenseStatusText(`未触发 (${result.tookMs}ms · ${result.modeUsed})`);
+            return;
+        }
+
+        const packed = packWorldbookEntries({
+            pinned: result.pinned,
+            selected: result.selected,
+            maxTotalChars: LORESENSE_DEFAULT_MAX_CHARS,
+            includeConstantInInjection: 'local',
+        });
+        const formatted = formatLoreSensePayload(packed.injectedEntries, {
+            xmlTag: LORESENSE_PROMPT_TAG,
+            defaultDepth: LORESENSE_DEFAULT_DEPTH,
+        });
+        if (formatted.text) {
+            loreSenseHadInjection = true;
+            setExtensionPrompt(LORESENSE_PROMPT_TAG, formatted.text, extension_prompt_types.IN_CHAT, formatted.depth, false, extension_prompt_roles.SYSTEM);
+        } else {
+            clearLoreSenseInjection();
+        }
+        updateLoreSenseStatusText(`命中 ${result.selected.length} 条 (${result.tookMs}ms · ${result.modeUsed}${result.reused ? ' · 缓存' : ''})`);
+    } catch (err) {
+        console.warn('[LoreCodex/LoreSense]', err);
+        clearLoreSenseInjection();
+        updateLoreSenseStatusText(`检索异常已清空: ${err?.message || '未知错误'}`);
+    }
+}
+
 // ST generate_interceptor（见 manifest.json）：在用户消息写入之后、提示词组装之前执行，dry run 不会调用。
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
     if (type === 'quiet') return;
-    try { await runLoreRetrieval(chat); }
-    catch (e) { console.warn('[LoreCodex]', e); }
+    await Promise.allSettled([
+        runLoreRetrieval(chat).catch((e) => console.warn('[LoreCodex]', e)),
+        runLoreSenseWorldbook(chat),
+    ]);
 };
 // 供数据库剧情推进等前置规划插件在改写用户输入前提前检索原作走向，并在紧随其后的正式生成中零重复复用。
 globalThis.LoreCodexAPI = {
@@ -1239,6 +1462,8 @@ jQuery(async () => {
     const syncUiFromCfg = () => {
         $('#lorecodex_enabled').prop('checked', Boolean(cfg.enabled));
         $('#lorecodex_preplot').prop('checked', cfg.retrieveBeforePlot !== false);
+        $('#lorecodex_loresense_enabled').prop('checked', Boolean(cfg.loreSenseEnabled));
+        $('#lorecodex_loresense_mode').val(cfg.loreSenseMode || 'auto');
         $('#lorecodex_corpus').val(cfg.corpus || '');
         const needsApi = !String(cfg.chatBase || '').trim() || !String(cfg.chatModel || '').trim();
         $('#lorecodex_api_banner').toggle(needsApi);
@@ -1424,6 +1649,8 @@ jQuery(async () => {
             try { activeRetrievalAbort.abort(); } catch (_) {}
         }
         clearInjection(cfg);
+        clearLoreSenseInjection();
+        clearLoreSenseSwipeCache?.();
         lastInjectionSnapshot = null;
         lastRetrievalCache = null;
         renderLastPreview(cfg);
@@ -1527,79 +1754,44 @@ jQuery(async () => {
         helpString: '在 SillyTavern 内全屏打开 LoreCodex 典籍与轨迹工作台：/loreui',
     }));
 
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'loresense',
+        returns: 'LoreSense 世界书语义接管状态',
+        callback: async (_args, value) => {
+            const input = String(value || '').trim().toLowerCase();
+            if (input === 'clear') {
+                clearLoreSenseSwipeCache?.();
+                const chatId = String(getContext()?.chatId || 'default');
+                await idbSetMeta(`loresense_state:${chatId}`, { stickyMap: {}, cooldownMap: {}, mutedIds: [] }).catch(() => {});
+                return 'LoreSense 缓存与本局粘性/冷却状态已清空。';
+            }
+            if (input === 'on' || input === 'off') {
+                cfg.loreSenseEnabled = input === 'on';
+                saveSettingsDebounced();
+                syncUiFromCfg();
+                if (!cfg.loreSenseEnabled) clearLoreSenseInjection();
+                return `LoreSense 世界书语义接管已${cfg.loreSenseEnabled ? '启用' : '关闭'}。`;
+            }
+            return `LoreSense ${cfg.loreSenseEnabled ? '已启用' : '已关闭'} · 模式=${cfg.loreSenseMode || 'auto'} · 深度=@D${LORESENSE_DEFAULT_DEPTH}${lastLoreSenseSummary ? ' · ' + lastLoreSenseSummary : ''}`;
+        },
+        helpString: 'LoreSense 世界书语义接管：/loresense [on|off|clear]',
+    }));
+
     const syncConfigFromServer = async ({ overwriteExisting = false } = {}) => {
         if (cfg.localMode) {
             const localCfg = await idbGetMeta('local_api_config', null);
-            if (localCfg && typeof localCfg === 'object') {
-                if ((overwriteExisting || !cfg.chatBase) && localCfg.chatBase) cfg.chatBase = localCfg.chatBase;
-                if ((overwriteExisting || !cfg.chatKey) && localCfg.chatKey && !/^\*+$/.test(localCfg.chatKey)) cfg.chatKey = localCfg.chatKey;
-                if ((overwriteExisting || !cfg.chatModel) && localCfg.chatModel) cfg.chatModel = localCfg.chatModel;
-                if (overwriteExisting) {
-                    cfg.maxTokens = Number(localCfg.maxTokens) > 0 ? Number(localCfg.maxTokens) : '';
-                    cfg.temperature = normalizeTemperature(localCfg.temperature);
-                    cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
-                    cfg.llmStream = localCfg.llmStream !== false;
-                    if (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent') cfg.retrievalMode = localCfg.retrievalMode;
-                    if (localCfg.rerankBase !== undefined) cfg.rerankBase = String(localCfg.rerankBase || '').trim();
-                    if (localCfg.rerankKey !== undefined) {
-                        const rk = String(localCfg.rerankKey || '').trim();
-                        if (!rk) cfg.rerankKey = '';
-                        else if (!/^\*+$/.test(rk)) cfg.rerankKey = rk;
-                    }
-                    if (localCfg.rerankModel !== undefined) cfg.rerankModel = String(localCfg.rerankModel || '').trim();
-                    if (localCfg.decisionKeys !== undefined) {
-                        const dk = String(localCfg.decisionKeys || '').trim();
-                        if (!dk) cfg.decisionKeys = '';
-                        else if (!/^\*+$/.test(dk)) cfg.decisionKeys = dk;
-                    }
-                    if (localCfg.decisionBase !== undefined) cfg.decisionBase = String(localCfg.decisionBase || '').trim();
-                    if (localCfg.decisionModel !== undefined) cfg.decisionModel = String(localCfg.decisionModel || '').trim() || 'gemini-decision-1';
-                    if (localCfg.fastEngine !== undefined) cfg.fastEngine = String(localCfg.fastEngine || 'auto').trim();
-                    if (localCfg.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(localCfg.customRetrievalPrompt || '').trim();
-                if (localCfg.retrievalLimits !== undefined) cfg.retrievalLimits = localCfg.retrievalLimits && typeof localCfg.retrievalLimits === 'object' ? localCfg.retrievalLimits : {};
-                } else {
-                    if ((cfg.maxTokens === '' || cfg.maxTokens === undefined || cfg.maxTokens === null) && Number(localCfg.maxTokens) > 0) {
-                        cfg.maxTokens = Number(localCfg.maxTokens);
-                    }
-                    if (normalizeTemperature(cfg.temperature) === '' && normalizeTemperature(localCfg.temperature) !== '') {
-                        cfg.temperature = normalizeTemperature(localCfg.temperature);
-                    }
-                    if (!normalizeReasoningEffort(cfg.reasoningEffort) && normalizeReasoningEffort(localCfg.reasoningEffort)) {
-                        cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
-                    }
-                    if (!cfg.retrievalMode && (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent')) {
-                        cfg.retrievalMode = localCfg.retrievalMode;
-                    }
-                    if (!cfg.rerankBase && localCfg.rerankBase) cfg.rerankBase = String(localCfg.rerankBase).trim();
-                    if (!cfg.rerankKey && localCfg.rerankKey && !/^\*+$/.test(localCfg.rerankKey)) cfg.rerankKey = String(localCfg.rerankKey).trim();
-                    if (!cfg.rerankModel && localCfg.rerankModel) cfg.rerankModel = String(localCfg.rerankModel).trim();
-                }
-            }
+            applySharedApiConfig(cfg, localCfg, { overwrite: overwriteExisting });
             return;
         }
         try {
             const r = await fetch(`${getServerBase(cfg)}/config`);
             if (!r.ok) return;
             const srvCfg = await r.json();
-            if (!cfg.chatKey && srvCfg.chatKey && !/^\*+$/.test(srvCfg.chatKey)) cfg.chatKey = srvCfg.chatKey;
-            if ((overwriteExisting || !cfg.chatBase) && srvCfg.chatBase) cfg.chatBase = srvCfg.chatBase;
-            if ((overwriteExisting || !cfg.chatModel) && srvCfg.chatModel) cfg.chatModel = srvCfg.chatModel;
-            if (overwriteExisting) {
-                cfg.maxTokens = Number(srvCfg.maxTokens) > 0 ? Number(srvCfg.maxTokens) : '';
-                cfg.temperature = normalizeTemperature(srvCfg.temperature);
-                cfg.reasoningEffort = normalizeReasoningEffort(srvCfg.reasoningEffort);
-                cfg.llmStream = srvCfg.llmStream !== false;
-            } else {
-                if ((cfg.maxTokens === '' || cfg.maxTokens === undefined || cfg.maxTokens === null) && Number(srvCfg.maxTokens) > 0) {
-                    cfg.maxTokens = Number(srvCfg.maxTokens);
-                }
-                if (normalizeTemperature(cfg.temperature) === '' && normalizeTemperature(srvCfg.temperature) !== '') {
-                    cfg.temperature = normalizeTemperature(srvCfg.temperature);
-                }
-                if (!normalizeReasoningEffort(cfg.reasoningEffort) && normalizeReasoningEffort(srvCfg.reasoningEffort)) {
-                    cfg.reasoningEffort = normalizeReasoningEffort(srvCfg.reasoningEffort);
-                }
-            }
+            applySharedApiConfig(cfg, srvCfg, {
+                overwrite: overwriteExisting,
+                overwriteChatKey: false,
+                includeRetrieval: false,
+            });
         } catch (_) {}
     };
 
@@ -1662,6 +1854,27 @@ jQuery(async () => {
                 <div id="lorecodex_api_banner" class="lorecodex-api-banner" style="display:none;">
                     <span>尚未配置旁路模型 API</span>
                     <button type="button" id="lorecodex_go_api" class="lorecodex-ghost-btn sm">去配置</button>
+                </div>
+
+                <div id="lorecodex_loresense_box" class="lorecodex-sec">
+                    <div class="lorecodex-conn-bar">
+                        <span class="lorecodex-prog-title">世界书语义接管 (LoreSense)</span>
+                        <label class="lorecodex-switch" title="并行对 ST 激活的世界书做全量语义感知与防出戏门控（复用上方 API 配置）">
+                            <input id="lorecodex_loresense_enabled" type="checkbox" ${cfg.loreSenseEnabled ? 'checked' : ''} />
+                            <span class="lorecodex-switch-track"></span>
+                            <span class="lorecodex-switch-label">启用</span>
+                        </label>
+                    </div>
+                    <div class="lorecodex-row" style="flex-wrap:nowrap;">
+                        <select id="lorecodex_loresense_mode" class="text_pole" style="flex:1;min-width:0;">
+                            <option value="auto">自动（共用 API）</option>
+                            <option value="hybrid">Hybrid（Rerank+Decision）</option>
+                            <option value="rerank">仅 Rerank</option>
+                            <option value="decision">仅 Decision</option>
+                            <option value="local">纯本地（零 API）</option>
+                        </select>
+                    </div>
+                    <div id="lorecodex_loresense_status" class="lorecodex-prog-sub">复用 LoreCodex API 配置，@D3 注入保缓存</div>
                 </div>
 
                 <div id="lorecodex_last_preview" class="lorecodex-sec"></div>
@@ -1809,6 +2022,19 @@ jQuery(async () => {
         saveSettingsDebounced();
     });
 
+    $('#lorecodex_loresense_enabled').on('change', function () {
+        cfg.loreSenseEnabled = $(this).prop('checked');
+        saveSettingsDebounced();
+        clearLoreSenseSwipeCache?.();
+        if (!cfg.loreSenseEnabled) clearLoreSenseInjection();
+    });
+
+    $('#lorecodex_loresense_mode').on('change', function () {
+        cfg.loreSenseMode = String($(this).val() || 'auto');
+        saveSettingsDebounced();
+        clearLoreSenseSwipeCache?.();
+    });
+
     $('#lorecodex_theme_toggle').on('click', () => {
         cfg.uiTheme = cfg.uiTheme === 'paper' ? 'lamp' : 'paper';
         saveSettingsDebounced();
@@ -1882,32 +2108,8 @@ jQuery(async () => {
         } else {
             const localCfg = await idbGetMeta('local_api_config', null);
             if (localCfg && typeof localCfg === 'object') {
-                if (localCfg.chatBase) cfg.chatBase = localCfg.chatBase;
-                if (localCfg.chatKey && !/^\*+$/.test(localCfg.chatKey)) cfg.chatKey = localCfg.chatKey;
-                if (localCfg.chatModel) cfg.chatModel = localCfg.chatModel;
+                applySharedApiConfig(cfg, localCfg, { overwrite: true });
                 if (localCfg.defaultCorpus && corporaMap.has(localCfg.defaultCorpus)) cfg.corpus = localCfg.defaultCorpus;
-                cfg.maxTokens = Number(localCfg.maxTokens) > 0 ? Number(localCfg.maxTokens) : '';
-                cfg.temperature = normalizeTemperature(localCfg.temperature);
-                cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
-                cfg.llmStream = localCfg.llmStream !== false;
-                if (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent') cfg.retrievalMode = localCfg.retrievalMode;
-                if (localCfg.rerankBase !== undefined) cfg.rerankBase = String(localCfg.rerankBase || '').trim();
-                if (localCfg.rerankKey !== undefined) {
-                    const rk = String(localCfg.rerankKey || '').trim();
-                    if (!rk) cfg.rerankKey = '';
-                    else if (!/^\*+$/.test(rk)) cfg.rerankKey = rk;
-                }
-                if (localCfg.rerankModel !== undefined) cfg.rerankModel = String(localCfg.rerankModel || '').trim();
-                if (localCfg.decisionKeys !== undefined) {
-                    const dk = String(localCfg.decisionKeys || '').trim();
-                    if (!dk) cfg.decisionKeys = '';
-                    else if (!/^\*+$/.test(dk)) cfg.decisionKeys = dk;
-                }
-                if (localCfg.decisionBase !== undefined) cfg.decisionBase = String(localCfg.decisionBase || '').trim();
-                if (localCfg.decisionModel !== undefined) cfg.decisionModel = String(localCfg.decisionModel || '').trim() || 'gemini-decision-1';
-                if (localCfg.fastEngine !== undefined) cfg.fastEngine = String(localCfg.fastEngine || 'auto').trim();
-                if (localCfg.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(localCfg.customRetrievalPrompt || '').trim();
-                if (localCfg.retrievalLimits !== undefined) cfg.retrievalLimits = localCfg.retrievalLimits && typeof localCfg.retrievalLimits === 'object' ? localCfg.retrievalLimits : {};
             }
         }
         lastRetrievalCache = null;
@@ -1934,24 +2136,11 @@ jQuery(async () => {
             if (p.enabled !== undefined) cfg.enabled = Boolean(p.enabled);
             if (p.localMode !== undefined) cfg.localMode = Boolean(p.localMode);
             if (p.storageMode !== undefined) cfg.storageMode = normalizeStorageMode(p.storageMode);
-            if (p.retrievalMode !== undefined) cfg.retrievalMode = p.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
-            if (p.rerankBase !== undefined) cfg.rerankBase = String(p.rerankBase || '').trim();
-            if (p.rerankKey !== undefined) {
-                const k = String(p.rerankKey || '').trim();
-                if (!k) cfg.rerankKey = '';
-                else if (!/^\*+$/.test(k)) cfg.rerankKey = k;
-            }
-            if (p.rerankModel !== undefined) cfg.rerankModel = String(p.rerankModel || '').trim();
-            if (p.decisionKeys !== undefined) {
-                const dk = String(p.decisionKeys || '').trim();
-                if (!dk) cfg.decisionKeys = '';
-                else if (!/^\*+$/.test(dk)) cfg.decisionKeys = dk;
-            }
-            if (p.decisionBase !== undefined) cfg.decisionBase = String(p.decisionBase || '').trim();
-            if (p.decisionModel !== undefined) cfg.decisionModel = String(p.decisionModel || '').trim() || 'gemini-decision-1';
-            if (p.fastEngine !== undefined) cfg.fastEngine = String(p.fastEngine || 'auto').trim();
-            if (p.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(p.customRetrievalPrompt || '').trim();
-            if (p.retrievalLimits !== undefined) cfg.retrievalLimits = p.retrievalLimits && typeof p.retrievalLimits === 'object' ? p.retrievalLimits : {};
+            applySharedApiConfig(cfg, p, {
+                overwrite: true,
+                includeChat: false,
+                includeTuning: false,
+            });
             if (p.ragServer !== undefined) cfg.ragServer = String(p.ragServer || '').trim() || 'http://127.0.0.1:5240';
             if (p.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(p.maxOrder);
             if (p.maxScenes !== undefined) cfg.maxScenes = normalizeMaxScenes(p.maxScenes);
@@ -1965,6 +2154,7 @@ jQuery(async () => {
             if (p.customHeader !== undefined) cfg.customHeader = String(p.customHeader || '');
             if (p.customPriorityRule !== undefined) cfg.customPriorityRule = String(p.customPriorityRule || '');
             saveSettingsDebounced();
+            clearLoreSenseSwipeCache?.();
             if (prevLocalMode !== cfg.localMode || prevStorageMode !== cfg.storageMode || prevServer !== cfg.ragServer) {
                 resolvedServerBase = '';
                 applyStorageMode(cfg);

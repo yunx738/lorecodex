@@ -17,6 +17,12 @@ export {
 } from './engine/core_utils.js';
 
 export {
+    normalizeCustomHeaders,
+    mergeRequestHeaders,
+    resolveMaskedCustomHeaders,
+} from './engine/llm_stream.js';
+
+export {
     normalizeLibrarianMemoryInBrowser,
     matchLibrarianNotesInBrowser,
     applyLibrarianMemoryActionInBrowser,
@@ -80,3 +86,17 @@ export {
     estimateBrowserLlmUpgradePlan,
     upgradeBrowserCorpusWithLLM,
 } from './engine/llm_upgrader.js';
+
+export {
+    parseWorldbookJson as parseLoreSenseWorldbook,
+} from './engine/loresense/worldbook_adapter.js';
+
+export {
+    runSemanticWorldbookSearch,
+    clearSwipeCache as clearLoreSenseSwipeCache,
+} from './engine/loresense/retrieval_engine.js';
+
+export {
+    packWorldbookEntries,
+    formatPromptPayload as formatLoreSensePayload,
+} from './engine/loresense/injector.js';

@@ -1409,6 +1409,11 @@ async function testLibrarianMemory() {
     );
     assert.strictEqual(res1.librarian_memory.saved.action, 'created');
     assert.strictEqual(browserAgent.getLibrarianMemory().length, 1);
+    assert(res1.scenes.length >= 1, 'read_scene primary path must return at least 1 scene');
+    assert.strictEqual(typeof res1.scenes[0].series, 'string', 'read_scene primary path must include series');
+    assert(Object.prototype.hasOwnProperty.call(res1.scenes[0], 'group'), 'read_scene primary path must include group');
+    assert(Array.isArray(res1.scenes[0].tone_tags), 'read_scene primary path must include tone_tags');
+    assert(Array.isArray(res1.scenes[0].characters), 'read_scene primary path must include characters');
 
     const res2 = await browserAgent.search(
       { query: '再查一下灰烬星港 Zero-7 初遇' },
@@ -1577,8 +1582,13 @@ function testHygieneAndSyntax() {
   );
 
   // v2.5 smoke: UI visual aliases/glossary editor & locked_* passthrough
-  const modalsSrc = fs.readFileSync(path.join(ROOT, 'ui', 'js', 'modals.js'), 'utf8');
-  const apiSrc = fs.readFileSync(path.join(ROOT, 'ui', 'js', 'api.js'), 'utf8');
+  const uiJsDir = path.join(ROOT, 'ui', 'js');
+  const modalsSrc = fs
+    .readdirSync(uiJsDir)
+    .filter((f) => /^modal.*\.js$/.test(f))
+    .map((f) => fs.readFileSync(path.join(uiJsDir, f), 'utf8'))
+    .join('\n');
+  const apiSrc = fs.readFileSync(path.join(uiJsDir, 'api.js'), 'utf8');
   assert(
     modalsSrc.includes('ccAliasesList') && modalsSrc.includes('ccGlossaryList') && modalsSrc.includes('locked_aliases') && modalsSrc.includes('locked_glossary'),
     'ui/js/modals.js must include visual aliases/glossary editor and locked_* fields'
@@ -1622,16 +1632,31 @@ function testHygieneAndSyntax() {
     execFileSync('node', ['--check', path.join(engineDir, f)], { stdio: 'inherit' });
   }
   assert(fs.existsSync(path.join(ROOT, 'skills', 'lorecodex', 'SKILL.md')), 'skills/lorecodex/SKILL.md must exist');
-  // engine/llm_stream.js is the ESM counterpart of src/llm_stream.js: keep them identical.
+  // src/llm_stream.js delegates async streaming to the single-source engine/llm_stream.js via engine_bridge.
   {
-    const nodeSrc = fs.readFileSync(path.join(ROOT, 'src', 'llm_stream.js'), 'utf8').replace(/\r\n/g, '\n');
-    const brSrc = fs.readFileSync(path.join(engineDir, 'llm_stream.js'), 'utf8').replace(/\r\n/g, '\n');
-    const fnBody = (src, sig) => {
-      const i = src.indexOf(sig);
-      return i < 0 ? null : src.slice(i, src.indexOf('\n}\n', i) + 2);
+    const nodeSrc = fs.readFileSync(path.join(ROOT, 'src', 'llm_stream.js'), 'utf8');
+    assert(/loadSharedEngine/.test(nodeSrc), 'src/llm_stream.js must delegate postChatCompletion via loadSharedEngine');
+  }
+  // Guard #4: ui/ and extension/st-tree-lore/ui/ must stay byte-identical (run `npm run sync:ui` after UI edits).
+  {
+    const uiRoot = path.join(ROOT, 'ui');
+    const extUiRoot = path.join(extDir, 'ui');
+    const walkFiles = (dir, base = '') => {
+      const out = [];
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const rel = base ? `${base}/${e.name}` : e.name;
+        if (e.isDirectory()) out.push(...walkFiles(path.join(dir, e.name), rel));
+        else out.push(rel);
+      }
+      return out.sort();
     };
-    for (const sig of ['async function postChatCompletion(', 'function parseChatPayloadText(', 'function createChatStreamAccumulator(']) {
-      assert(fnBody(nodeSrc, sig) && fnBody(nodeSrc, sig) === fnBody(brSrc, sig), `${sig} differs between src/llm_stream.js and engine/llm_stream.js`);
+    const uiFiles = walkFiles(uiRoot);
+    const extUiFiles = walkFiles(extUiRoot).filter((f) => f !== 'demo-chronicles.lorepack.json');
+    assert.deepStrictEqual(extUiFiles, uiFiles, 'extension/st-tree-lore/ui/ file list drifted from ui/ — run `npm run sync:ui`');
+    for (const rel of uiFiles) {
+      const a = fs.readFileSync(path.join(uiRoot, rel));
+      const b = fs.readFileSync(path.join(extUiRoot, rel));
+      assert(a.equals(b), `extension/st-tree-lore/ui/${rel} drifted from ui/${rel} — run \`npm run sync:ui\``);
     }
   }
   console.log('  PASS: zero leaked secrets/private paths & all JS modules syntax-verified');
@@ -3092,11 +3117,43 @@ async function testMcpAndBrowserEngine() {
         assert.strictEqual(repairedNode?.skip, false, 'Node extractJsonObject must repair raw newline/tab inside string literals');
         assert(repairedNode?.guide?.includes('第一段\n\t第二段带制表符'), 'Node extractJsonObject must preserve repaired newline and tab content');
 
+        // 5k-2) Unescaped ASCII double quotes inside guide text (e.g. verbatim original quotes)
+        const quotedGuideJson = '{\n  "skip": false,\n  "selected_nodes": ["0593", "0419"],\n  "guide": "最重要的是"重逢"本身，以及『"观测"失效了』。",\n  "memory_note": {"topic": "测试", "triggers": ["重逢"], "summary": "含"引号"摘要"}\n}';
+        const repairedQuotedNode = nodeExtractJson(quotedGuideJson);
+        assert.strictEqual(repairedQuotedNode?.skip, false, 'Node extractJsonObject must repair unescaped inner double quotes');
+        assert.deepStrictEqual(repairedQuotedNode?.selected_nodes, ['0593', '0419']);
+        assert(repairedQuotedNode?.guide?.includes('"重逢"') && repairedQuotedNode?.guide?.includes('"观测"'), 'Node extractJsonObject must preserve inner quotes in guide');
+        assert(repairedQuotedNode?.memory_note?.summary?.includes('"引号"'), 'Node extractJsonObject must preserve inner quotes in nested fields');
+
+        // 5k-3) Out-of-band <guide> tag (including truncated closing tag), non-string guide flattening, and truncated JSON salvage
+        const tagGuidePayload = '```json\n{"skip": false, "selected_nodes": ["1176", "0593"], "timeline_note": "十年后"}\n```\n<guide>\n最重要是"重逢"本身，以及『"观测"失效了』。\n支持任意换行与引号\n</guide>';
+        const parsedTagNode = nodeExtractJson(tagGuidePayload);
+        assert.deepStrictEqual(parsedTagNode?.selected_nodes, ['1176', '0593']);
+        assert(parsedTagNode?.guide?.includes('"重逢"') && parsedTagNode?.guide?.includes('支持任意换行与引号'), 'Node extractJsonObject must extract <guide> tag cleanly');
+
+        const truncatedTagPayload = '{"skip": false, "selected_nodes": ["0525"]}\n<guide>\n被截断的导读仍应保留"引号"';
+        assert(nodeExtractJson(truncatedTagPayload)?.guide?.includes('被截断的导读仍应保留"引号"'), 'Node extractJsonObject must salvage unclosed <guide> tag');
+
+        const objGuidePayload = '{"skip": false, "selected_nodes": ["0099"], "guide": {"十年前": ["旧伤 [3051]"], "十年后": "重逢 [0099]"}}';
+        const flattenedGuide = nodeExtractJson(objGuidePayload)?.guide || '';
+        assert(flattenedGuide.includes('【十年前】') && flattenedGuide.includes('旧伤 [3051]') && flattenedGuide.includes('重逢 [0099]'), 'Node extractJsonObject must flatten object/array guide');
+
+        const truncatedJsonPayload = '{"skip": false, "selected_nodes": ["1176", "1175"], "guide": "前半段"重逢"正常，后半段被截断';
+        const salvagedNode = nodeExtractJson(truncatedJsonPayload);
+        assert.deepStrictEqual(salvagedNode?.selected_nodes, ['1176', '1175']);
+        assert(salvagedNode?.guide?.includes('前半段"重逢"正常'), 'Node extractJsonObject must salvage truncated JSON guide');
+
         // 5l) Phase 2 Node shared ESM retrieval core: engine_bridge + Node low-cost + Node crossfire_search + spoiler gate
         const { loadSharedEngine } = require(path.join(ROOT, 'src', 'engine_bridge.js'));
         const shared = await loadSharedEngine();
         assert.strictEqual(typeof shared.retrieval?.createBm25fIndex, 'function', 'engine_bridge must load retrieval.createBm25fIndex');
         assert.strictEqual(typeof shared.coreUtils?.extractJsonObject, 'function', 'engine_bridge must load core_utils.extractJsonObject');
+        const repairedQuotedBrowser = shared.coreUtils.extractJsonObject(quotedGuideJson);
+        assert.strictEqual(repairedQuotedBrowser?.skip, false, 'Browser core_utils.extractJsonObject must repair unescaped inner double quotes');
+        assert(repairedQuotedBrowser?.guide?.includes('"重逢"') && repairedQuotedBrowser?.guide?.includes('"观测"'), 'Browser core_utils.extractJsonObject must preserve inner quotes in guide');
+        assert(shared.coreUtils.extractJsonObject(tagGuidePayload)?.guide?.includes('"重逢"'), 'Browser core_utils.extractJsonObject must extract <guide> tag');
+        assert(shared.coreUtils.extractJsonObject(objGuidePayload)?.guide?.includes('【十年前】'), 'Browser core_utils.extractJsonObject must flatten non-string guide');
+        assert(shared.coreUtils.extractJsonObject(truncatedJsonPayload)?.guide?.includes('前半段"重逢"正常'), 'Browser core_utils.extractJsonObject must salvage truncated JSON');
 
         const { createTreeAgent: createNodeTreeAgent } = require(path.join(ROOT, 'src', 'tree_agent.js'));
         const demoDir = path.join(ROOT, 'corpora', 'demo-chronicles');
@@ -3753,6 +3810,283 @@ async function main() {
 
     await testStExtension();
 
+async function testCustomHeaders() {
+  console.log('\n[8.5/9] Testing customHeaders normalization, merging, postChatCompletion, /config, and /models...');
+  const nodeLlm = require(path.join(ROOT, 'src', 'llm_stream.js'));
+  const browserLlm = await import(`file:///${path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'llm_stream.js').replace(/\\/g, '/')}`);
+  const normFnSrc = (fn) => fn.toString().replace(/^\s+/gm, '').replace(/\r\n/g, '\n');
+  assert.strictEqual(
+    normFnSrc(nodeLlm.normalizeCustomHeaders),
+    normFnSrc(browserLlm.normalizeCustomHeaders),
+    'normalizeCustomHeaders implementation must stay identical between Node and browser ESM'
+  );
+  assert.strictEqual(
+    normFnSrc(nodeLlm.mergeRequestHeaders),
+    normFnSrc(browserLlm.mergeRequestHeaders),
+    'mergeRequestHeaders implementation must stay identical between Node and browser ESM'
+  );
+  assert.strictEqual(
+    normFnSrc(nodeLlm.resolveMaskedCustomHeaders),
+    normFnSrc(browserLlm.resolveMaskedCustomHeaders),
+    'resolveMaskedCustomHeaders implementation must stay identical between Node and browser ESM'
+  );
+  assert.deepStrictEqual(
+    nodeLlm.resolveMaskedCustomHeaders({ 'X-Keep': '***', 'X-New': '2' }, { 'x-keep': 'real' }, true),
+    { 'X-Keep': 'real', 'X-New': '2' },
+    'resolveMaskedCustomHeaders must preserve masked values on same base'
+  );
+  assert.deepStrictEqual(
+    nodeLlm.resolveMaskedCustomHeaders({ 'X-Keep': '***', 'X-New': '2' }, { 'x-keep': 'real' }, false),
+    { 'X-New': '2' },
+    'resolveMaskedCustomHeaders must drop masked values when base changed'
+  );
+
+  for (const [label, mod] of [['node', nodeLlm], ['browser', browserLlm]]) {
+    const fromLines = mod.normalizeCustomHeaders('X-Title: LoreCodex\n# comment\nHTTP-Referer: https://example.com\nBad Name: nope\nx-title: LoreCodex2');
+    assert.deepStrictEqual(fromLines, {
+      'HTTP-Referer': 'https://example.com',
+      'x-title': 'LoreCodex2',
+    }, `${label}: normalizeCustomHeaders should parse lines, drop invalid names, and dedupe case-insensitively`);
+    assert.deepStrictEqual(mod.normalizeCustomHeaders({ 'X-Injected': 'a\r\nb', 'Bad Header': 'nope' }), {
+      'X-Injected': 'a b',
+    }, `${label}: normalizeCustomHeaders should sanitize CRLF and drop invalid names in objects`);
+
+    const fromJson = mod.normalizeCustomHeaders('{"X-Test":"123","Authorization":"Custom tok"}');
+    const merged = mod.mergeRequestHeaders({ 'Content-Type': 'application/json', Authorization: 'Bearer old' }, fromJson);
+    assert.strictEqual(merged.Authorization, 'Custom tok', `${label}: custom header should override default case-insensitively`);
+    assert.strictEqual(merged['X-Test'], '123', `${label}: custom header should be appended`);
+    assert.strictEqual(merged['Content-Type'], 'application/json', `${label}: untouched base headers preserved`);
+  }
+
+  const seenReqs = [];
+  const mockSrv = http.createServer((req, res) => {
+    seenReqs.push({ url: req.url, headers: { ...req.headers } });
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'mock-model-1' }] }));
+      return;
+    }
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}');
+      replyChat(res, body, { role: 'assistant', content: 'ok' });
+    });
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockPort = mockSrv.address().port;
+  const mockBase = `http://127.0.0.1:${mockPort}/v1`;
+  try {
+    await nodeLlm.postChatCompletion({
+      url: `${mockBase}/chat/completions`,
+      key: 'sk-default',
+      body: { model: 'm', messages: [{ role: 'user', content: 'hi' }] },
+      headers: { 'X-Custom-Header': 'hello-lore', 'HTTP-Referer': 'https://lore.test' },
+      stream: false,
+    });
+    assert.strictEqual(seenReqs[0].headers['x-custom-header'], 'hello-lore');
+    assert.strictEqual(seenReqs[0].headers['http-referer'], 'https://lore.test');
+    assert.strictEqual(seenReqs[0].headers.authorization, 'Bearer sk-default');
+
+    const prevCfg = (await getJson('/config')).data || {};
+    const saveRes = await postJson('/config', { chatBase: mockBase, customHeaders: { 'X-Saved-Header': 'persisted' } });
+    assert.strictEqual(saveRes.status, 200);
+    assert.deepStrictEqual(saveRes.data.config?.customHeaders, { 'X-Saved-Header': '***' }, '/config must mask customHeaders values');
+
+    // Preserving masked header values on same chatBase while adding a new header
+    const partialRes = await postJson('/config', { customHeaders: { 'X-Saved-Header': '***', 'X-Extra': 'kept-2' } });
+    assert.strictEqual(partialRes.status, 200);
+    assert.deepStrictEqual(partialRes.data.config?.customHeaders, { 'X-Saved-Header': '***', 'X-Extra': '***' });
+
+    const modelsSavedRes = await postJson('/models', {
+      baseUrl: mockBase,
+      apiKey: 'sk-models-test',
+    });
+    assert.strictEqual(modelsSavedRes.status, 200);
+    const savedModelReq = seenReqs[seenReqs.length - 1];
+    assert.strictEqual(savedModelReq.headers['x-saved-header'], 'persisted', 'masked header must preserve real value on same chatBase');
+    assert.strictEqual(savedModelReq.headers['x-extra'], 'kept-2');
+
+    const modelsRes = await postJson('/models', {
+      baseUrl: mockBase,
+      apiKey: 'sk-models-test',
+      customHeaders: { 'X-Model-Probe': 'yes' },
+    });
+    assert.strictEqual(modelsRes.status, 200, `POST /models failed: ${JSON.stringify(modelsRes.data)}`);
+    assert.deepStrictEqual(modelsRes.data.models, ['mock-model-1']);
+    const modelReq = seenReqs[seenReqs.length - 1];
+    assert(modelReq && modelReq.url === '/v1/models', 'mock /v1/models should have been called');
+    assert.strictEqual(modelReq.headers['x-model-probe'], 'yes');
+    assert.strictEqual(modelReq.headers['x-saved-header'], undefined, 'explicit customHeaders should not leak saved headers to another host');
+
+    // Guard #2: switching decisionBase clears old decisionKeys; switching chatBase without customHeaders clears old customHeaders
+    const setDecRes = await postJson('/config', { decisionBase: 'https://dec-a.example/v1', decisionKeys: 'dk-secret-1' });
+    assert.strictEqual(setDecRes.status, 200);
+    assert.strictEqual(setDecRes.data.config?.decisionKeys, '***');
+    const switchDecRes = await postJson('/config', { decisionBase: 'https://dec-b.example/v1' });
+    assert.strictEqual(switchDecRes.status, 200);
+    assert.strictEqual(switchDecRes.data.config?.decisionKeys, '', 'switching decisionBase without new decisionKeys must clear old key');
+
+    const switchChatRes = await postJson('/config', { chatBase: 'https://chat-b.example/v1' });
+    assert.strictEqual(switchChatRes.status, 200);
+    assert.deepStrictEqual(switchChatRes.data.config?.customHeaders, {}, 'switching chatBase without customHeaders must clear old customHeaders');
+
+    // Switching chatBase while submitting masked *** must drop masked entries rather than leaking old values
+    await postJson('/config', { chatBase: mockBase, customHeaders: { 'X-Secret': 'topsecret' } });
+    const switchMaskedRes = await postJson('/config', { chatBase: 'https://chat-c.example/v1', customHeaders: { 'X-Secret': '***' } });
+    assert.strictEqual(switchMaskedRes.status, 200);
+    assert.deepStrictEqual(switchMaskedRes.data.config?.customHeaders, {}, 'switching chatBase with masked *** must not leak old customHeaders');
+
+    // Restore original config on running server
+    await postJson('/config', {
+      chatBase: prevCfg.chatBase || 'https://api.openai.com/v1',
+      decisionBase: prevCfg.decisionBase || '',
+      customHeaders: prevCfg.customHeaders || {},
+    });
+
+    // Guard #1: corpusManager.getAgent() must invalidate stale agentCache when disk files change
+    {
+      const { createCorpusManager } = require(path.join(ROOT, 'src', 'corpus_manager.js'));
+      const tmpC = path.join(ROOT, '.tmp-mtime-test');
+      fs.rmSync(tmpC, { recursive: true, force: true });
+      const cDir = path.join(tmpC, 'mtest');
+      fs.mkdirSync(cDir, { recursive: true });
+      fs.writeFileSync(path.join(cDir, 'corpus.json'), JSON.stringify({ name: 'Before' }));
+      fs.writeFileSync(path.join(cDir, 'tree_index.json'), JSON.stringify({ arcs: [] }));
+      fs.writeFileSync(path.join(cDir, 'tree_texts.json'), JSON.stringify({}));
+      try {
+        const cm = createCorpusManager(tmpC);
+        const a1 = cm.getAgent('mtest');
+        assert.strictEqual(a1.getTreeIndex().corpus_name, 'Before');
+        fs.writeFileSync(path.join(cDir, 'corpus.json'), JSON.stringify({ name: 'AfterUpdate' }));
+        const a2 = cm.getAgent('mtest');
+        assert.notStrictEqual(a2, a1, 'getAgent must replace stale cached agent after disk update');
+        assert.strictEqual(a2.getTreeIndex().corpus_name, 'AfterUpdate');
+      } finally {
+        fs.rmSync(tmpC, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    await new Promise((resolve) => mockSrv.close(resolve));
+  }
+  console.log('  PASS: customHeaders verified across Node, browser ESM, /config, and /models');
+
+  // Engine v3.4.0 regression guards: spoiler-gate blocked receipt, Node vs browser prose guide fallback, and 3-tier list_story_arcs folding
+  {
+    const { createTreeAgent } = require(path.join(ROOT, 'src', 'tree_agent.js'));
+    const browserEngine = await import(`file:///${path.join(ROOT, 'extension', 'st-tree-lore', 'browser_engine.js').replace(/\\/g, '/')}`);
+    const demoDir = path.join(ROOT, 'corpora', 'demo-chronicles');
+    const demoCfg = JSON.parse(fs.readFileSync(path.join(demoDir, 'corpus.json'), 'utf8'));
+    const demoIdx = JSON.parse(fs.readFileSync(path.join(demoDir, 'tree_index.json'), 'utf8'));
+    const demoTxt = JSON.parse(fs.readFileSync(path.join(demoDir, 'tree_texts.json'), 'utf8'));
+    const gatedNode = (demoIdx.arcs || []).flatMap((a) => (a.scenes || []).map((s) => ({ ...s, eff: s.order ?? a.order }))).find((s) => Number(s.eff) > 3);
+    assert(gatedNode, 'demo-chronicles must have a scene with order > 3');
+
+    const foldCfg = { ...demoCfg, hierarchy: { ...(demoCfg.hierarchy || {}), auto_series_threshold: 20 } };
+    const nodeAgent = createTreeAgent({ corpusId: 'demo-chronicles', corpusDir: demoDir, corpusConfig: foldCfg });
+    const synthArcs = Array.from({ length: 22 }, (_, i) => ({
+      arc_id: `a${i}`,
+      title: `卷${i}`,
+      series: i < 11 ? '分部A' : '分部B',
+      category: '主线',
+      order: i + 1,
+      scenes: [{ node_id: `n${i}`, title: `幕${i}`, chars: 10, summary: 's', order: i + 1 }],
+    }));
+    const synthTexts = Object.fromEntries(synthArcs.map((a) => [a.scenes[0].node_id, { text: '正文' }]));
+    const foldAgent = browserEngine.createBrowserTreeAgent({
+      id: 'fold-test',
+      config: foldCfg,
+      indexData: { arcs: synthArcs },
+      textsData: synthTexts,
+      librarianMemory: [],
+    });
+    const browserAgent = browserEngine.createBrowserTreeAgent({
+      id: 'demo-chronicles',
+      config: foldCfg,
+      indexData: demoIdx,
+      textsData: demoTxt,
+      librarianMemory: [],
+    });
+
+    const toolResults = [];
+    const origFetch = globalThis.fetch;
+    let mode = 'tools_then_prose';
+    let step = 0;
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init?.body || '{}');
+      for (const m of body.messages || []) {
+        if (m.role === 'tool') toolResults.push(String(m.content || ''));
+      }
+      step += 1;
+      let msg;
+      if (mode === 'tools_then_prose' && step === 1) {
+        msg = {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 't_read', type: 'function', function: { name: 'read_scene', arguments: JSON.stringify({ scene_node_ids: [gatedNode.node_id] }) } },
+          ],
+        };
+      } else if (mode === 'fold_list' && step === 1) {
+        msg = {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 't_list', type: 'function', function: { name: 'list_story_arcs', arguments: '{}' } },
+          ],
+        };
+      } else {
+        msg = { role: 'assistant', content: '这是一段没有 JSON 的纯散文导读内容。' };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ choices: [{ message: msg }], usage: { prompt_tokens: 5, completion_tokens: 5 } }),
+        text: async () => JSON.stringify({ choices: [{ message: msg }] }),
+      };
+    };
+    try {
+      const nodeRes = await nodeAgent.search(
+        { query: '测试回归', maxOrder: 3 },
+        { chatBase: 'http://mock.local/v1', chatKey: 'k', chatModel: 'm', llmStream: false }
+      );
+      assert(toolResults.some((t) => t.includes('blocked by spoiler gate')), 'read_scene must return blocked by spoiler gate receipt');
+      assert(nodeRes.guide.includes('纯散文导读内容'), 'Node adapter must preserve prose guide fallback when LLM omits JSON');
+
+      mode = 'fold_list';
+      step = 0;
+      await foldAgent.search(
+        { query: '测试折叠' },
+        { chatBase: 'http://mock.local/v1', chatKey: 'k', chatModel: 'm', llmStream: false }
+      );
+      assert(toolResults.some((t) => t.includes('已自动折叠为 Level-0 分部概览')), 'list_story_arcs must fold when visibleArcs > auto_series_threshold');
+
+      mode = 'prose_only';
+      step = 0;
+      const browserRes = await browserAgent.search(
+        { query: '测试回归', maxOrder: 3 },
+        { chatBase: 'http://mock.local/v1', chatKey: 'k', chatModel: 'm', llmStream: false }
+      );
+      assert.strictEqual(browserRes.guide, '', 'Browser mode must keep guide empty when LLM omits JSON');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // Python build_novel.py _merge_headers string & dict parity
+    const pyCheck = spawnSync(detectPythonBin(), [
+      '-c',
+      `import sys; sys.path.insert(0, r'${path.join(ROOT, 'builders')}'); import build_novel as bn; ` +
+      `h1 = bn._merge_headers({'Authorization': 'Bearer old'}, 'X-Title: Lore\\n# c\\nauthorization: Custom tok'); ` +
+      `assert h1.get('authorization') == 'Custom tok' and h1.get('X-Title') == 'Lore', h1; ` +
+      `h2 = bn._merge_headers({}, '{"X-Json":"ok"}'); assert h2.get('X-Json') == 'ok', h2`,
+    ], { encoding: 'utf8' });
+    assert.strictEqual(pyCheck.status, 0, `build_novel.py _merge_headers check failed: ${pyCheck.stderr}`);
+    console.log('  PASS: v3.4.0 engine regression guards (fold, blocked receipt, prose guide, Python CHAT_HEADERS) verified');
+  }
+}
+
+    await testCustomHeaders();
     testHygieneAndSyntax();
 
     console.log('\n[9/9] Checking live LLM regression eligibility (demo-chronicles)...');

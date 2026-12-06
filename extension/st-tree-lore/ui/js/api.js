@@ -146,6 +146,7 @@ async function getLocalApiConfig(be) {
     temperature: parseOptionalTemp(cfg.temperature),
     reasoningEffort: parseOptionalReasoningEffort(cfg.reasoningEffort),
     llmStream: cfg.llmStream !== false,
+    customHeaders: be.normalizeCustomHeaders ? be.normalizeCustomHeaders(cfg.customHeaders) : (cfg.customHeaders && typeof cfg.customHeaders === 'object' ? cfg.customHeaders : {}),
   };
 }
 
@@ -379,6 +380,21 @@ export async function runTreeSearch(payload, { onProgress = null } = {}) {
   return { ...out, run_id: run.id };
 }
 
+function maskHeadersForUi(headers) {
+  if (!headers || typeof headers !== 'object') return {};
+  const out = {};
+  for (const k of Object.keys(headers)) out[k] = '***';
+  return out;
+}
+
+function normalizeLocalBaseUrl(u) {
+  return String(u || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions|models)$/i, '')
+    .replace(/\/+$/, '');
+}
+
 export async function fetchConfig() {
   if (!forceLocalMode) {
     return reqJson('/config');
@@ -388,6 +404,7 @@ export async function fetchConfig() {
   return {
     ...cfg,
     chatKey: cfg.chatKey ? '***' : '',
+    customHeaders: maskHeadersForUi(cfg.customHeaders),
   };
 }
 
@@ -401,13 +418,17 @@ export async function saveConfig(patch) {
   }
   const be = await getBrowserEngine();
   const cur = await getLocalApiConfig(be);
+  const nextChatBase = patch.chatBase !== undefined ? String(patch.chatBase).trim() : cur.chatBase;
+  const sameChatBase = normalizeLocalBaseUrl(nextChatBase) === normalizeLocalBaseUrl(cur.chatBase);
   const next = {
     defaultCorpus: patch.defaultCorpus || cur.defaultCorpus,
-    chatBase: patch.chatBase !== undefined ? String(patch.chatBase).trim() : cur.chatBase,
+    chatBase: nextChatBase,
     chatKey:
       patch.chatKey !== undefined && String(patch.chatKey).trim() && !/^\*+$/.test(String(patch.chatKey).trim())
         ? String(patch.chatKey).trim()
-        : cur.chatKey,
+        : sameChatBase
+          ? cur.chatKey
+          : '',
     chatModel: patch.chatModel !== undefined ? String(patch.chatModel).trim() : cur.chatModel,
     maxTokens:
       patch.maxTokens !== undefined
@@ -419,6 +440,12 @@ export async function saveConfig(patch) {
     reasoningEffort:
       patch.reasoningEffort !== undefined ? parseOptionalReasoningEffort(patch.reasoningEffort) : cur.reasoningEffort,
     llmStream: patch.llmStream !== undefined ? patch.llmStream !== false : cur.llmStream,
+    customHeaders:
+      patch.customHeaders !== undefined
+        ? (be.resolveMaskedCustomHeaders ? be.resolveMaskedCustomHeaders(patch.customHeaders, cur.customHeaders, sameChatBase) : {})
+        : sameChatBase
+          ? (cur.customHeaders || {})
+          : {},
     retrievalMode:
       patch.retrievalMode !== undefined
         ? patch.retrievalMode === 'low-cost'
@@ -446,33 +473,48 @@ export async function saveConfig(patch) {
   await be.idbSetMeta('local_api_config', next);
   return {
     ok: true,
-    config: { ...next, chatKey: next.chatKey ? '***' : '', rerankKey: next.rerankKey ? '***' : '', decisionKeys: next.decisionKeys ? '***' : '' },
+    config: {
+      ...next,
+      chatKey: next.chatKey ? '***' : '',
+      rerankKey: next.rerankKey ? '***' : '',
+      decisionKeys: next.decisionKeys ? '***' : '',
+      customHeaders: maskHeadersForUi(next.customHeaders),
+    },
   };
 }
 
-export async function fetchModels(baseUrl, apiKey) {
+export async function fetchModels(baseUrl, apiKey, customHeaders = undefined) {
   if (!forceLocalMode) {
+    const body = { baseUrl, apiKey };
+    if (customHeaders !== undefined) body.customHeaders = customHeaders;
     const j = await reqJson('/models', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ baseUrl, apiKey }),
+      body: JSON.stringify(body),
     });
     if (j?.ok === false) throw new Error(j.error || '拉取失败');
     return j;
   }
   const be = await getBrowserEngine();
   const cur = await getLocalApiConfig(be);
-  const cleanBase = String(baseUrl || cur.chatBase || '')
-    .trim()
-    .replace(/\/+$/, '')
-    .replace(/\/(?:chat\/completions|models)$/i, '')
-    .replace(/\/+$/, '');
+  const cleanBase = normalizeLocalBaseUrl(baseUrl || cur.chatBase || '');
   const key = apiKey && !/^\*+$/.test(String(apiKey).trim()) ? String(apiKey).trim() : cur.chatKey;
   if (!cleanBase || !key) {
     throw new Error('请先填写 API Base URL 与 API Key');
   }
+  const curCleanBase = normalizeLocalBaseUrl(cur.chatBase || '');
+  const sameBase = cleanBase === curCleanBase;
+  const effHeaders =
+    customHeaders !== undefined
+      ? (be.resolveMaskedCustomHeaders ? be.resolveMaskedCustomHeaders(customHeaders, cur.customHeaders, sameBase) : customHeaders)
+      : sameBase
+        ? cur.customHeaders
+        : {};
+  const mergedHeaders = be.mergeRequestHeaders
+    ? be.mergeRequestHeaders({ Authorization: `Bearer ${key}` }, effHeaders)
+    : { Authorization: `Bearer ${key}` };
   const r = await fetch(`${cleanBase}/models`, {
-    headers: { Authorization: `Bearer ${key}` },
+    headers: mergedHeaders,
   });
   if (!r.ok) {
     const txt = await r.text().catch(() => '');
@@ -791,22 +833,35 @@ export async function importCorpus(payload) {
       job.status = 'done';
       job.finishedAt = new Date().toISOString();
     } catch (e) {
+      let saveErr = null;
       if (pack) {
-        await be.idbSaveCorpus(pack).catch(() => {});
+        try {
+          await be.idbSaveCorpus(pack);
+        } catch (se) {
+          saveErr = se;
+        }
         clearLocalCaches();
       }
       const aborted = abortCtrl.signal.aborted;
-      job.error = e?.message || String(e);
+      job.error = saveErr
+        ? `${e?.message || String(e)}（断点保存失败: ${saveErr?.message || String(saveErr)}）`
+        : (e?.message || String(e));
       job.progress = {
         ...job.progress,
         phase: aborted ? 'aborted' : 'error',
         elapsedMs: Date.now() - (job.progress?.startedAtMs || startedAtMs),
         updatedAtMs: Date.now(),
-        currentLabel: aborted ? '已暂停，断点已保存' : `出错中断: ${job.error}`,
+        currentLabel: aborted
+          ? (saveErr ? `已暂停，但断点保存失败: ${saveErr?.message || String(saveErr)}` : '已暂停，断点已保存')
+          : `出错中断: ${job.error}`,
       };
       if (aborted) {
-        job.status = 'aborted';
-        job.logs.push(`[paused] 用户已暂停，当前已完成章节已写入 ${getStorageDisplayName()}，可在「语料配置 -> LLM 目录补全」断点续传`);
+        job.status = saveErr ? 'error' : 'aborted';
+        job.logs.push(
+          saveErr
+            ? `[error] 用户已暂停，但写入 ${getStorageDisplayName()} 失败（${saveErr?.message || String(saveErr)}）；请先导出 .lorepack 备份或稍后重试`
+            : `[paused] 用户已暂停，当前已完成章节已写入 ${getStorageDisplayName()}，可在「语料配置 -> LLM 目录补全」断点续传`
+        );
       } else {
         job.status = 'error';
         job.logs.push(`[error] ${job.error}`);
@@ -949,20 +1004,33 @@ export async function upgradeCorpus(id, payload = {}) {
       job.status = 'done';
       job.finishedAt = new Date().toISOString();
     } catch (e) {
-      await be.idbSaveCorpus(pack).catch(() => {});
+      let saveErr = null;
+      try {
+        await be.idbSaveCorpus(pack);
+      } catch (se) {
+        saveErr = se;
+      }
       clearLocalCaches();
       const aborted = abortCtrl.signal.aborted;
-      job.error = e?.message || String(e);
+      job.error = saveErr
+        ? `${e?.message || String(e)}（断点保存失败: ${saveErr?.message || String(saveErr)}）`
+        : (e?.message || String(e));
       job.progress = {
         ...job.progress,
         phase: aborted ? 'aborted' : 'error',
         elapsedMs: Date.now() - (job.progress?.startedAtMs || startedAtMs),
         updatedAtMs: Date.now(),
-        currentLabel: aborted ? '已暂停，断点已保存' : `出错中断: ${job.error}`,
+        currentLabel: aborted
+          ? (saveErr ? `已暂停，但断点保存失败: ${saveErr?.message || String(saveErr)}` : '已暂停，断点已保存')
+          : `出错中断: ${job.error}`,
       };
       if (aborted) {
-        job.status = 'aborted';
-        job.logs.push(`[paused] 用户已暂停，已完成章节已写入 ${getStorageDisplayName()}，可随时点击开始继续断点续传`);
+        job.status = saveErr ? 'error' : 'aborted';
+        job.logs.push(
+          saveErr
+            ? `[error] 用户已暂停，但写入 ${getStorageDisplayName()} 失败（${saveErr?.message || String(saveErr)}）；请先导出 .lorepack 备份或稍后重试`
+            : `[paused] 用户已暂停，已完成章节已写入 ${getStorageDisplayName()}，可随时点击开始继续断点续传`
+        );
       } else {
         job.status = 'error';
         job.logs.push(`[error] ${job.error}`);
@@ -1081,14 +1149,37 @@ export function setWorkshopUrl(url) {
   return getWorkshopUrl();
 }
 
-export async function fetchWorkshopRegistry(baseUrl = '') {
+const WORKSHOP_TOKEN_KEY = 'lorecodex_workshop_token';
+
+export function getWorkshopToken() {
+  try { return String(localStorage.getItem(WORKSHOP_TOKEN_KEY) || '').trim(); } catch (_) { return ''; }
+}
+
+export function setWorkshopToken(tok) {
+  const clean = String(tok || '').trim();
+  try {
+    if (!clean) localStorage.removeItem(WORKSHOP_TOKEN_KEY);
+    else localStorage.setItem(WORKSHOP_TOKEN_KEY, clean);
+  } catch (_) {}
+  return getWorkshopToken();
+}
+
+function workshopAuthHeaders(token = '') {
+  const t = String(token || getWorkshopToken()).trim();
+  return t ? { Authorization: `Bearer ${t}` } : {};
+}
+
+export async function fetchWorkshopRegistry(baseUrl = '', token = '') {
   const raw = String(baseUrl || getWorkshopUrl()).trim().replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(raw)) {
     throw new Error('工坊订阅源地址必须以 http:// 或 https:// 开头');
   }
   const regUrl = raw.endsWith('.json') ? raw : `${raw}/registry.json`;
-  const res = await fetch(regUrl, { cache: 'no-store' });
-  if (!res.ok) throw new Error(`拉取工坊索引失败 (HTTP ${res.status})`);
+  const res = await fetch(regUrl, { cache: 'no-store', headers: workshopAuthHeaders(token) });
+  if (res.status === 401) {
+    throw new Error('需要 Discord 服务器成员验证：请先登录工坊网页，点击右上角头像复制「插件访问令牌」填入上方输入框');
+  }
+  if (!res.ok) throw new Error(`拉取工坊目录失败 (HTTP ${res.status})`);
   const data = await res.json();
   if (!data || !Array.isArray(data.packs)) {
     throw new Error('工坊订阅源格式无效（缺少 packs 列表）');
@@ -1105,10 +1196,33 @@ function bytesToBase64(uint8) {
   return btoa(bin);
 }
 
-export async function installWorkshopPackWithLocalSource({ packMeta, sourceFile, corpusId, name }) {
+export async function installWorkshopFullPack({ packMeta, corpusId, name, token = '' }) {
+  if (!packMeta?.download_url) throw new Error('该工坊条目缺少下载地址');
+  const res = await fetch(packMeta.download_url, { cache: 'no-store', headers: workshopAuthHeaders(token) });
+  if (res.status === 401) throw new Error('访问令牌无效或已过期，请重新登录工坊网页复制个人令牌');
+  if (!res.ok) throw new Error(`下载完整书包失败 (HTTP ${res.status})`);
+  const packBytes = new Uint8Array(await res.arrayBuffer());
+  const slug = String(corpusId || packMeta.slug || packMeta.id || 'workshop-book')
+    .replace(/[^a-z0-9_-]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'workshop-book';
+
+  return importCorpus({
+    kind: 'novel',
+    corpusId: slug,
+    name: String(name || packMeta.title || slug).trim(),
+    filename: `${slug}.lorepack.json`,
+    contentBase64: bytesToBase64(packBytes),
+    cleanAds: false,
+    useLlm: false,
+  });
+}
+
+export async function installWorkshopPackWithLocalSource({ packMeta, sourceFile, corpusId, name, token = '' }) {
   if (!packMeta?.download_url) throw new Error('该工坊条目缺少下载地址');
   if (!sourceFile) throw new Error('请选择对应的本地原著文件 (.txt / .md / .epub)');
-  const idxRes = await fetch(packMeta.download_url, { cache: 'no-store' });
+  const idxRes = await fetch(packMeta.download_url, { cache: 'no-store', headers: workshopAuthHeaders(token) });
+  if (idxRes.status === 401) throw new Error('访问令牌无效或已过期，请重新登录工坊网页复制个人令牌');
   if (!idxRes.ok) throw new Error(`下载索引包失败 (HTTP ${idxRes.status})`);
   const idxBytes = new Uint8Array(await idxRes.arrayBuffer());
   const srcBytes = new Uint8Array(await sourceFile.arrayBuffer());

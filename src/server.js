@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { createCorpusManager } = require('./corpus_manager');
+const { normalizeCustomHeaders, mergeRequestHeaders, resolveMaskedCustomHeaders } = require('./llm_stream');
 const { detectPythonBin, writeJsonAtomic } = require('./utils');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -83,6 +84,7 @@ const defaultCfg = {
   temperature: null,
   reasoningEffort: null,
   llmStream: true,
+  customHeaders: {},
 };
 
 let runtimeCfg = { ...defaultCfg };
@@ -98,6 +100,7 @@ runtimeCfg.maxTokens = parseOptionalMaxTokens(runtimeCfg.maxTokens ?? runtimeCfg
 runtimeCfg.temperature = parseOptionalTemperature(runtimeCfg.temperature);
 runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(runtimeCfg.reasoningEffort ?? runtimeCfg.reasoning_effort);
 runtimeCfg.llmStream = runtimeCfg.llmStream !== false;
+runtimeCfg.customHeaders = normalizeCustomHeaders(runtimeCfg.customHeaders);
 
 if (process.env.PORT) runtimeCfg.port = Number(process.env.PORT) || runtimeCfg.port;
 if (process.env.RETRIEVAL_MODE) runtimeCfg.retrievalMode = normalizeRetrievalMode(process.env.RETRIEVAL_MODE);
@@ -115,6 +118,7 @@ if (process.env.CHAT_MAX_TOKENS !== undefined) runtimeCfg.maxTokens = parseOptio
 if (process.env.CHAT_TEMPERATURE !== undefined) runtimeCfg.temperature = parseOptionalTemperature(process.env.CHAT_TEMPERATURE);
 if (process.env.CHAT_REASONING_EFFORT !== undefined) runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(process.env.CHAT_REASONING_EFFORT);
 if (process.env.CHAT_STREAM !== undefined) runtimeCfg.llmStream = !/^(0|false|no|off)$/i.test(String(process.env.CHAT_STREAM).trim());
+if (process.env.CHAT_HEADERS !== undefined) runtimeCfg.customHeaders = normalizeCustomHeaders(process.env.CHAT_HEADERS);
 if (process.env.DEFAULT_CORPUS) runtimeCfg.defaultCorpus = process.env.DEFAULT_CORPUS;
 if (cli.port && Number.isFinite(cli.port)) runtimeCfg.port = cli.port;
 if (cli.defaultCorpus) runtimeCfg.defaultCorpus = cli.defaultCorpus;
@@ -234,10 +238,12 @@ function getCorsHeaders(req) {
 const ENDPOINT_KEY_PAIRS = [
   { baseField: 'chatBase', keyField: 'chatKey', allowClearBase: false },
   { baseField: 'rerankBase', keyField: 'rerankKey', allowClearBase: true },
+  { baseField: 'decisionBase', keyField: 'decisionKeys', allowClearBase: true },
 ];
 
 function applyCfgPatch(target, patch) {
   if (!patch || typeof patch !== 'object') return;
+  const prevChatBase = normalizeBaseUrl(target.chatBase);
   for (const { baseField, keyField, allowClearBase } of ENDPOINT_KEY_PAIRS) {
     const prevBase = normalizeBaseUrl(target[baseField]);
     const rawKey = typeof patch[keyField] === 'string' ? patch[keyField].trim() : '';
@@ -263,21 +269,28 @@ function applyCfgPatch(target, patch) {
       if (v && !/^\*+$/.test(v)) target[k] = v;
     }
   }
-  for (const k of ['rerankModel', 'decisionModel', 'decisionBase', 'fastEngine', 'customRetrievalPrompt']) {
+  for (const k of ['rerankModel', 'decisionModel', 'fastEngine', 'customRetrievalPrompt']) {
     if (typeof patch[k] === 'string') {
       target[k] = patch[k].trim();
     }
   }
   if (patch.retrievalLimits && typeof patch.retrievalLimits === 'object' && !Array.isArray(patch.retrievalLimits)) {
-    const clean = {};
+    const prev = target.retrievalLimits && typeof target.retrievalLimits === 'object' ? { ...target.retrievalLimits } : {};
     for (const k of ['decisionBatchSize', 'shot2Budget', 'maxPerArc', 'maxReadScenes', 'maxExpandArcs', 'timelineMaxChars', 'rerankDocMaxChars']) {
-      if (patch.retrievalLimits[k] !== undefined && patch.retrievalLimits[k] !== '' && patch.retrievalLimits[k] !== null) {
-        const n = Number(patch.retrievalLimits[k]);
-        if (Number.isFinite(n) && n >= 0) clean[k] = Math.floor(n);
+      if (k in patch.retrievalLimits) {
+        if (patch.retrievalLimits[k] === '' || patch.retrievalLimits[k] === null || patch.retrievalLimits[k] === undefined) {
+          delete prev[k];
+        } else {
+          const n = Number(patch.retrievalLimits[k]);
+          if (Number.isFinite(n) && n >= 0) prev[k] = Math.floor(n);
+        }
       }
     }
-    if (patch.retrievalLimits.lowCostFullText) clean.lowCostFullText = true;
-    target.retrievalLimits = clean;
+    if ('lowCostFullText' in patch.retrievalLimits) {
+      if (patch.retrievalLimits.lowCostFullText) prev.lowCostFullText = true;
+      else delete prev.lowCostFullText;
+    }
+    target.retrievalLimits = prev;
   }
   if (typeof patch.decisionKeys === 'string') {
     const dk = patch.decisionKeys.trim();
@@ -298,6 +311,12 @@ function applyCfgPatch(target, patch) {
   }
   if ('llmStream' in patch) {
     target.llmStream = patch.llmStream !== false;
+  }
+  const sameChatBase = normalizeBaseUrl(target.chatBase) === prevChatBase;
+  if ('customHeaders' in patch) {
+    target.customHeaders = resolveMaskedCustomHeaders(patch.customHeaders, target.customHeaders, sameChatBase);
+  } else if (!sameChatBase) {
+    target.customHeaders = {};
   }
 }
 
@@ -331,6 +350,11 @@ function safeCfg() {
   if (out.chatKey) out.chatKey = '***';
   if (out.rerankKey) out.rerankKey = '***';
   if (out.decisionKeys) out.decisionKeys = '***';
+  if (out.customHeaders && typeof out.customHeaders === 'object') {
+    const masked = {};
+    for (const k of Object.keys(out.customHeaders)) masked[k] = '***';
+    out.customHeaders = masked;
+  }
   return out;
 }
 
@@ -387,6 +411,15 @@ const importJobs = [];
 const importJobMap = new Map();
 const activeCorpusJobs = new Map();
 
+function recordImportJob(job) {
+  importJobs.unshift(job);
+  while (importJobs.length > 20) {
+    const removed = importJobs.pop();
+    if (removed) importJobMap.delete(removed.id);
+  }
+  importJobMap.set(job.id, job);
+}
+
 function pushJobLogs(job, chunk) {
   const lines = String(chunk || '')
     .split(/\r?\n/)
@@ -413,12 +446,7 @@ function runBuilderJob({ kind, corpusId, filename, bytes = 0, initLog, scriptArg
     error: '',
   };
 
-  importJobs.unshift(job);
-  if (importJobs.length > 20) {
-    const removed = importJobs.pop();
-    if (removed) importJobMap.delete(removed.id);
-  }
-  importJobMap.set(jobId, job);
+  recordImportJob(job);
   activeCorpusJobs.set(corpusId, job);
 
   const doCleanup = () => {
@@ -800,48 +828,55 @@ const server = http.createServer(async (req, res) => {
         if (!srcB64) {
           return send({ error: '导入 .loreindex.json 仅索引包时必须同时提供本地原著文件 (.txt / .md / .epub)' }, 400);
         }
-        const srcBuf = Buffer.from(srcB64, 'base64');
-        const srcName = String(payload.sourceFilename || 'novel.txt');
-        const { pathToFileURL } = require('url');
-        const importerMod = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
-        const indexJson = JSON.parse(fileBuffer.toString('utf8'));
-        const rawText = srcName.toLowerCase().endsWith('.epub')
-          ? await importerMod.extractEpubTextInBrowser(new Uint8Array(srcBuf))
-          : importerMod.decodeTextBufferAuto(new Uint8Array(srcBuf));
-        const hydrated = importerMod.hydrateLoreIndexWithNovel({
-          indexPack: indexJson,
-          rawText,
-          corpusId,
-          name: String(payload.name || '').trim() || corpusId,
-          cleanAds: payload.cleanAds !== false,
-          stripBlocks: String(payload.stripBlocks || ''),
-        });
-        const outDir = path.join(CORPORA_DIR, corpusId);
-        fs.mkdirSync(outDir, { recursive: true });
-        fs.writeFileSync(path.join(outDir, 'corpus.json'), JSON.stringify(hydrated.config, null, 2), 'utf8');
-        fs.writeFileSync(path.join(outDir, 'tree_index.json'), JSON.stringify(hydrated.indexData, null, 2), 'utf8');
-        fs.writeFileSync(path.join(outDir, 'tree_texts.json'), JSON.stringify(hydrated.textsData, null, 2), 'utf8');
-        fs.writeFileSync(path.join(outDir, 'graph.json'), JSON.stringify(hydrated.graphData || [], null, 2), 'utf8');
-        corpusManager.reload();
-        const hr = hydrated.hydrationReport;
-        const job = {
-          id: `job_hydrate_${Date.now()}`,
-          status: 'done',
-          kind: 'loreindex',
-          corpusId,
-          filename: payload.filename || `${corpusId}.loreindex.json`,
-          startedAt: new Date().toISOString(),
-          finishedAt: new Date().toISOString(),
-          hydrationReport: hr,
-          logs: [
-            `[loreindex] 锚点缝合完成：对齐 ${hr.matchedArcs}/${hr.totalArcs} 章，${hr.matchedScenes}/${hr.totalScenes} 幕 (${hr.matchRate}%)，锚点精确命中 ${hr.anchorHits} 幕`,
-            ...(hr.missingArcsCount ? [`[loreindex] 未匹配 ${hr.missingArcsCount} 章：${hr.missingArcsSample.join('、')}`] : []),
-          ],
-          error: '',
-        };
-        importJobs.unshift(job);
-        importJobMap.set(job.id, job);
-        return send({ ok: true, job }, 200);
+        const jobId = `job_hydrate_${Date.now()}`;
+        activeCorpusJobs.set(targetId, jobId);
+        try {
+          const srcBuf = Buffer.from(srcB64, 'base64');
+          const srcName = String(payload.sourceFilename || 'novel.txt');
+          const { pathToFileURL } = require('url');
+          const importerMod = await import(pathToFileURL(path.join(ROOT_DIR, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
+          const indexJson = JSON.parse(fileBuffer.toString('utf8'));
+          const rawText = srcName.toLowerCase().endsWith('.epub')
+            ? await importerMod.extractEpubTextInBrowser(new Uint8Array(srcBuf))
+            : importerMod.decodeTextBufferAuto(new Uint8Array(srcBuf));
+          const hydrated = importerMod.hydrateLoreIndexWithNovel({
+            indexPack: indexJson,
+            rawText,
+            corpusId,
+            name: String(payload.name || '').trim() || corpusId,
+            cleanAds: payload.cleanAds !== false,
+            stripBlocks: String(payload.stripBlocks || ''),
+          });
+          const outDir = path.join(CORPORA_DIR, corpusId);
+          fs.mkdirSync(outDir, { recursive: true });
+          writeJsonAtomic(path.join(outDir, 'corpus.json'), hydrated.config);
+          writeJsonAtomic(path.join(outDir, 'tree_index.json'), hydrated.indexData);
+          writeJsonAtomic(path.join(outDir, 'tree_texts.json'), hydrated.textsData);
+          writeJsonAtomic(path.join(outDir, 'graph.json'), hydrated.graphData || []);
+          corpusManager.reload();
+          const hr = hydrated.hydrationReport;
+          const job = {
+            id: jobId,
+            status: 'done',
+            kind: 'loreindex',
+            corpusId,
+            filename: payload.filename || `${corpusId}.loreindex.json`,
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            hydrationReport: hr,
+            logs: [
+              `[loreindex] 锚点缝合完成：对齐 ${hr.matchedArcs}/${hr.totalArcs} 章，${hr.matchedScenes}/${hr.totalScenes} 幕 (${hr.matchRate}%)，锚点精确命中 ${hr.anchorHits} 幕`,
+              ...(hr.missingArcsCount ? [`[loreindex] 未匹配 ${hr.missingArcsCount} 章：${hr.missingArcsSample.join('、')}`] : []),
+            ],
+            error: '',
+          };
+          recordImportJob(job);
+          return send({ ok: true, job }, 200);
+        } finally {
+          if (activeCorpusJobs.get(targetId) === jobId) {
+            activeCorpusJobs.delete(targetId);
+          }
+        }
       }
 
       const job = startImportJob({
@@ -973,7 +1008,7 @@ const server = http.createServer(async (req, res) => {
     let downloadName;
     if (isIndexOnly) {
       const { pathToFileURL } = require('url');
-      const importerMod = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
+      const importerMod = await import(pathToFileURL(path.join(ROOT_DIR, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
       pack = importerMod.buildLoreIndexPack({
         id: cid,
         config: meta?.config || {},
@@ -1189,7 +1224,7 @@ const server = http.createServer(async (req, res) => {
       return send({ ok: false, error: 'origin not allowed' }, 403);
     }
     try {
-      const { baseUrl, apiKey } = await readJsonBody(req);
+      const { baseUrl, apiKey, customHeaders } = await readJsonBody(req);
       const b = cleanApiBaseUrl(baseUrl || runtimeCfg.chatBase || '');
       const hasExplicitKey =
         typeof apiKey === 'string' && Boolean(apiKey.trim()) && !/^\*+$/.test(apiKey.trim());
@@ -1199,6 +1234,13 @@ const server = http.createServer(async (req, res) => {
         return send({ ok: false, error: '修改 API Base URL 时请同时输入对应的 API Key（防止旧密钥发送至新地址）' }, 400);
       }
       const k = hasExplicitKey ? apiKey.trim() : runtimeCfg.chatKey;
+      const sameBase = !reqBase || reqBase === curBase;
+      const effHeaders =
+        customHeaders !== undefined
+          ? resolveMaskedCustomHeaders(customHeaders, runtimeCfg.customHeaders, sameBase)
+          : sameBase
+            ? runtimeCfg.customHeaders
+            : {};
       if (!b || !k) return send({ ok: false, error: '请先填写 API Base URL 与 API Key' }, 400);
       let parsedBase;
       try {
@@ -1210,7 +1252,7 @@ const server = http.createServer(async (req, res) => {
         return send({ ok: false, error: 'API Base URL 仅支持 http: 或 https: 协议' }, 400);
       }
       const r = await fetch(b + '/models', {
-        headers: { Authorization: 'Bearer ' + k },
+        headers: mergeRequestHeaders({ Authorization: 'Bearer ' + k }, effHeaders),
         signal: AbortSignal.timeout(15000),
       });
       if (!r.ok) {
