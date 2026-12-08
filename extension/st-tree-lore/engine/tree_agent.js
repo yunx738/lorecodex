@@ -562,7 +562,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             if (signal?.aborted) throw new Error('检索请求已中止');
             try {
-                return await postChatCompletion({ url: `${cleanBase}/chat/completions`, key, body, headers: customHeaders, stream: stream !== false, idleMs: 90000, totalMs: 45000, signal, onDelta });
+                return await postChatCompletion({ url: `${cleanBase}/chat/completions`, key, body, headers: customHeaders, stream: stream !== false, idleMs: 120000, totalMs: 120000, signal, onDelta });
             } catch (err) {
                 if (signal?.aborted) throw err;
                 const status = Number(err?.status) || 0;

@@ -886,7 +886,7 @@ function escapeClosingXmlTag(text, xmlTag) {
     return String(text || '').replace(new RegExp(`</\\s*${safeTag}\\s*>`, 'gi'), `&lt;/${xmlTag}&gt;`);
 }
 
-async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall, clear, cacheKey = '', signal = null, chatIdAtStart = '' }) {
+async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall, clear, cacheKey = '', signal = null, chatIdAtStart = '', onProgress = updateRetrievalProgress, getTimeoutReason = null }) {
     const depth = normalizeDepth(cfg.depth);
     const recentChat = collectRecentChat(chat, cfg.recentTurns || 5);
     const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
@@ -911,20 +911,21 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
             maxOrder,
             pov: cfg.pov || '',
             apiConfig: buildApiConfig(cfg),
-        }, { onProgress: updateRetrievalProgress, signal });
+        }, { onProgress, signal });
     } catch (err) {
-        if (signal?.aborted) {
+        const timeoutReason = typeof getTimeoutReason === 'function' ? getTimeoutReason() : '';
+        if (signal?.aborted && !timeoutReason) {
             clear();
             return;
         }
-        const errMsg = err?.message || String(err);
+        const errMsg = timeoutReason || err?.message || String(err);
         console.warn('[LoreCodex] tree-search failed:', errMsg);
         clear();
         lastInjectionSnapshot = {
             corpus_id: corpusId,
             corpus_name: corpusMeta?.name || corpusId,
             skip: true,
-            reason: `检索请求异常: ${errMsg}`,
+            reason: timeoutReason || `检索请求异常: ${errMsg}`,
             took_ms: 0,
             turns: 0,
             max_order: maxOrder || null,
@@ -1101,7 +1102,8 @@ function buildPrePlotMessages(ctx, userMessage, hasExistingUserMessage = false) 
 
 let loreRagRunning = false;
 let activeRetrievalAbort = null;
-const RETRIEVAL_TIMEOUT_MS = 90000;
+const RETRIEVAL_IDLE_TIMEOUT_MS = 180000;
+const RETRIEVAL_MAX_TIMEOUT_MS = 600000;
 async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = false } = {}) {
     const cfg = getSettings();
     if (!cfg.enabled) {
@@ -1119,7 +1121,34 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
     loreRagRunning = true;
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     activeRetrievalAbort = ctrl;
-    const timeoutId = ctrl ? setTimeout(() => ctrl.abort(), RETRIEVAL_TIMEOUT_MS) : null;
+    let timeoutReason = '';
+    let idleTimeoutId = null;
+    const cidForMode = (cfg.corpus || serverDefaultCorpus || '').trim();
+    const usesLocalProgress = isUsingLocalEngine(cfg) || (cidForMode && localPacksMap.has(cidForMode) && !corporaCache.some(c => c.id === cidForMode));
+    const triggerTimeoutAbort = (reason) => {
+        if (!ctrl || ctrl.signal.aborted) return;
+        timeoutReason = reason;
+        try { ctrl.abort(new Error(reason)); } catch (_) { try { ctrl.abort(); } catch (__) {} }
+    };
+    const armIdleTimeout = () => {
+        if (!ctrl || !usesLocalProgress) return;
+        if (idleTimeoutId) clearTimeout(idleTimeoutId);
+        idleTimeoutId = setTimeout(
+            () => triggerTimeoutAbort(`检索超时中止（连续 ${Math.round(RETRIEVAL_IDLE_TIMEOUT_MS / 1000)} 秒无进展）`),
+            RETRIEVAL_IDLE_TIMEOUT_MS
+        );
+    };
+    armIdleTimeout();
+    const maxTimeoutId = ctrl
+        ? setTimeout(
+            () => triggerTimeoutAbort(`检索超时中止（总耗时超过 ${Math.round(RETRIEVAL_MAX_TIMEOUT_MS / 1000)} 秒）`),
+            RETRIEVAL_MAX_TIMEOUT_MS
+        )
+        : null;
+    const onProgressWithKeepalive = (evt) => {
+        armIdleTimeout();
+        updateRetrievalProgress(evt);
+    };
     let onExternalAbort = null;
     if (ctrl && externalSignal) {
         if (externalSignal.aborted) ctrl.abort();
@@ -1200,7 +1229,17 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
         }
         lastRetrievalCache = null;
         startRetrievalProgress(cfg);
-        await runTreeRetrieval(cfg, ctx, msgs, { query, onDemand, sessionRecall, clear, cacheKey, signal: ctrl?.signal || null, chatIdAtStart });
+        await runTreeRetrieval(cfg, ctx, msgs, {
+            query,
+            onDemand,
+            sessionRecall,
+            clear,
+            cacheKey,
+            signal: ctrl?.signal || null,
+            chatIdAtStart,
+            onProgress: onProgressWithKeepalive,
+            getTimeoutReason: () => timeoutReason,
+        });
         if (lastRetrievalCache) {
             lastRetrievalCache.cleanQuery = query;
             if (forPrePlot) lastRetrievalCache.pendingPlotReuse = true;
@@ -1232,7 +1271,8 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
         renderLastPreview(cfg);
         return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
     } finally {
-        if (timeoutId) clearTimeout(timeoutId);
+        if (idleTimeoutId) clearTimeout(idleTimeoutId);
+        if (maxTimeoutId) clearTimeout(maxTimeoutId);
         if (onExternalAbort && externalSignal && typeof externalSignal.removeEventListener === 'function') {
             externalSignal.removeEventListener('abort', onExternalAbort);
         }
