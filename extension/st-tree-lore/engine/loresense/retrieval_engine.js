@@ -290,6 +290,10 @@ function resolveDecisionEndpoint(base = '', model = '') {
         if (/^https?:\/\/[^/]+$/i.test(raw)) return `${raw}/v1/systemone`;
         return raw;
     }
+    if (/\/decisions$/i.test(raw)) return raw;
+    if (/\/v1beta$/i.test(raw)) return `${raw}/decisions`;
+    if (/\/v1$/i.test(raw)) return `${raw.slice(0, -3)}/v1beta/decisions`;
+    if (/^https?:\/\/[^/]+$/i.test(raw)) return `${raw}/v1beta/decisions`;
     return raw;
 }
 

@@ -195,8 +195,8 @@ export async function openSettingsModal() {
               <input id="cfgRerankKey" type="password" value="" placeholder="${cfg.rerankKey ? '已配置密钥（留空不变）' : '留空复用同域名 Chat Key'}" />
             </div>
             <div class="fld-group" style="margin-top:6px;padding-top:8px;border-top:1px dashed var(--rule);">
-              <label class="fld">Gemini Decision API Keys（可选 · 支持任意多个 Key 换行或逗号分隔自动分池与轮转）</label>
-              <textarea id="cfgDecisionKeys" rows="3" placeholder="${cfg.decisionKeys ? '已配置 Decision Key（留空不变）' : '每行一个 AI Studio Key，数量不限（多 Key 自动动态拆池并行并轮转均衡 TPM）'}"></textarea>
+              <label class="fld">Decision API Keys（支持 AI Studio Key 或 New API sk-... 令牌，多 Key 换行/逗号分隔自动轮转）</label>
+              <textarea id="cfgDecisionKeys" rows="3" placeholder="${cfg.decisionKeys ? '已配置 Decision Key（留空不变）' : '填 AI Studio Key 或 New API Token（sk-...），多 Key 每行一个自动轮转'}"></textarea>
             </div>
             <div class="fld-row-2">
               <div class="fld-group">
@@ -204,8 +204,8 @@ export async function openSettingsModal() {
                 <input id="cfgDecisionModel" type="text" value="${esc(cfg.decisionModel || 'gemini-decision-1')}" placeholder="gemini-decision-1" />
               </div>
               <div class="fld-group">
-                <label class="fld">Decision Endpoint（支持任意兼容端点/中转，留空走默认）</label>
-                <input id="cfgDecisionBase" type="text" value="${esc(cfg.decisionBase || '')}" placeholder="https://api.subq.ai/v1/systemone 或自定义端点" />
+                <label class="fld">Decision Endpoint（支持 New API 域名/v1 自动补全 /v1beta/decisions，留空直连 Google）</label>
+                <input id="cfgDecisionBase" type="text" value="${esc(cfg.decisionBase || '')}" placeholder="https://newapi.example.com 或 .../v1beta/decisions" />
               </div>
             </div>
             <div class="fld-group" style="margin-top:6px;padding-top:8px;border-top:1px dashed var(--rule);">
