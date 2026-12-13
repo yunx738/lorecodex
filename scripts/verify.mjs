@@ -2226,7 +2226,13 @@ async function testMcpAndBrowserEngine() {
 
     const toolsRes = await callRpc(2, 'tools/list');
     const toolNames = (toolsRes.result?.tools || []).map((t) => t.name);
-    assert(toolNames.includes('lorecodex_list_corpora') && toolNames.includes('lorecodex_grep_scenes'));
+    assert(
+      toolNames.includes('lorecodex_list_corpora') &&
+        toolNames.includes('lorecodex_grep_scenes') &&
+        toolNames.includes('lorecodex_crossfire_search') &&
+        toolNames.includes('lorecodex_character_timeline') &&
+        toolNames.includes('lorecodex_librarian_memory')
+    );
 
     const corporaCall = await callRpc(3, 'tools/call', {
       name: 'lorecodex_list_corpora',
@@ -2236,7 +2242,7 @@ async function testMcpAndBrowserEngine() {
 
     const grepCall = await callRpc(4, 'tools/call', {
       name: 'lorecodex_grep_scenes',
-      arguments: { corpus: 'demo-chronicles', query: 'Zero-7' },
+      arguments: { corpus: 'demo-chronicles', query: 'Zero-7', sort_by: 'diversity', limit: 10 },
     });
     assert(grepCall.result?.content?.[0]?.text.includes('scenes matched'));
 
@@ -2245,6 +2251,77 @@ async function testMcpAndBrowserEngine() {
       arguments: { corpus: 'demo-chronicles', scene_node_ids: ['0001'] },
     });
     assert(readCall.result?.content?.[0]?.text.includes('node_id=0001'));
+
+    const timelineCall = await callRpc(6, 'tools/call', {
+      name: 'lorecodex_character_timeline',
+      arguments: { corpus: 'demo-chronicles', character: 'Zero-7', max_chars: 0 },
+    });
+    assert(!timelineCall.result?.isError, 'lorecodex_character_timeline must succeed');
+    assert(timelineCall.result?.content?.[0]?.text.includes('Character Timeline'));
+
+    const memListCall = await callRpc(7, 'tools/call', {
+      name: 'lorecodex_librarian_memory',
+      arguments: { corpus: 'demo-chronicles', action: 'list' },
+    });
+    assert(!memListCall.result?.isError, 'lorecodex_librarian_memory list must succeed');
+    assert(memListCall.result?.content?.[0]?.text.includes('Librarian Memory'));
+
+    const demoMemFile = path.join(ROOT, 'corpora', 'demo-chronicles', 'librarian_memory.json');
+    const hadDemoMemFile = fs.existsSync(demoMemFile);
+    const prevDemoMemContent = hadDemoMemFile ? fs.readFileSync(demoMemFile, 'utf8') : null;
+    try {
+      const memSeedCall = await callRpc(70, 'tools/call', {
+        name: 'lorecodex_librarian_memory',
+        arguments: {
+          corpus: 'demo-chronicles',
+          action: 'upsert',
+          id: 'mem_verify_mcp_gate',
+          topic: '剧透门控验证笔记',
+          summary: '跨章节引用校验。',
+          triggers: ['剧透验证'],
+          refs: [
+            { node_id: '0002', arc_id: '0001', title: '第1章', order: 1 },
+            { node_id: '0006', arc_id: '0005', title: '第3章', order: 3 },
+            { node_id: '0010', arc_id: '0009', title: '第5章', order: 5 },
+          ],
+        },
+      });
+      assert(!memSeedCall.result?.isError, 'lorecodex_librarian_memory upsert seed must succeed');
+
+      const memListGatedCall = await callRpc(71, 'tools/call', {
+        name: 'lorecodex_librarian_memory',
+        arguments: { corpus: 'demo-chronicles', action: 'list', max_order: 2 },
+      });
+      assert(!memListGatedCall.result?.isError, 'lorecodex_librarian_memory gated list must succeed');
+      assert(
+        !memListGatedCall.result?.content?.[0]?.text.includes('0006') &&
+        !memListGatedCall.result?.content?.[0]?.text.includes('0010') &&
+        memListGatedCall.result?.content?.[0]?.text.includes('0002'),
+        'lorecodex_librarian_memory(action="list") without query must still enforce max_order spoiler gate'
+      );
+
+      const memDelCall = await callRpc(72, 'tools/call', {
+        name: 'lorecodex_librarian_memory',
+        arguments: { corpus: 'demo-chronicles', action: 'delete', id: 'mem_verify_mcp_gate' },
+      });
+      assert(!memDelCall.result?.isError, 'lorecodex_librarian_memory delete cleanup must succeed');
+    } finally {
+      if (hadDemoMemFile) fs.writeFileSync(demoMemFile, prevDemoMemContent, 'utf8');
+      else fs.rmSync(demoMemFile, { force: true });
+    }
+
+    const listArcsAllCall = await callRpc(8, 'tools/call', {
+      name: 'lorecodex_list_arcs',
+      arguments: { corpus: 'demo-chronicles', limit: 0 },
+    });
+    assert(!listArcsAllCall.result?.isError && listArcsAllCall.result?.content?.[0]?.text.includes('Matched'));
+
+    const crossfireCall = await callRpc(9, 'tools/call', {
+      name: 'lorecodex_crossfire_search',
+      arguments: { corpus: 'demo-chronicles', query: 'Zero-7 星港', fast_engine: 'off', limit: 5 },
+    });
+    assert(!crossfireCall.result?.isError, 'lorecodex_crossfire_search must succeed');
+    assert(crossfireCall.result?.content?.[0]?.text.includes('Cross-Fire Search'));
 
     // 3. Test DeepSeek Harness (dsh / @deepseek-ai/cordis) native plugin
     const dshMod = await import(new URL('../src/dsh_plugin.js', import.meta.url).href);
@@ -2264,7 +2341,10 @@ async function testMcpAndBrowserEngine() {
       corporaDir: path.join(ROOT, 'corpora'),
       defaultCorpus: 'demo-chronicles',
     });
-    assert.strictEqual(regList.length, 9, 'DSH plugin must register all 9 LoreCodex tools');
+    assert.strictEqual(regList.length, 12, 'DSH plugin must register all 12 LoreCodex tools');
+    assert(registeredTools.has('lorecodex_crossfire_search'), 'lorecodex_crossfire_search must be registered');
+    assert(registeredTools.has('lorecodex_character_timeline'), 'lorecodex_character_timeline must be registered');
+    assert(registeredTools.has('lorecodex_librarian_memory'), 'lorecodex_librarian_memory must be registered');
     const dshGrepTool = registeredTools.get('lorecodex_grep_scenes');
     assert(dshGrepTool, 'lorecodex_grep_scenes must be registered in Cordis ctx.tools');
     assert.strictEqual(dshGrepTool.parameters.query.required, true);
@@ -3354,11 +3434,188 @@ async function testMcpAndBrowserEngine() {
         assert.strictEqual(subqOut.candidates[0]?.node_id, 'b_17', 'Climax scene #17/20 must rank #1');
         assert.strictEqual(subqOut.inputTokens, 640, 'SubQ usage.input_tokens must be accumulated');
 
-        // 5o) Advanced retrievalLimits: 0 = explicitly unlimited, honored verbatim without silent clamping
-        assert.strictEqual(shared.retrieval.resolveOptionalLimit(0, 120), Infinity, '0 must resolve to Infinity (unlimited)');
-        assert.strictEqual(shared.retrieval.resolveOptionalLimit('0', 120), Infinity, '"0" must resolve to Infinity');
-        assert.strictEqual(shared.retrieval.resolveOptionalLimit(250, 120), 250, 'custom positive limit must be preserved verbatim');
-        assert.strictEqual(shared.retrieval.resolveOptionalLimit('', 120), 120, 'blank must fall back to default');
+        // 5n-2) Arbitrary custom Decision relay rejecting `input` with 400 must auto-negotiate `state` + noul criteria and cache per URL (zero vendor/path/model hardcoding)
+        const origFetch5n2 = globalThis.fetch;
+        const relaySchemas = [];
+        globalThis.fetch = async (url, init = {}) => {
+          assert.strictEqual(String(url), 'https://arbitrary-relay.example.com/custom-decisions', 'Custom relay URL must stay verbatim');
+          assert.strictEqual(init.headers?.Authorization, 'Bearer sk-custom-relay', 'Non-Google API key must send Bearer auth header');
+          const body = JSON.parse(String(init.body || '{}'));
+          assert.strictEqual(body.model, 'my-decision-model');
+          if (body.input !== undefined) {
+            relaySchemas.push('input');
+            return { ok: false, status: 400, headers: new Headers({ 'content-type': 'application/json' }), text: async () => '{"error":"state is required"}' };
+          }
+          relaySchemas.push('state');
+          assert.strictEqual(typeof body.state, 'string', 'Negotiated payload must use state');
+          const answers = {};
+          for (const [k, q] of Object.entries(body.questions || {})) {
+            if (q.type === 'noul') assert(q.criteria?.true && q.criteria?.false, 'state-schema noul must include criteria');
+            answers[k] = q.type === 'noul' ? { type: 'noul', noul: 0.9 } : { type: 'score', score: 2.5 };
+          }
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers }) };
+        };
+        const alphaOut = await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', [bigArc], {
+          decisionBase: 'https://arbitrary-relay.example.com/custom-decisions',
+          decisionKeys: 'sk-custom-relay',
+          decisionModel: 'my-decision-model',
+          limit: 5,
+        });
+        globalThis.fetch = origFetch5n2;
+        assert.deepStrictEqual(relaySchemas, ['input', 'state', 'state'], 'Shot 1 negotiates input->state once; Shot 2 reuses cached state directly');
+        assert.strictEqual(alphaOut.candidates.length > 0, true);
+
+        // 5n-3) Regression guards: Gemini input-schema strips object criteria on noul, resolveFastEngine honors off/rerank, LoreSense score=1 normalizes to 1/3, sticky beats cooldown
+        assert.strictEqual(shared.retrieval.resolveFastEngine({ fastEngine: 'off', decisionKeys: 'AQ.test' }), 'legacy', 'fastEngine="off" must resolve to legacy');
+        assert.strictEqual(shared.retrieval.resolveFastEngine({ fastEngine: 'rerank', rerankModel: 'bge', rerankBase: 'https://x/v1', rerankKey: 'sk-1', decisionKeys: 'AQ.test' }), 'chunked-rerank', 'fastEngine="rerank" must resolve to chunked-rerank');
+        const origFetch5n3 = globalThis.fetch;
+        let sawInputNoulCriteria = false;
+        globalThis.fetch = async (url, init = {}) => {
+          const body = JSON.parse(String(init.body || '{}'));
+          for (const q of Object.values(body.questions || {})) {
+            if (q.type === 'noul' && q.criteria && typeof q.criteria === 'object') sawInputNoulCriteria = true;
+          }
+          const answers = {};
+          for (const [k, q] of Object.entries(body.questions || {})) {
+            answers[k] = q.type === 'score' ? { type: 'score', score: 2.0 } : { type: 'noul', noul: 0.8 };
+          }
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers }) };
+        };
+        await shared.retrieval.requestGeminiDecisions(
+          'test input',
+          { t_0: { type: 'noul', instructions: '氛围？', criteria: { true: '契合', false: '违和' } } },
+          { apiKey: 'AQ.test-key', decisionBase: 'https://mock-gemini-noul.example.com/v1beta/decisions', decisionModel: 'gemini-decision-1' }
+        );
+        globalThis.fetch = origFetch5n3;
+        assert.strictEqual(sawInputNoulCriteria, false, 'Gemini input schema must strip object criteria from noul questions');
+        const lsMod = await import(require('url').pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'loresense', 'retrieval_engine.js')).href);
+        const lsScoreRes = await lsMod.runSemanticWorldbookSearch({
+          entries: [
+            { uid: 10, title: '边缘条目', content: '边缘提及内容', key: ['边缘'], constant: false, disable: false, sticky: 2, cooldown: 3 },
+            { uid: 11, title: '相关条目', content: '核心相关内容', key: ['相关'], constant: false, disable: false },
+          ],
+          chatMessages: [{ is_user: true, mes: '讨论相关与边缘内容' }],
+          config: { mode: 'decision', decisionKeys: 'AQ.ls-test', decisionBase: 'https://mock-ls-score.example.com/v1beta/decisions', bypassCache: true },
+          fetchImpl: async (_url, init = {}) => {
+            const body = JSON.parse(String(init.body || '{}'));
+            for (const q of Object.values(body.questions || {})) {
+              if (q.type === 'noul' && q.criteria && typeof q.criteria === 'object') {
+                throw new Error('LoreSense input schema must strip object criteria from noul');
+              }
+            }
+            return {
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              json: async () => ({
+                answers: {
+                  r_0: { type: 'score', score: 1 },
+                  v_0: { type: 'noul', noul: 0.9 },
+                  n_0: { type: 'noul', noul: 0.9 },
+                  r_1: { type: 'score', score: 2 },
+                  v_1: { type: 'noul', noul: 0.9 },
+                  n_1: { type: 'noul', noul: 0.9 },
+                },
+              }),
+            };
+          },
+        });
+        assert.strictEqual(lsScoreRes.selected[0]?.title, '相关条目', 'score=2 must outrank score=1 in LoreSense');
+        const marginalEntry = lsScoreRes.selected.find((e) => e.title === '边缘条目');
+        assert(marginalEntry && marginalEntry.scores.rel < 0.4, `score=1 must normalize to ~0.333, got ${marginalEntry?.scores?.rel}`);
+        const lsTurn2 = await lsMod.runSemanticWorldbookSearch({
+          entries: [{ uid: 10, title: '边缘条目', content: '边缘提及内容', key: ['边缘'], constant: false, disable: false, sticky: 2, cooldown: 3 }],
+          chatMessages: [{ is_user: true, mes: '下一轮无关对话' }],
+          runtimeState: lsScoreRes.nextRuntimeState,
+          config: { mode: 'local', bypassCache: true },
+        });
+        assert.strictEqual(lsTurn2.selected.some((e) => e.title === '边缘条目'), true, 'sticky entry must stay active even when cooldown is also set');
+        // 5n-4) 429 token-limit auto-split must cap split depth at 2 (max 1+2+4=7 calls, never 2N-1 storm)
+        let split429Calls = 0;
+        const ls429Entries = Array.from({ length: 16 }, (_, i) => ({
+          uid: 100 + i,
+          title: `条目${i}`,
+          content: `测试内容 ${i}`,
+          key: [`条目${i}`],
+          constant: false,
+          disable: false,
+        }));
+        const ls429Res = await lsMod.runSemanticWorldbookSearch({
+          entries: ls429Entries,
+          chatMessages: [{ is_user: true, mes: '测试条目0到条目15' }],
+          config: { mode: 'decision', decisionKeys: 'AQ.exhausted-key', decisionBase: 'https://mock-429-cap.example.com/v1beta/decisions', bypassCache: true },
+          fetchImpl: async () => {
+            split429Calls += 1;
+            return {
+              ok: false,
+              status: 429,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              text: async () => '{"error":{"message":"Rate limit exceeded (limit: 50000 input tokens per minute)"}}',
+            };
+          },
+        });
+        assert.strictEqual(ls429Res.modeUsed, 'local', 'Exhausted 429 must fall back to local');
+        assert(split429Calls <= 7, `429 auto-split must cap at depth 2 (<=7 calls for 16 items), got ${split429Calls}`);
+
+        // 5o) Advanced retrievalLimits: 0 = explicitly unlimited, honored verbatim without silent clamping (even on SystemOne)
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit(0, 256), Infinity, '0 must resolve to Infinity (unlimited)');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit('0', 256), Infinity, '"0" must resolve to Infinity');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit(250, 256), 250, 'custom positive limit must be preserved verbatim');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit('', 256), 256, 'blank must fall back to default');
+        let unlimShot1Calls = 0;
+        let unlimShot1Questions = 0;
+        const origFetch5o = globalThis.fetch;
+        globalThis.fetch = async (url, init = {}) => {
+          const body = JSON.parse(String(init.body || '{}'));
+          const qs = body.questions || {};
+          const keys = Object.keys(qs);
+          if (keys.some((k) => k.startsWith('a_'))) {
+            unlimShot1Calls += 1;
+            unlimShot1Questions = keys.length;
+          }
+          const answers = {};
+          for (const k of keys) answers[k] = k.startsWith('a_') ? { type: 'noul', noul: 0.9 } : { type: 'score', score: 2.0 };
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 100 } }) };
+        };
+        const manySysOneArcs = Array.from({ length: 270 }, (_, i) => ({
+          arc: { arc_id: `u_${i}`, category: '主线', title: `第${i + 1}章`, characters: ['测试'], description: '摘要' },
+          scenes: [{ node_id: `us_${i}`, title: `幕${i}`, summary: '内容', order: i + 1 }],
+        }));
+        await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', manySysOneArcs, {
+          decisionBase: 'https://api.subq.ai/v1/systemone',
+          decisionKeys: 'sk-subq-test',
+          decisionModel: 'subq-snap-1.3',
+          retrievalLimits: { decisionBatchSize: 0, shot2Budget: 10, maxPerArc: 0 },
+          limit: 6,
+        });
+        assert.strictEqual(unlimShot1Calls, 1, 'decisionBatchSize=0 must send all 270 arcs in 1 call without silent clamping');
+        assert.strictEqual(unlimShot1Questions, 270, 'decisionBatchSize=0 must preserve all 270 questions verbatim');
+
+        // Verify zero-hardcoding auto-split on HTTP 400/422: endpoint enforcing cap=128 splits 270 -> 135+135 -> 68+67+68+67 automatically
+        const autoSplitSizes = [];
+        globalThis.fetch = async (url, init = {}) => {
+          const body = JSON.parse(String(init.body || '{}'));
+          const qs = body.questions || {};
+          const keys = Object.keys(qs);
+          if (keys.some((k) => k.startsWith('a_'))) {
+            autoSplitSizes.push(keys.length);
+            if (keys.length > 128) {
+              return { ok: false, status: 400, headers: new Headers({ 'content-type': 'text/plain' }), text: async () => 'max 128 questions exceeded' };
+            }
+          }
+          const answers = {};
+          for (const k of keys) answers[k] = k.startsWith('a_') ? { type: 'noul', noul: 0.9 } : { type: 'score', score: 2.0 };
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 100 } }) };
+        };
+        const autoSplitOut = await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', manySysOneArcs, {
+          decisionBase: 'https://api.subq.ai/v1/systemone',
+          decisionKeys: 'sk-subq-test',
+          decisionModel: 'any-model-name',
+          limit: 6,
+        });
+        assert.strictEqual(autoSplitSizes[0], 270, 'Default unbatched call must try all 270 arcs first with zero hardcoded cap');
+        assert(autoSplitSizes.some((n) => n <= 128) && autoSplitOut.candidates.length === 6, 'HTTP 400 limit error must auto-split in half and succeed seamlessly');
+        globalThis.fetch = origFetch5o;
         const unlimOut = await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', [bigArc], {
           decisionBase: 'https://custom-relay.example.com/v1/systemone',
           decisionKeys: 'sk-custom-test',
@@ -3444,7 +3701,8 @@ async function testMcpAndBrowserEngine() {
         assert.strictEqual(hybOut.candidates[0]?._multidim?.tier, 'READ_FULL');
         assert(shared.retrieval.formatMultidimTag(hybOut.candidates[0]._multidim).includes('推荐读原文'), 'formatMultidimTag must render tier label');
 
-        // Verify 2-batch parallel 96x2 fan-out when Stage 1 yields >24 scenes (e.g. 30 scenes -> 24 + 6)
+        // Verify default 256-question Snap 1.3 budget fits 30 Stage-1 scenes (120 questions) in 1 single call,
+        // and explicit decisionBatchSize: 96 fans out into 2 parallel batches (24 + 6 scenes)
         const manyArcs = Array.from({ length: 10 }, (_, ai) => ({
           arc: { arc_id: `ha_${ai}`, category: ai % 2 === 0 ? '主线' : '密会剧情', title: `卷${ai}`, characters: ['测试角色'], description: '测试描述' },
           scenes: Array.from({ length: 3 }, (_, si) => ({
@@ -3483,6 +3741,21 @@ async function testMcpAndBrowserEngine() {
           }
           throw new Error('Unexpected fetch URL in 5q-2batch: ' + u);
         };
+        const hyb1Batch = await shared.retrieval.runHybridRerankDecisionSearch('隐藏核心暗号真相', manyArcs, {
+          rerankBase: 'https://mock.local/v1',
+          rerankKey: 'sk-rr',
+          rerankModel: 'BAAI/bge-reranker-v2-m3',
+          decisionBase: 'https://api.subq.ai/v1',
+          decisionKeys: 'sk-subq-1,sk-subq-2',
+          decisionModel: 'subq-snap-1.3',
+          limit: 10,
+        });
+        assert.strictEqual(batchCalls, 1, '30 Stage-1 candidates (120 questions) must fit in 1 call under default 256-question Snap 1.3 budget');
+        assert.strictEqual(batchQCounts[0], 120, 'Single Stage-2 batch must send all 30 * 4 = 120 questions');
+        assert.strictEqual(hyb1Batch.candidates[0]?.node_id, 'hs_9_2', 'Hidden gem must be promoted to #1');
+
+        batchCalls = 0;
+        batchQCounts.length = 0;
         const hyb2Batch = await shared.retrieval.runHybridRerankDecisionSearch('隐藏核心暗号真相', manyArcs, {
           rerankBase: 'https://mock.local/v1',
           rerankKey: 'sk-rr',
@@ -3490,9 +3763,10 @@ async function testMcpAndBrowserEngine() {
           decisionBase: 'https://api.subq.ai/v1',
           decisionKeys: 'sk-subq-1,sk-subq-2',
           decisionModel: 'subq-snap-1.2',
+          retrievalLimits: { decisionBatchSize: 96 },
           limit: 10,
         });
-        assert.strictEqual(batchCalls, 2, '30 Stage-1 candidates must fan out into 2 parallel Stage-2 Decision batches');
+        assert.strictEqual(batchCalls, 2, 'decisionBatchSize=96 must fan out 30 Stage-1 candidates into 2 parallel Stage-2 Decision batches');
         assert(batchQCounts.every((n) => n <= 96), `Each Stage-2 batch must stay <=96 questions, got ${batchQCounts.join(',')}`);
         assert.strictEqual(hyb2Batch.candidates[0]?.node_id, 'hs_9_2', 'Second-batch hidden gem must be promoted to #1 after merged 4D scoring');
         assert.strictEqual(hyb2Batch.inputTokens, 1000, 'Token usage across both parallel batches must be summed');
@@ -3562,7 +3836,7 @@ async function testMcpAndBrowserEngine() {
       }
     }
 
-    console.log('  PASS: MCP stdio server (9 tools), DeepSeek Harness (Cordis) plugin, .lorepack export, ST-Files backend storage, and In-Browser Serverless Engine verified');
+    console.log('  PASS: MCP stdio server (12 tools), DeepSeek Harness (Cordis) plugin, .lorepack export, ST-Files backend storage, and In-Browser Serverless Engine verified');
   } finally {
     mcpProc.kill();
   }
@@ -3709,12 +3983,39 @@ async function main() {
     const origDesc = origDetail.data.config.description;
     const patchRes = await postJson('/corpora/demo-chronicles/config', {
       description: origDesc + ' [online-patched]',
+      locked_aliases: ['林渊'],
+      locked_glossary: ['零号灯塔'],
     });
     assert.strictEqual(patchRes.status, 200);
     assert(patchRes.data.corpus.description.includes('[online-patched]'));
-    const restoreRes = await postJson('/corpora/demo-chronicles/config', { description: origDesc });
+    const afterLockDetail = await getJson('/corpora/demo-chronicles');
+    assert.deepStrictEqual(afterLockDetail.data.config.locked_aliases, ['林渊'], 'locked_aliases must persist on server save');
+    assert.deepStrictEqual(afterLockDetail.data.config.locked_glossary, ['零号灯塔'], 'locked_glossary must persist on server save');
+    const restoreRes = await postJson('/corpora/demo-chronicles/config', {
+      description: origDesc,
+      locked_aliases: origDetail.data.config.locked_aliases || [],
+      locked_glossary: origDetail.data.config.locked_glossary || [],
+    });
     assert.strictEqual(restoreRes.status, 200);
     assert.strictEqual(restoreRes.data.corpus.description, origDesc);
+    // Verify retrievalLimits set & clear roundtrip via POST /config
+    const origSrvCfg = (await getJson('/config')).data;
+    const setLim = await postJson('/config', { retrievalLimits: { maxPerArc: 6, lowCostFullText: true } });
+    assert.strictEqual(setLim.status, 200);
+    assert.strictEqual(setLim.data.config.retrievalLimits.maxPerArc, 6);
+    assert.strictEqual(setLim.data.config.retrievalLimits.lowCostFullText, true);
+    const clrLim = await postJson('/config', { retrievalLimits: { maxPerArc: '', lowCostFullText: false } });
+    assert.strictEqual(clrLim.status, 200);
+    assert.strictEqual(clrLim.data.config.retrievalLimits.maxPerArc, undefined, 'Clearing maxPerArc must remove it');
+    assert.strictEqual(clrLim.data.config.retrievalLimits.lowCostFullText, undefined, 'Unchecking lowCostFullText must remove it');
+    await postJson('/config', { retrievalLimits: origSrvCfg.retrievalLimits || {} });
+    // Verify POST /tree-search malformed JSON returns 400 (not 500)
+    const badJsonResp = await fetch(`${BASE}/tree-search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Connection: 'close' },
+      body: '{invalid-json',
+    });
+    assert.strictEqual(badJsonResp.status, 400, 'POST /tree-search malformed JSON must return 400');
     console.log('  PASS: POST /corpora/:id/config persisted, invalidated cache, and restored');
 
     console.log('\n[5/9] Testing web drag-upload import & build job (/corpora/import -> /jobs/:id)...');
@@ -3762,6 +4063,42 @@ async function main() {
       assert.strictEqual(delData.deleted, tmpCorpusId);
       assert(!delData.corpora.some((c) => c.id === tmpCorpusId), 'Deleted corpus must be removed from /corpora');
       assert(!fs.existsSync(tmpCorpusDir), 'Deleted corpus directory must be removed from disk');
+
+      // Direct .lorepack.json import + malformed rejection + appendTo overwrite guard
+      const badPackRes = await postJson('/corpora/import', {
+        kind: 'novel',
+        corpusId: 'tmp-bad-pack',
+        filename: 'bad.lorepack.json',
+        contentBase64: Buffer.from(JSON.stringify({ format: 'lorecodex-pack-v2', indexData: {}, textsData: {} }), 'utf8').toString('base64'),
+      });
+      assert.strictEqual(badPackRes.status, 400, 'Malformed .lorepack.json without arcs array must return 400');
+
+      const validPack = {
+        format: 'lorecodex-pack-v2',
+        config: { name: '测试整包' },
+        indexData: { arcs: [{ arc_id: 'p1', title: '测试章', order: 1, scenes: [{ node_id: 'ps1', title: '测试幕', order: 1, summary: '摘要' }] }] },
+        textsData: { ps1: { arc_id: 'p1', text: '整包导入正文校验词_LOREPACK_OK' } },
+      };
+      const overwritePackRes = await postJson('/corpora/import', {
+        kind: 'novel',
+        corpusId: tmpCorpusId,
+        appendTo: 'demo-chronicles',
+        filename: 'overwrite.lorepack.json',
+        contentBase64: Buffer.from(JSON.stringify(validPack), 'utf8').toString('base64'),
+      });
+      assert.strictEqual(overwritePackRes.status, 400, '.lorepack.json import with appendTo must be rejected with 400');
+
+      const okPackRes = await postJson('/corpora/import', {
+        kind: 'novel',
+        corpusId: tmpCorpusId,
+        filename: 'ok.lorepack.json',
+        contentBase64: Buffer.from(JSON.stringify(validPack), 'utf8').toString('base64'),
+      });
+      assert.strictEqual(okPackRes.status, 200, `Valid .lorepack.json import failed: ${JSON.stringify(okPackRes.data)}`);
+      const grepPack = await getJson(`/tree-grep?corpus=${tmpCorpusId}&q=${encodeURIComponent('LOREPACK_OK')}`);
+      assert(grepPack.data.total >= 1, 'Imported .lorepack.json must be immediately searchable');
+      await fetch(`${BASE}/corpora/${tmpCorpusId}`, { method: 'DELETE', headers: { Connection: 'close' } });
+
       console.log(`  PASS: uploaded, built, and deleted "${tmpCorpusId}" via job ${jobId} & DELETE /corpora/:id cleanly`);
     } finally {
       fs.rmSync(tmpCorpusDir, { recursive: true, force: true });

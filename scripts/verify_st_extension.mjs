@@ -61,6 +61,7 @@ export const normalizeCustomHeaders = (h) => (h && typeof h === 'object' && !Arr
 export { parseWorldbookJson as parseLoreSenseWorldbook } from './engine/loresense/worldbook_adapter.js';
 export { runSemanticWorldbookSearch, clearSwipeCache as clearLoreSenseSwipeCache } from './engine/loresense/retrieval_engine.js';
 export { packWorldbookEntries, formatPromptPayload as formatLoreSensePayload } from './engine/loresense/injector.js';
+export { mergeCachedSkillMeta, generateWorldbookSkillMeta } from './engine/loresense/skill_builder.js';
 export function createBrowserTreeAgent(pack) {
   return {
     id: pack.id,
@@ -465,6 +466,116 @@ export async function testStExtension() {
       await run([userMsg('拔出霜鸣刃迎战！')]);
       const lsPrompt = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
       assert(lsPrompt && lsPrompt.text.includes('霜鸣刃') && lsPrompt.depth === 3, 'LoreSense must inject matched worldbook entry at depth 3');
+      const lsSnap = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
+      assert(lsSnap && lsSnap.selected.length === 1 && lsSnap.selected[0].title === '霜鸣刃', 'LoreSense snapshot must expose selected entries');
+      assert(lsSnap.selected[0].sources.includes('keyword') && lsSnap.selected[0].reason.includes('霜鸣刃'), 'LoreSense snapshot must expose why each entry was selected');
+
+      // 10b) ACU_SKILL_META comment parsing: clean title, skill card for scoring, lossless export, compact rerank query.
+      const { parseWorldbookJson, buildScanCardText, exportWorldbookJson } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'worldbook_adapter.js')).href);
+      const { runSemanticWorldbookSearch } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'retrieval_engine.js')).href);
+      const rawSkillComment = '可露凯装备\n\n<!-- ACU_SKILL_META_START\n{"version":1,"description":"记录可露凯随身战术装具。","triggerWhen":"当剧情涉及可露凯拔枪或战斗时触发。"}\nACU_SKILL_META_END -->\n\n<!-- ACU_AGENT_WORLDBOOK_TAKEOVER_META_START\n{"version":1}\nACU_AGENT_WORLDBOOK_TAKEOVER_META_END -->';
+      const parsedSkillBook = parseWorldbookJson({
+        entries: {
+          '0': { uid: 0, comment: rawSkillComment, key: ['可露凯'], content: '超长正文'.repeat(400), constant: false, disable: false },
+        },
+      }, { bookId: 'skill_test', bookName: 'SkillTest' });
+      const skillEntry = parsedSkillBook.entries[0];
+      assert.strictEqual(skillEntry.title, '可露凯装备', 'ACU_SKILL_META comments must be stripped from entry title');
+      assert.strictEqual(skillEntry.skillMeta?.triggerWhen, '当剧情涉及可露凯拔枪或战斗时触发。', 'ACU_SKILL_META triggerWhen must be parsed');
+      const skillCard = buildScanCardText(skillEntry);
+      assert(skillCard.includes('摘要:记录可露凯随身战术装具。') && skillCard.includes('触发时机:当剧情涉及可露凯拔枪或战斗时触发。') && !skillCard.includes('超长正文'), 'buildScanCardText must use concise skillMeta instead of raw long body');
+      const reExported = exportWorldbookJson(parsedSkillBook);
+      assert.strictEqual(reExported.entries['0'].comment, rawSkillComment, 'exportWorldbookJson must preserve original ACU_SKILL_META comment losslessly');
+
+      let capturedRerankBody = null;
+      const rrRes = await runSemanticWorldbookSearch({
+        entries: parsedSkillBook.entries,
+        chatMessages: [
+          aiMsg('前文长描写'.repeat(400)),
+          userMsg('可露凯立刻拔枪掩护！'),
+        ],
+        config: {
+          mode: 'rerank',
+          rerankBase: 'https://mock.rerank/v1',
+          rerankKey: 'sk-test',
+          rerankModel: 'bge-reranker-v2-m3',
+          bypassCache: true,
+        },
+        fetchImpl: async (_url, init) => {
+          capturedRerankBody = JSON.parse(init.body);
+          return { ok: true, json: async () => ({ results: [{ index: 0, relevance_score: 0.91 }] }) };
+        },
+      });
+      assert(capturedRerankBody && capturedRerankBody.query.length <= 500 && capturedRerankBody.query.includes('可露凯立刻拔枪掩护'), 'Rerank query must stay compact and keep latest user turn');
+      assert(capturedRerankBody.documents[0].includes('触发时机:') && !capturedRerankBody.documents[0].includes('超长正文'), 'Rerank document must use skillMeta card');
+      assert.strictEqual(rrRes.trace.skillMetaCount, 1, 'trace must report skillMetaCount');
+
+      // 10c) Incremental LLM Skill metadata builder & cache merger.
+      const { generateWorldbookSkillMeta, mergeCachedSkillMeta } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'skill_builder.js')).href);
+      const plainBook = parseWorldbookJson({
+        entries: {
+          '0': { uid: 0, comment: rawSkillComment, key: ['可露凯'], content: '已有原生 skillMeta', constant: false, disable: false },
+          '1': { uid: 1, comment: '艾莫号', key: ['艾莫号'], content: '指挥官的移动基地车，停泊在污染区边缘。', constant: false, disable: false },
+        },
+      }, { bookId: 'plain_test', bookName: 'PlainTest' });
+      let skillLlmCalls = 0;
+      const buildRes = await generateWorldbookSkillMeta({
+        entries: plainBook.entries,
+        existingCache: {},
+        llmCfg: { chatBase: 'https://mock.llm/v1', chatKey: 'sk-test', chatModel: 'mock-model' },
+        fetchImpl: async () => {
+          skillLlmCalls++;
+          return {
+            ok: true,
+            json: async () => ({
+              choices: [{
+                message: {
+                  content: JSON.stringify({
+                    items: [{
+                      uid: '1',
+                      description: '指挥官的移动基地车艾莫号。',
+                      triggerWhen: '当剧情涉及返回基地、整备或艾莫号停泊时触发。',
+                    }],
+                  }),
+                },
+              }],
+            }),
+          };
+        },
+      });
+      assert.strictEqual(skillLlmCalls, 1, 'must call LLM only for entries without native ACU_SKILL_META');
+      assert.strictEqual(buildRes.nativeCount, 1, 'native ACU_SKILL_META entry must be skipped');
+      assert.strictEqual(buildRes.built, 1, 'missing entry must be built');
+      const rebuildRes = await generateWorldbookSkillMeta({
+        entries: plainBook.entries,
+        existingCache: buildRes.cache,
+        llmCfg: { chatBase: 'https://mock.llm/v1', chatKey: 'sk-test', chatModel: 'mock-model' },
+        fetchImpl: async () => { throw new Error('should not call LLM when cache hits'); },
+      });
+      assert.strictEqual(rebuildRes.cachedCount, 1, 'second run must hit cache with 0 LLM calls');
+      const mergedEntries = mergeCachedSkillMeta(plainBook.entries, buildRes.cache);
+      assert.strictEqual(mergedEntries[1].skillMeta?.triggerWhen, '当剧情涉及返回基地、整备或艾莫号停泊时触发。', 'merged entry must expose cached triggerWhen');
+      assert(buildScanCardText(mergedEntries[1]).includes('触发时机:当剧情涉及返回基地'), 'scan card must use cached skillMeta');
+
+      // 10d) External DB/machine-ID entries (e.g. TavernDB-ACU summaries / AM0001 keys) must be skipped by LoreSense & Skill builder, and <本轮用户输入> unwrapped.
+      const mixedBook = parseWorldbookJson({
+        entries: {
+          '0': { uid: 0, comment: 'TavernDB-ACU-CustomExport-纪要-1', key: ['AM0001'], content: '历史纪要正文', constant: false, disable: false },
+          '1': { uid: 1, comment: '普通记忆条目', key: ['MEM_02'], content: '纯机器编号触发条目', constant: false, disable: false },
+          '2': { uid: 2, comment: '霜鸣刃', key: ['霜鸣刃'], content: '寒铁长剑', constant: false, disable: false },
+        },
+      }, { bookId: 'mixed_test', bookName: 'MixedTest' });
+      const extRes = await runSemanticWorldbookSearch({
+        entries: mixedBook.entries,
+        chatMessages: [
+          userMsg('以下是用户的本轮输入：<本轮用户输入>拔出霜鸣刃</本轮用户输入>\n以下输入的代码为相关记忆：\n<recall># 记忆召回\nAM0001</recall>'),
+        ],
+        config: { mode: 'local', bypassCache: true },
+      });
+      assert.strictEqual(extRes.trace.activeGreenEntries, 1, 'external DB/machine-ID entries must not enter semantic scan pool');
+      assert.strictEqual(extRes.trace.skippedExternalCount, 2, 'skippedExternalCount must track excluded external entries');
+      assert.strictEqual(extRes.trace.query.latestUserText, '拔出霜鸣刃', '<本轮用户输入> must be extracted cleanly');
+      assert.strictEqual(extRes.selected.length, 1 && extRes.selected[0].title === '霜鸣刃' ? 1 : 0, 'only real worldbook entry should be selected');
       const lcPrompt = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
       assert(lcPrompt, 'LoreCodex tree retrieval must still run in parallel');
       settings.loreSenseEnabled = false;
@@ -481,6 +592,62 @@ export async function testStExtension() {
       await run([userMsg('触发世界书读取异常')]);
       lc.worldbooks = savedWb;
       assert(lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text === ''), 'error in LoreSense must clear stale injection');
+
+      // 11) Zero-config auto-cleaning (ST reasoning delimiters + keyword CoT/status tags) + custom stripTags override.
+      lc.context.powerUserSettings = { reasoning: { prefix: '【思考】', suffix: '【/思考】' } };
+      settings.stripTags = '';
+      await run([
+        aiMsg('【思考】酒馆原生定界符里提到霜鸣刃【/思考】<antThinking>Claude思考</antThinking><seed:think>Seed思考</seed:think><剧情推演>推演霜鸣刃</剧情推演><status_bar>HP:100</status_bar><正文>她轻轻点了点头。</正文>'),
+        userMsg('<思考过程>用户侧思考</思考过程>我们出发吧'),
+      ]);
+      assert.strictEqual(lc.payloads.length, 1, 'auto-clean search runs');
+      let sp = lc.payloads[0];
+      assert.strictEqual(sp.query, '我们出发吧', 'auto-clean strips CoT tag from user query');
+      assert.strictEqual(sp.recentChat[0].text, '她轻轻点了点头。', 'auto-clean strips ST reasoning delimiters and arbitrary CoT/status tags while preserving <正文>');
+      assert(!lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')), 'auto-clean prevents LoreSense from matching keywords inside stripped CoT');
+
+      // Custom stripTags still strips uncommon tags that do not contain CoT keywords.
+      settings.stripTags = '<xyz>, 秘档';
+      await run([
+        aiMsg('<xyz>冷门隐藏块提到霜鸣刃</xyz><秘档>隐藏档案</秘档>窗外下起了雨。'),
+        userMsg('<xyz>隐藏</xyz>明天见'),
+      ]);
+      assert.strictEqual(lc.payloads.length, 1, 'custom stripTags search runs');
+      sp = lc.payloads[0];
+      assert.strictEqual(sp.query, '明天见', 'custom tag stripped from user query');
+      assert.strictEqual(sp.recentChat[0].text, '窗外下起了雨。', 'custom tags stripped from AI recentChat');
+      assert(!lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')), 'custom stripTags prevents LoreSense from matching keywords inside custom stripped tags');
+      delete lc.context.powerUserSettings;
+      settings.stripTags = '';
+
+      // 12) Configurable LoreSense maxEntries and maxTotalChars (including 0 = unlimited).
+      const prevDemoWb = lc.worldbooks.demo_wb;
+      lc.worldbooks.demo_wb = {
+        entries: {
+          0: { uid: 0, comment: '霜鸣刃', key: ['霜鸣刃'], content: '霜鸣刃是一柄极寒长刀，共二十五字测试正文内容啊啊啊。', constant: false, disable: false, order: 100 },
+          1: { uid: 1, comment: '霜鸣剑鞘', key: ['霜鸣刃'], content: '霜鸣剑鞘能封印寒气，同样是一段用于上限验证的正文内容。', constant: false, disable: false, order: 101 },
+        },
+      };
+      settings.loreSenseMaxEntries = 1;
+      settings.loreSenseMaxChars = 0;
+      await run([userMsg('同时提起霜鸣刃和剑鞘')]);
+      const cappedByEntries = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
+      assert(cappedByEntries && cappedByEntries.text, 'maxEntries=1 must still inject top entry');
+      assert.strictEqual((cappedByEntries.text.match(/^### /gm) || []).length, 1, 'loreSenseMaxEntries=1 must cap injected entries to 1');
+
+      settings.loreSenseMaxEntries = 0;
+      settings.loreSenseMaxChars = 0;
+      await run([userMsg('不限上限查看霜鸣刃')]);
+      const uncapped = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
+      assert(uncapped && (uncapped.text.match(/^### /gm) || []).length === 2, 'loreSenseMaxEntries=0 & loreSenseMaxChars=0 must allow both entries');
+
+      settings.loreSenseMaxChars = 10;
+      await run([userMsg('极小字数上限查看霜鸣刃')]);
+      const tinyCap = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
+      assert(!tinyCap || tinyCap.text === '', 'tiny loreSenseMaxChars must skip entries exceeding char ceiling without truncating');
+      lc.worldbooks.demo_wb = prevDemoWb;
+      settings.loreSenseMaxChars = 16000;
+      settings.loreSenseMaxEntries = 0;
       settings.loreSenseEnabled = false;
     }
 

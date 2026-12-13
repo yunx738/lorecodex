@@ -387,18 +387,18 @@ export function createTreeAgentCore(pack, adapters = {}) {
     }
 
     function grepScenes(rawQuery, opts = {}) {
+        const normalizedOpts = typeof opts === 'number' ? { limit: opts } : { ...(opts || {}) };
+        normalizedOpts.maxOrder = resolveMaxOrder(normalizedOpts.maxOrder);
         if (typeof customGrep?.grepScenes === 'function') {
-            const normalizedOpts = typeof opts === 'number' ? { limit: opts } : { ...(opts || {}) };
-            normalizedOpts.maxOrder = resolveMaxOrder(normalizedOpts.maxOrder);
             return customGrep.grepScenes(rawQuery, normalizedOpts);
         }
-        const limit = Math.min(Math.max(Number(opts.limit) || 20, 1), 60);
-        const offset = Math.max(0, Math.floor(Number(opts.offset) || 0));
-        const rawSortBy = String(opts.sort_by || opts.sortBy || 'relevance').trim().toLowerCase();
+        const limit = Math.min(Math.max(Number(normalizedOpts.limit) || 20, 1), 60);
+        const offset = Math.max(0, Math.floor(Number(normalizedOpts.offset) || 0));
+        const rawSortBy = String(normalizedOpts.sort_by || normalizedOpts.sortBy || 'relevance').trim().toLowerCase();
         const sortBy = rawSortBy === 'diversity' || rawSortBy === 'rarity' ? rawSortBy : 'relevance';
-        const maxOrder = opts.maxOrder ?? null;
-        const catFilter = String(opts.category || '').trim();
-        const toneFilter = String(opts.tone || '').trim().toLowerCase();
+        const maxOrder = normalizedOpts.maxOrder;
+        const catFilter = String(normalizedOpts.category || '').trim();
+        const toneFilter = String(normalizedOpts.tone || '').trim().toLowerCase();
         const t0 = performance.now();
         const q = String(rawQuery || '').trim();
         if (!q) {
@@ -806,7 +806,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             .join(' | ');
         if (fastEngine === 'hybrid' || fastEngine === 'decision' || fastEngine === 'chunked-rerank') {
             const fastGrep = [
-                ...grepHits.map((g) => ({ node_id: g.node_id, score: g.score || 1, snippet: grepHitMap.get(g.node_id)?.snippet || '' })),
+                ...grepHits.map((g) => ({ node_id: g.node_id, score: g.boost ?? g.match_count ?? 1, snippet: grepHitMap.get(g.node_id)?.snippet || '' })),
                 ...memHits.map((m) => ({ node_id: m.node_id, score: 1.5, snippet: '' })),
             ];
             const hasChunked = Boolean(
@@ -821,6 +821,9 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         rerankBase: apiCfg.rerankBase,
                         rerankKey: apiCfg.rerankKey,
                         rerankModel: apiCfg.rerankModel,
+                        chatBase: apiCfg.chatBase,
+                        chatKey: apiCfg.chatKey,
+                        customHeaders: apiCfg.customHeaders,
                         decisionKeys: apiCfg.decisionKeys || apiCfg.decisionKey,
                         decisionBase: apiCfg.decisionBase,
                         decisionModel: apiCfg.decisionModel,
@@ -882,6 +885,9 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         rerankBase: apiCfg.rerankBase,
                         rerankKey: apiCfg.rerankKey,
                         rerankModel: apiCfg.rerankModel,
+                        chatBase: apiCfg.chatBase,
+                        chatKey: apiCfg.chatKey,
+                        customHeaders: apiCfg.customHeaders,
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrep,
                         bm25Hits,
@@ -1269,10 +1275,11 @@ export function createTreeAgentCore(pack, adapters = {}) {
             const fastTerms = signals.grepQueries?.length ? signals.grepQueries.slice(0, 3) : [q];
             for (const gq of fastTerms) {
                 const g = grepScenes(gq?.query || gq, { maxOrder, limit: 15, sortBy: 'relevance' });
+                if (gq?.cooccur && !g.all_matched) continue;
                 for (const h of g.hits || []) {
                     if (!obiById.has(h.node_id) || fastGrepMap.has(h.node_id)) continue;
                     fastGrepMap.set(h.node_id, h);
-                    fastGrepHits.push({ node_id: h.node_id, score: h.score || 1, snippet: h.snippet || '', cameo: h.cameo || false });
+                    fastGrepHits.push({ node_id: h.node_id, score: h.boost ?? h.match_count ?? 1, snippet: h.snippet || '', cameo: h.cameo || false });
                 }
             }
             const fastBm25Hits = bm25fIdx.searchGroups(signals.bm25Groups || [], { allowedIds: new Set(obiById.keys()), limit: 80 });
@@ -1283,6 +1290,9 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         rerankBase: apiCfg.rerankBase,
                         rerankKey: apiCfg.rerankKey,
                         rerankModel: apiCfg.rerankModel,
+                        chatBase: apiCfg.chatBase,
+                        chatKey: apiCfg.chatKey,
+                        customHeaders: apiCfg.customHeaders,
                         decisionKeys: apiCfg.decisionKeys || apiCfg.decisionKey,
                         decisionBase: apiCfg.decisionBase,
                         decisionModel: apiCfg.decisionModel,
@@ -1300,6 +1310,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         };
                     }
                 } catch (err) {
+                    if (signal?.aborted) throw err;
                     console.warn(`[browser-agent:${corpusId}] hybrid search failed, falling back:`, err?.message || err);
                     if (hasChunkedRerank) tryChunked = true;
                 }
@@ -1324,6 +1335,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         };
                     }
                 } catch (err) {
+                    if (signal?.aborted) throw err;
                     console.warn(`[browser-agent:${corpusId}] decision failed, falling back:`, err?.message || err);
                     if (hasChunkedRerank) tryChunked = true;
                 }
@@ -1334,6 +1346,9 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         rerankBase: apiCfg.rerankBase,
                         rerankKey: apiCfg.rerankKey,
                         rerankModel: apiCfg.rerankModel,
+                        chatBase: apiCfg.chatBase,
+                        chatKey: apiCfg.chatKey,
+                        customHeaders: apiCfg.customHeaders,
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
                         bm25Hits: fastBm25Hits,
@@ -1348,6 +1363,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         };
                     }
                 } catch (err) {
+                    if (signal?.aborted) throw err;
                     console.warn(`[browser-agent:${corpusId}] chunked-rerank failed, falling back:`, err?.message || err);
                 }
             }
@@ -1779,7 +1795,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     seenReadIds.add(realId);
                     const cleanText = stripMarkup(raw.text);
                     const { text: bodyText, focused } = extractFocus(cleanText);
-                    const rec = {
+                    const fullRec = {
                         node_id: realId,
                         arc_id: sm.arc_id,
                         arc_title: sm.arc_title,
@@ -1791,14 +1807,14 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         tone_tags: sm.effective_tones || [],
                         chars: cleanText.length,
                         characters: sm.arc_characters || [],
-                        ...(focused ? { focused: true } : {}),
-                        text: bodyText,
+                        text: cleanText,
                     };
-                    readScenesMap.set(realId, rec);
+                    const toolRec = focused ? { ...fullRec, focused: true, text: bodyText } : fullRec;
+                    readScenesMap.set(realId, fullRec);
                     readNodesSet.add(realId);
                     nodeIds.push(realId);
                     if (sm.arc_id && !arcIds.includes(sm.arc_id)) arcIds.push(sm.arc_id);
-                    out.push(rec);
+                    out.push(toolRec);
                 }
                 return {
                     text: JSON.stringify(out),
@@ -2260,6 +2276,25 @@ export function createTreeAgentCore(pack, adapters = {}) {
         };
     }
 
+    async function crossfireSearch(rawQuery, apiCfg = {}, { maxOrder: rawMaxOrder, limit = 18, signal = null } = {}) {
+        const maxOrder = resolveMaxOrder(rawMaxOrder);
+        const visibleArcs = (indexData.arcs || [])
+            .filter((a) => isOrderAllowed(a.order, maxOrder))
+            .map((a) => ({
+                arc: a,
+                scenes: (a.scenes || []).filter((s) => isOrderAllowed(effectiveSceneOrder(s, a), maxOrder)),
+            }))
+            .filter((x) => x.scenes.length > 0);
+        const cf = await runAgentCrossFireTool(rawQuery, apiCfg, { visibleArcs, maxOrder, limit, signal });
+        return {
+            ...cf,
+            candidates: (cf.candidates || []).map((c) => ({
+                ...c,
+                multidim_tag: formatMultidimTag(c._multidim || c._rrf?.multidim),
+            })),
+        };
+    }
+
     return {
         id: corpusId,
         name: corpusConfig.name,
@@ -2271,6 +2306,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         getTreeIndex,
         getSceneText,
         grepScenes,
+        crossfireSearch,
         getLibrarianMemory: () => librarianNotes,
         updateLibrarianMemory: async (actionPayload) => {
             const res = applyLibrarianMemoryActionInBrowser(librarianNotes, actionPayload);

@@ -172,10 +172,10 @@ export async function openSettingsModal() {
               <div class="fld-group">
                 <label class="fld">零向量高速检索内核</label>
                 <select id="cfgFastEngine" class="fld-sel">
-                  <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' ? 'selected' : ''}>自动选择（双配走 BGE→多维Decision 黄金流水线，单配走各自高速引擎）</option>
-                  <option value="hybrid" ${cfg.fastEngine === 'hybrid' ? 'selected' : ''}>BGE 广筛 → 多维 Decision 精分流（1.8s · 省 88% Token + 氛围防出戏）</option>
-                  <option value="decision" ${cfg.fastEngine === 'decision' ? 'selected' : ''}>Gemini Decision 动态分池并行（1.7s · 256K 全局语义）</option>
-                  <option value="chunked-rerank" ${cfg.fastEngine === 'chunked-rerank' ? 'selected' : ''}>小分块高并发 Rerank（1.1s · 推荐免费 BGE-M3，免代理）</option>
+                  <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' ? 'selected' : ''}>自动选择（双配走 Rerank→多维 Decision 流水线，单配走各自高速引擎）</option>
+                  <option value="hybrid" ${cfg.fastEngine === 'hybrid' ? 'selected' : ''}>Rerank 广筛 → 多维 Decision 精分流（超大书库适用）</option>
+                  <option value="decision" ${cfg.fastEngine === 'decision' ? 'selected' : ''}>Decision 动态分池并行（全局语义精筛）</option>
+                  <option value="chunked-rerank" ${cfg.fastEngine === 'chunked-rerank' ? 'selected' : ''}>小分块高并发 Rerank（兼容各类 /rerank 端点）</option>
                   <option value="legacy" ${cfg.fastEngine === 'legacy' ? 'selected' : ''}>纯本地词法 + grep（离线）</option>
                 </select>
               </div>
@@ -183,7 +183,7 @@ export async function openSettingsModal() {
             <div class="fld-row-2">
               <div class="fld-group">
                 <label class="fld">Rerank 模型名称（可选 · 小分块高并发精排）</label>
-                <input id="cfgRerankModel" type="text" value="${esc(cfg.rerankModel || '')}" placeholder="如 BAAI/bge-reranker-v2-m3（硅基流动免费）" />
+                <input id="cfgRerankModel" type="text" value="${esc(cfg.rerankModel || '')}" placeholder="如 BAAI/bge-reranker-v2-m3 或 Qwen3-Reranker" />
               </div>
               <div class="fld-group">
                 <label class="fld">Rerank Base URL（留空复用上方 Base）</label>
@@ -195,12 +195,12 @@ export async function openSettingsModal() {
               <input id="cfgRerankKey" type="password" value="" placeholder="${cfg.rerankKey ? '已配置密钥（留空不变）' : '留空复用同域名 Chat Key'}" />
             </div>
             <div class="fld-group" style="margin-top:6px;padding-top:8px;border-top:1px dashed var(--rule);">
-              <label class="fld">Decision API Keys（支持 AI Studio Key 或 New API sk-... 令牌，多 Key 换行/逗号分隔自动轮转）</label>
-              <textarea id="cfgDecisionKeys" rows="3" placeholder="${cfg.decisionKeys ? '已配置 Decision Key（留空不变）' : '填 AI Studio Key 或 New API Token（sk-...），多 Key 每行一个自动轮转'}"></textarea>
+              <label class="fld">Decision API Keys（可选 · 支持 AI Studio / SystemOne / New API sk-... 令牌，多 Key 换行或逗号分隔自动分池与轮转）</label>
+              <textarea id="cfgDecisionKeys" rows="3" placeholder="${cfg.decisionKeys ? '已配置 Decision Key（留空不变）' : '每行一个 Decision Key（兼容 SystemOne / Gemini Decisions / New API sk-...），多 Key 自动轮询与 429 切换'}"></textarea>
             </div>
             <div class="fld-row-2">
               <div class="fld-group">
-                <label class="fld">Decision 模型名（支持任意决策模型，如 gemini-decision-1 / subq-snap-1.2）</label>
+                <label class="fld">Decision 模型名（支持任意决策模型，如 gemini-decision-1 / subq-snap-1.3）</label>
                 <input id="cfgDecisionModel" type="text" value="${esc(cfg.decisionModel || 'gemini-decision-1')}" placeholder="gemini-decision-1" />
               </div>
               <div class="fld-group">
@@ -242,12 +242,12 @@ export async function openSettingsModal() {
               </div>
               <div class="fld-row-2">
                 <div class="fld-group">
-                  <label class="fld">Decision 单批卷数（默认 120 · 0=不分池全量一次送入）</label>
-                  <input id="cfgLimDecisionBatch" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.decisionBatchSize ?? '')}" placeholder="留空默认（SystemOne 服务端硬上限 128）" />
+                  <label class="fld">Decision 单批最大问题数（留空/0=不分批，超上限自动二分拆批）</label>
+                  <input id="cfgLimDecisionBatch" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.decisionBatchSize ?? '')}" placeholder="留空不限制（遇接口上限自动二分并发重试；填值原样透传）" />
                 </div>
                 <div class="fld-group">
-                  <label class="fld">Shot 2 候选幕预算（默认 112/150 · 0=不限制）</label>
-                  <input id="cfgLimShot2Budget" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.shot2Budget ?? '')}" placeholder="留空默认（SystemOne 服务端硬上限 128）" />
+                  <label class="fld">Shot 2 候选幕预算（留空/0=不限制，超上限自动二分拆批）</label>
+                  <input id="cfgLimShot2Budget" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.shot2Budget ?? '')}" placeholder="留空不限制（可按需手动限定候选幕数）" />
                 </div>
               </div>
               <div class="fld-row-2">
@@ -426,12 +426,16 @@ export async function openSettingsModal() {
               ['rerankDocMaxChars', '#cfgLimRerankDocChars'],
             ];
             for (const [k, sel] of map) {
-              const raw = ($('#cfgLimDecisionBatch') ? ($(sel)?.value ?? '') : '').trim();
-              if (raw === '') continue;
+              if (!$(sel)) continue;
+              const raw = String($(sel).value ?? '').trim();
+              if (raw === '') {
+                out[k] = '';
+                continue;
+              }
               const n = Number(raw);
               if (Number.isFinite(n) && n >= 0) out[k] = Math.floor(n);
             }
-            if ($('#cfgLimLowCostFullText')?.checked) out.lowCostFullText = true;
+            if ($('#cfgLimLowCostFullText')) out.lowCostFullText = Boolean($('#cfgLimLowCostFullText').checked);
             return out;
           })(),
         };
@@ -1344,6 +1348,13 @@ export async function openStSettingsModal() {
           <input id="stPov" type="text" value="${esc(st.pov || '')}" placeholder="例如：主角名，缺席场景自动标注转述" />
         </div>
         <div class="fld-group">
+          <label class="fld">额外屏蔽标签（默认已自动清洗常见思维链/状态栏，冷门标签可在此补充）</label>
+          <input id="stStripTags" type="text" value="${esc(st.stripTags || '')}" placeholder="逗号分隔，例如：xyz, meta, log（留空即可自动清洗）" />
+          <div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;line-height:1.45;">
+            已自动读取酒馆 Reasoning 思维链定界符，并自动剔除含 think/cot/reason/status/思考/推演/状态栏 等关键词的成对标签（保留 &lt;正文&gt;/&lt;content&gt; 等正文内容）；此处仅用于补充冷门代号标签。
+          </div>
+        </div>
+        <div class="fld-group">
           <label class="fld">书库存储位置（免外部后台模式下可选）</label>
           <select id="stStorageMode" class="fld-sel">
             <option value="idb" ${st.storageMode !== 'st-files' ? 'selected' : ''}>浏览器本地 IndexedDB（默认 · 离线极速）</option>
@@ -1465,6 +1476,7 @@ export async function openStSettingsModal() {
           customXmlTag: $('#stXmlTag').value.trim(),
           customHeader: $('#stHeader').value,
           customPriorityRule: $('#stPriorityRule').value,
+          stripTags: $('#stStripTags').value.trim(),
         };
         await requestStParent('lorecodex:st-save-settings', { patch }, 'lorecodex:st-settings-saved', 12000);
         if (patch.localMode) {

@@ -13,12 +13,74 @@ import {
     matchEntryLexical,
     buildLinkGraph,
     buildScanCardText,
+    isExternalIndexedEntry,
 } from './worldbook_adapter.js';
-import { buildRpQuery, rewriteIntentWithLlm, sanitizeSurrogates, resolveOptionalLimit, createTimeoutAbort } from './query_builder.js';
+import { buildRpQuery, sanitizeSurrogates, resolveOptionalLimit, createTimeoutAbort } from './query_builder.js';
+
+function normalizeCustomHeaders(input) {
+    if (!input) return {};
+    let obj = input;
+    if (typeof input === 'string') {
+        const raw = input.trim();
+        if (!raw) return {};
+        if (raw.startsWith('{')) {
+            try { obj = JSON.parse(raw); } catch (_) { return {}; }
+        } else {
+            obj = {};
+            for (const line of raw.split(/\r?\n/)) {
+                const s = line.trim();
+                if (!s || s.startsWith('#')) continue;
+                const idx = s.indexOf(':');
+                if (idx > 0) obj[s.slice(0, idx).trim()] = s.slice(idx + 1).trim();
+            }
+        }
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+        const name = String(k || '').trim();
+        if (!name || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) || v === null || v === undefined) continue;
+        out[name] = String(v).replace(/[\r\n]+/g, ' ').trim();
+    }
+    return out;
+}
 
 const RERANK_CHUNK_SIZE = 30;
-const DECISION_MAX_QUESTIONS = 120;
-const DEFAULT_TIMEOUT_MS = 2500;
+const RERANK_DEFAULT_QUERY_MAX_CHARS = 500;
+function isSplittableLimitError(err) {
+    const st = Number(err?.status || 0);
+    const msg = String(err?.message || '');
+    if (st === 413) return true;
+    if (st === 429) return Boolean(err?.isTokenLimit) || /token|tpm|too large|exceed/i.test(msg);
+    if (st === 400 || st === 422) {
+        if (/unknown parameter|api.?key|unrecognized|not found|invalid.*model|permission|unauthorized/i.test(msg)) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+async function runWithAutoSplit(items, runSingleBatch, signal = null, depth = 0) {
+    try {
+        return [await runSingleBatch(items)];
+    } catch (err) {
+        if (signal?.aborted) throw err;
+        const st = Number(err?.status || 0);
+        // Cap 429 splits at depth < 2 (at most 4 chunks) so an exhausted-quota key never triggers a 2N-1 429 storm.
+        const allowedByDepth = st === 429 ? depth < 2 : true;
+        if (isSplittableLimitError(err) && allowedByDepth && items.length > 1) {
+            const mid = Math.ceil(items.length / 2);
+            const [left, right] = await Promise.all([
+                runWithAutoSplit(items.slice(0, mid), runSingleBatch, signal, depth + 1),
+                runWithAutoSplit(items.slice(mid), runSingleBatch, signal, depth + 1),
+            ]);
+            return [...left, ...right];
+        }
+        throw err;
+    }
+}
+const DEFAULT_TIMEOUT_MS = 8000;
 const DEFAULT_SWIPE_CACHE_TTL_MS = 120000;
 const MAX_SWIPE_CACHE_ENTRIES = 32;
 const DEFAULT_VIBE_FLOOR = 0.25;
@@ -29,8 +91,8 @@ const DECISION_VIBE_CRITERIA = {
     false: '氛围违和、过重/沉重黑历史打断日常，会出戏',
 };
 const DECISION_NEED_CRITERIA = {
-    true: '主模型下一轮回复若不知道此设定会 OOC 或遗漏关键信息',
-    false: '可忽略的背景噪音，当前无需注入',
+    true: '当前剧情满足触发时机，或主模型下一轮回复需要/能自然用到此设定以保持人设与世界观一致',
+    false: '与当前情节无关的背景噪音，当前无需注入',
 };
 
 /** @type {Map<string, { ts: number, result: object }>} */
@@ -39,10 +101,12 @@ const swipeCache = new Map();
 const DECISION_429_COOLDOWN_MS = 45000;
 let decisionKeyRot = 0;
 const decisionKeyCooldownUntil = new Map();
+const decisionSchemaCache = new Map(); // url -> 'state' | 'input'
 
 export function clearSwipeCache() {
     swipeCache.clear();
     decisionKeyCooldownUntil.clear();
+    decisionSchemaCache.clear();
     decisionKeyRot = 0;
 }
 
@@ -226,7 +290,7 @@ export async function requestRerankApi(
         const headers = {
             'Content-Type': 'application/json',
             ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-            ...(rerankCfg.headers && typeof rerankCfg.headers === 'object' ? rerankCfg.headers : {}),
+            ...normalizeCustomHeaders(rerankCfg.headers),
         };
         const res = await runnerFetch(endpoint, {
             method: 'POST',
@@ -338,47 +402,61 @@ export async function requestDecisionApi(
         throw new Error('Decision API 未配置');
     }
 
-    const isOpenAiChat = /\/chat\/completions$/i.test(rawBase);
-    const isSysOne = !isOpenAiChat && isSystemOneProtocol(rawBase, model);
-    const url = isOpenAiChat ? rawBase : resolveDecisionEndpoint(rawBase, model);
-    const effectiveModel = model || (isSysOne ? 'subq-snap-1.2' : 'gemini-decision-1');
+    const trimmedBase = rawBase.replace(/\/+$/, '');
+    const isOpenAiChat = /\/chat\/completions$/i.test(trimmedBase);
+    const isSysOne = !isOpenAiChat && isSystemOneProtocol(trimmedBase, model);
+    const url = isOpenAiChat ? trimmedBase : resolveDecisionEndpoint(trimmedBase, model);
+    const effectiveModel = model || (isSysOne ? 'subq-snap-1.3' : 'gemini-decision-1');
 
-    let bodyObj;
-    if (isOpenAiChat) {
-        bodyObj = {
-            model: effectiveModel,
-            messages: [
-                {
-                    role: 'system',
-                    content:
-                        '你是世界书门控评估器。仅输出合法 JSON：' +
-                        '{"decisions":[{"index":0,"id":"条目id","relevance":0.0,"vibe":0.0,"need":0.0,"reason":"简短理由"}]}。' +
-                        '对输入中每个 [E{index}] 条目评估 relevance(0-1)、vibe(0-1，防日常误弹沉重黑历史出戏)、need(0-1)，不要输出额外说明。',
-                },
-                { role: 'user', content: sanitizeSurrogates(String(sharedInput || '')) },
-            ],
-        };
-        if (decisionCfg.temperature !== undefined && decisionCfg.temperature !== null && decisionCfg.temperature !== '' && Number.isFinite(Number(decisionCfg.temperature))) {
-            bodyObj.temperature = Number(decisionCfg.temperature);
+    const sanitizedInput = sanitizeSurrogates(String(sharedInput || ''));
+    const buildBody = (schema) => {
+        if (isOpenAiChat) {
+            const obj = {
+                model: effectiveModel,
+                messages: [
+                    {
+                        role: 'system',
+                        content:
+                            '你是世界书门控评估器。仅输出合法 JSON：' +
+                            '{"decisions":[{"index":0,"id":"条目id","relevance":0.0,"vibe":0.0,"need":0.0,"reason":"简短理由"}]}。' +
+                            '对输入中每个 [E{index}] 条目评估 relevance(0-1)、vibe(0-1，防日常误弹沉重黑历史出戏)、need(0-1)。若条目包含「触发时机」，优先对照触发时机与当前剧情的匹配度判断，不要输出额外说明。',
+                    },
+                    { role: 'user', content: sanitizedInput },
+                ],
+            };
+            if (decisionCfg.temperature !== undefined && decisionCfg.temperature !== null && decisionCfg.temperature !== '' && Number.isFinite(Number(decisionCfg.temperature))) {
+                obj.temperature = Number(decisionCfg.temperature);
+            }
+            const mt = Number(decisionCfg.maxTokens);
+            if (Number.isFinite(mt) && mt > 0) obj.max_tokens = Math.floor(mt);
+            const re = String(decisionCfg.reasoningEffort || '').trim().toLowerCase();
+            if (re) obj.reasoning_effort = re;
+            return JSON.stringify(obj);
         }
-        const mt = Number(decisionCfg.maxTokens);
-        if (Number.isFinite(mt) && mt > 0) bodyObj.max_tokens = Math.floor(mt);
-        const re = String(decisionCfg.reasoningEffort || '').trim().toLowerCase();
-        if (re) bodyObj.reasoning_effort = re;
-    } else if (isSysOne) {
-        bodyObj = {
-            model: effectiveModel,
-            state: sanitizeSurrogates(String(sharedInput || '')),
-            questions,
-        };
-    } else {
-        bodyObj = {
-            model: effectiveModel,
-            input: sanitizeSurrogates(String(sharedInput || '')),
-            questions,
-        };
-    }
-    const bodyStr = JSON.stringify(bodyObj);
+        if (schema === 'state') {
+            return JSON.stringify({ model: effectiveModel, state: sanitizedInput, questions });
+        }
+        // Gemini Decisions (`input` schema) rejects object criteria `{ true, false }` on `noul` questions;
+        // fold guidance into `instructions` and omit object `criteria`.
+        const inputQuestions = {};
+        for (const [k, q] of Object.entries(questions || {})) {
+            if (q?.type === 'noul' && q.criteria && typeof q.criteria === 'object' && !Array.isArray(q.criteria)) {
+                const { criteria, ...rest } = q;
+                const hint = criteria.true ? `（是：${criteria.true}）` : '';
+                inputQuestions[k] = hint && !String(rest.instructions || '').includes(criteria.true)
+                    ? { ...rest, instructions: `${rest.instructions || ''}${hint}` }
+                    : rest;
+            } else {
+                inputQuestions[k] = q;
+            }
+        }
+        return JSON.stringify({ model: effectiveModel, input: sanitizedInput, questions: inputQuestions });
+    };
+    const cachedSchema = isOpenAiChat ? 'chat' : decisionSchemaCache.get(url);
+    const initialSchema = cachedSchema || (isSysOne ? 'state' : 'input');
+    const schemasToTry = isOpenAiChat || cachedSchema
+        ? [initialSchema]
+        : [initialSchema, initialSchema === 'state' ? 'input' : 'state'];
 
     const now = Date.now();
     let orderedKeys;
@@ -394,40 +472,64 @@ export async function requestDecisionApi(
         orderedKeys = [...ready.slice(start), ...ready.slice(0, start)];
     }
 
+    const questionCount = questions && typeof questions === 'object' ? Object.keys(questions).length : 0;
     const { signal: mergedSignal, cleanup } = createTimeoutAbort(signal, timeoutMs);
     try {
         let lastErr = null;
         for (const apiKey of orderedKeys) {
             const headers = {
                 'Content-Type': 'application/json; charset=utf-8',
-                ...(decisionCfg.headers && typeof decisionCfg.headers === 'object' ? decisionCfg.headers : {}),
+                ...normalizeCustomHeaders(decisionCfg.headers),
             };
             if (apiKey) {
-                if (!isOpenAiChat && !isSysOne && (apiKey.startsWith('AIza') || apiKey.startsWith('AQ.') || url.includes('googleapis.com'))) {
+                if (!isOpenAiChat && (apiKey.startsWith('AIza') || apiKey.startsWith('AQ.') || (/\/v1beta\/decisions$/i.test(url) && !apiKey.startsWith('ya29.') && !apiKey.startsWith('sk-')))) {
                     headers['x-goog-api-key'] = apiKey;
                 } else {
                     headers.Authorization = `Bearer ${apiKey}`;
                 }
             }
 
-            const res = await runnerFetch(url, {
-                method: 'POST',
-                headers,
-                body: bodyStr,
-                signal: mergedSignal,
-            });
-            if (res.status === 429 && apiKey) {
-                decisionKeyCooldownUntil.set(apiKey, Date.now() + DECISION_429_COOLDOWN_MS);
-                lastErr = new Error('Decision HTTP 429: rate limited');
-                continue;
+            let hitRateLimit = false;
+            let firstSchemaErr = null;
+            for (let si = 0; si < schemasToTry.length; si++) {
+                const schema = schemasToTry[si];
+                const res = await runnerFetch(url, {
+                    method: 'POST',
+                    headers,
+                    body: buildBody(schema),
+                    signal: mergedSignal,
+                });
+                if (res.status === 429 && apiKey) {
+                    const raw429 = await res.text().catch(() => '');
+                    const isTokenLimit = /input token|token.*limit|too large|exceed/i.test(raw429);
+                    const err429 = new Error(`Decision HTTP 429: ${raw429 ? raw429.slice(0, 140) : 'rate limited'}`);
+                    err429.status = 429;
+                    err429.isTokenLimit = isTokenLimit;
+                    if (!isOpenAiChat && isTokenLimit && questionCount > 1) {
+                        throw err429;
+                    }
+                    decisionKeyCooldownUntil.set(apiKey, Date.now() + DECISION_429_COOLDOWN_MS);
+                    lastErr = err429;
+                    hitRateLimit = true;
+                    break;
+                }
+                if (!res.ok) {
+                    const errTxt = await res.text().catch(() => '');
+                    const err = new Error(`Decision HTTP ${res.status}: ${errTxt.slice(0, 140)}`);
+                    err.status = res.status;
+                    if (!firstSchemaErr) firstSchemaErr = err;
+                    if (!isOpenAiChat && (res.status === 400 || res.status === 422) && si + 1 < schemasToTry.length) {
+                        continue; // negotiate alternate state/input schema once on uncached endpoint
+                    }
+                    throw firstSchemaErr;
+                }
+                if (!isOpenAiChat) decisionSchemaCache.set(url, schema);
+                return await res.json();
             }
-            if (!res.ok) {
-                const errTxt = await res.text().catch(() => '');
-                throw new Error(`Decision HTTP ${res.status}: ${errTxt.slice(0, 140)}`);
-            }
-            return await res.json();
+            if (hitRateLimit) continue;
+            if (firstSchemaErr) throw firstSchemaErr;
         }
-        throw lastErr || new Error('Decision 所有 API Key 均触发 429 限流');
+        throw lastErr || Object.assign(new Error('Decision 所有 API Key 均触发 429 限流'), { status: 429 });
     } finally {
         cleanup();
     }
@@ -447,11 +549,34 @@ function resolveEffectiveMode(config = {}) {
         if (hasRerank) return 'rerank';
         return 'local';
     }
-    // 'auto' or 'zero_llm'
-    if (hasRerank && hasDecision) return 'hybrid';
+    // 'auto' or 'zero_llm': prefer full-catalog Decision over Rerank pre-filter when configured
     if (hasDecision) return 'decision';
     if (hasRerank) return 'rerank';
     return 'local';
+}
+
+function buildRerankQuery(queryBundle, semanticQuery, { maxChars = RERANK_DEFAULT_QUERY_MAX_CHARS } = {}) {
+    const base = String(semanticQuery || '').trim();
+    if (!Number.isFinite(maxChars) || maxChars <= 0 || base.length <= maxChars) return base;
+
+    // Cross-encoder rerankers (e.g. bge-reranker-v2-m3 512 tokens) concatenate query + document.
+    // Prioritize latest user input + entities + tail of recent dialogue so long AI prose cannot crowd out the user turn.
+    const latest = String(queryBundle?.latestUserText || '').replace(/\s+/g, ' ').trim();
+    const entities = Array.isArray(queryBundle?.mentionedEntities) ? queryBundle.mentionedEntities : [];
+    const header = entities.length ? `[提及实体] ${entities.slice(0, 12).join('、')}\n` : '';
+    const userPart = latest ? `[本轮输入] ${latest}` : '';
+    const fixedLen = header.length + userPart.length;
+
+    if (fixedLen >= maxChars) {
+        return (header + userPart).slice(0, maxChars);
+    }
+    const tailBudget = maxChars - fixedLen - 12;
+    if (tailBudget >= 60) {
+        const recent = String(queryBundle?.qLex || base).replace(/\s+/g, ' ').trim();
+        const tail = recent.length > tailBudget ? `…${recent.slice(-tailBudget)}` : recent;
+        return `${header}[近期上下文] ${tail}\n${userPart}`.trim();
+    }
+    return `${header}${userPart}`.trim();
 }
 
 /**
@@ -474,12 +599,21 @@ function clamp01(val, fallback) {
 
 function parseDecisionAnswers(rawResponse, batch) {
     // Format A: Native Gemini Decisions / SystemOne { answers: { r_0: { score }, v_0: { noul }, n_0: { noul } } }
-    if (rawResponse && rawResponse.answers && typeof rawResponse.answers === 'object') {
+    if (rawResponse && rawResponse.answers && typeof rawResponse.answers === 'object' && Object.keys(rawResponse.answers).length > 0) {
         const ans = rawResponse.answers;
         return batch.map((_, i) => {
-            const relRaw = Number(ans[`r_${i}`]?.score ?? ans[`r_${i}`]?.noul ?? 0);
-            const safeRaw = Number.isFinite(relRaw) ? relRaw : 0;
-            const relNorm = safeRaw > 1 ? Math.min(1, safeRaw / 3) : Math.max(0, Math.min(1, safeRaw));
+            const rAns = ans[`r_${i}`];
+            let safeRaw = 0;
+            let relNorm = 0;
+            if (rAns && rAns.score !== undefined && rAns.score !== null) {
+                const n = Number(rAns.score);
+                safeRaw = Number.isFinite(n) ? n : 0;
+                relNorm = Math.max(0, Math.min(1, safeRaw / 3));
+            } else {
+                const n = Number(rAns?.noul ?? 0);
+                safeRaw = Number.isFinite(n) ? n : 0;
+                relNorm = Math.max(0, Math.min(1, safeRaw));
+            }
             const vibe = ans[`v_${i}`]?.noul !== undefined ? clamp01(ans[`v_${i}`].noul, 0.5) : 0.8;
             const need = ans[`n_${i}`]?.noul !== undefined ? clamp01(ans[`n_${i}`].noul, 0) : relNorm;
             return { rel: relNorm, relRaw: safeRaw, vibe, need, reason: '' };
@@ -490,9 +624,17 @@ function parseDecisionAnswers(rawResponse, batch) {
     const content = rawResponse?.choices?.[0]?.message?.content;
     if (typeof content === 'string') {
         try {
-            const s = content.indexOf('{');
-            const e = content.lastIndexOf('}');
-            const parsed = JSON.parse(s !== -1 && e > s ? content.slice(s, e + 1) : content);
+            const objStart = content.indexOf('{');
+            const arrStart = content.indexOf('[');
+            let slice = content;
+            if (arrStart !== -1 && (objStart === -1 || arrStart < objStart)) {
+                const arrEnd = content.lastIndexOf(']');
+                if (arrEnd > arrStart) slice = content.slice(arrStart, arrEnd + 1);
+            } else if (objStart !== -1) {
+                const objEnd = content.lastIndexOf('}');
+                if (objEnd > objStart) slice = content.slice(objStart, objEnd + 1);
+            }
+            const parsed = JSON.parse(slice);
             const list = Array.isArray(parsed?.decisions) ? parsed.decisions : Array.isArray(parsed) ? parsed : [];
             const byId = new Map();
             const byIndex = new Map();
@@ -552,8 +694,10 @@ export async function runSemanticWorldbookSearch({
     const vibeFloor = Number.isFinite(Number(config.vibeFloor)) ? Number(config.vibeFloor) : DEFAULT_VIBE_FLOOR;
     const chunkSize = resolveOptionalLimit(lim.rerankChunkSize ?? config.rerankChunkSize ?? config.chunkSize, RERANK_CHUNK_SIZE);
     const scanCardMaxChars = resolveOptionalLimit(lim.scanCardMaxChars ?? config.scanCardMaxChars, 2000);
+    const rerankQueryMaxChars = resolveOptionalLimit(lim.rerankQueryMaxChars ?? config.rerankQueryMaxChars, RERANK_DEFAULT_QUERY_MAX_CHARS);
     const turnMaxChars = resolveOptionalLimit(lim.turnMaxChars ?? config.turnMaxChars, Infinity);
-    const hybridDecisionCap = resolveOptionalLimit(lim.hybridDecisionCap ?? config.hybridDecisionCap, 40);
+    const decisionMaxQuestions = resolveOptionalLimit(lim.decisionBatchSize ?? config.decisionBatchSize, Infinity);
+    const hybridDecisionCap = resolveOptionalLimit(lim.hybridDecisionCap ?? config.hybridDecisionCap, Infinity);
     const linkMaxSeeds = resolveOptionalLimit(lim.linkMaxSeeds ?? config.linkMaxSeeds, 24);
     const linkMaxEdges = resolveOptionalLimit(lim.linkMaxEdgesPerNode ?? config.linkMaxEdgesPerNode, 12);
 
@@ -571,6 +715,7 @@ export async function runSemanticWorldbookSearch({
     const activeEntries = [];
     const activeStickyEntries = [];
     const entryMap = new Map();
+    let skippedExternalCount = 0;
 
     entries.forEach((entry, idx) => {
         if (!entry || entry.disabled || entry.disable) return;
@@ -593,14 +738,20 @@ export async function runSemanticWorldbookSearch({
             return;
         }
 
+        if (config.includeExternalIndexed !== true && isExternalIndexedEntry(normalizedEntry)) {
+            skippedExternalCount++;
+            return;
+        }
+
         const delay = Number(normalizedEntry.delay || 0);
         if (delay > 0 && currentTurn < delay) return;
 
-        const cdUntil = Number(cooldownMap[id] || 0);
-        if (cdUntil > currentTurn) return;
-
         const stickyUntil = Number(stickyMap[id] || 0);
-        if (stickyUntil >= currentTurn) {
+        const isStickyNow = stickyUntil >= currentTurn;
+        if (!isStickyNow) {
+            const cdUntil = Number(cooldownMap[id] || 0);
+            if (cdUntil > currentTurn) return;
+        } else {
             activeStickyEntries.push(normalizedEntry);
         }
         activeEntries.push(normalizedEntry);
@@ -615,10 +766,20 @@ export async function runSemanticWorldbookSearch({
         aliases,
         scanDepth: Number(config.scanDepth) || 2,
         turnMaxChars,
+        stripTags: config.stripTags || '',
+        reasoningDelims: config.reasoningDelims || null,
     });
 
     const requestedMode = resolveEffectiveMode(config);
-    const fullCacheKey = `${queryBundle.cacheKey}|${requestedMode}|${config.llmIntentRewrite ? 1 : 0}|${activeEntries.length}|${[...mutedSet].sort().join(',')}`;
+    const cfgSig = [
+        config.decisionModel || '',
+        config.decisionBase || config.decisionApiUrl || '',
+        config.rerankModel || '',
+        config.rerankBase || config.rerankApiUrl || '',
+        config.vibeFloor ?? '',
+        config.rerankThreshold ?? '',
+    ].join('|');
+    const fullCacheKey = `${queryBundle.cacheKey}|${requestedMode}|${cfgSig}|${activeEntries.length}|${[...mutedSet].sort().join(',')}`;
 
     // 0ms Swipe Cache check
     if (!config.bypassCache && swipeCache.has(fullCacheKey)) {
@@ -651,7 +812,6 @@ export async function runSemanticWorldbookSearch({
             modeUsed: requestedMode,
             tookMs: Date.now() - t0,
             reused: false,
-            intentRewrite: null,
             nextRuntimeState: {
                 chatId: runtimeState?.chatId || context.chatId || 'default',
                 turnCounter: currentTurn,
@@ -663,34 +823,9 @@ export async function runSemanticWorldbookSearch({
         };
     }
 
-    // Optional 1-shot LLM Intent Rewrite (pre-step before Rerank/Decision)
-    let intentRewrite = null;
-    let semanticQuery = queryBundle.qSem;
-    if (config.llmIntentRewrite) {
-        const llmCfg = {
-            baseUrl: config.intentApiUrl || config.llmBase || config.chatBase || '',
-            apiKey: config.intentApiKey || config.llmKey || config.chatKey || '',
-            model: config.intentModel || config.llmModel || config.chatModel || '',
-            maxTokens: config.maxTokens,
-            temperature: config.temperature,
-            reasoningEffort: config.reasoningEffort,
-            queryMaxChars: lim.intentQueryMaxChars ?? config.intentQueryMaxChars,
-            headers: config.customHeaders,
-        };
-        intentRewrite = await rewriteIntentWithLlm(queryBundle.qSem, llmCfg, {
-            signal,
-            timeoutMs,
-            fetchImpl,
-        });
-        if (intentRewrite.used && intentRewrite.queryText) {
-            semanticQuery = intentRewrite.queryText;
-        }
-    }
-
     // Stage 1A: Local exact lexical match + NOT_ANY/NOT_ALL guardrail + BM25F
-    const lexicalScanText = intentRewrite?.used
-        ? `${queryBundle.qLex}\n${intentRewrite.entities.join(' ')} ${intentRewrite.intent}`
-        : queryBundle.qLex;
+    const semanticQuery = queryBundle.qSem;
+    const lexicalScanText = queryBundle.qLex;
     const bm25Map = computeBm25Scores(activeEntries, semanticQuery);
     const lexicalMap = new Map();
     const excludedIds = new Set();
@@ -717,11 +852,14 @@ export async function runSemanticWorldbookSearch({
                 model: config.rerankModel || 'bge-reranker-v2-m3',
                 headers: config.customHeaders,
             };
+            const rerankQuery = buildRerankQuery(queryBundle, semanticQuery, {
+                maxChars: rerankQueryMaxChars,
+            });
             const chunks = Number.isFinite(chunkSize) ? stratifiedChunk(eligibleEntries, chunkSize) : [eligibleEntries];
             const chunkResults = await Promise.all(
                 chunks.map(async (slice) => {
                     const docs = slice.map((e) => buildScanCardText(e, { charName, userName, maxChars: scanCardMaxChars }));
-                    const hits = await requestRerankApi(semanticQuery, docs, rerankCfg, {
+                    const hits = await requestRerankApi(rerankQuery, docs, rerankCfg, {
                         signal,
                         timeoutMs,
                         fetchImpl,
@@ -859,40 +997,54 @@ export async function runSemanticWorldbookSearch({
             evaluated = evaluated.slice(0, hybridDecisionCap);
         }
 
-        // Batch size: 40 entries * 3 questions = 120 questions/call (external protocol cap: SystemOne 128 questions)
-        const batchEntryCap = Math.floor(DECISION_MAX_QUESTIONS / 3);
+        // Batch size driven by decisionBatchSize (default 256 questions -> 85 entries * 3 = 255 questions; 0 = unlimited single batch)
+        const batchEntryCap = Number.isFinite(decisionMaxQuestions)
+            ? Math.max(1, Math.floor(decisionMaxQuestions / 3))
+            : Infinity;
         const batches = [];
-        for (let i = 0; i < evaluated.length; i += batchEntryCap) {
-            batches.push(evaluated.slice(i, i + batchEntryCap));
+        if (!Number.isFinite(batchEntryCap) || evaluated.length <= batchEntryCap) {
+            batches.push(evaluated);
+        } else {
+            for (let i = 0; i < evaluated.length; i += batchEntryCap) {
+                batches.push(evaluated.slice(i, i + batchEntryCap));
+            }
         }
 
+        const droppedBeforeDecision = dropped.length;
         try {
-            const batchResponses = await Promise.all(
-                batches.map(async (batch) => {
-                    const lines = [
-                        `当前对话与语境：\n${semanticQuery}`,
-                        '',
-                        '规则：评估以下每条世界书是否应该注入本轮 RP：',
-                        '(1) 相关度(0-3档)；(2) 氛围是否契合当前对话、避免日常闲聊误弹黑历史出戏；(3) 主模型下一轮是否确实需要它。',
-                        '',
-                    ];
-                    const qs = {};
-                    batch.forEach((c, i) => {
-                        const card = buildScanCardText(c.entry, { charName, userName, maxChars: scanCardMaxChars });
-                        const prov = c.provenance ? ` | [${c.provenance}]` : '';
-                        lines.push(`[E${i}] (id=${c.id}) ${card}${prov}`);
-                        qs[`r_${i}`] = { type: 'score', instructions: `[E${i}]与当前对话相关度`, criteria: DECISION_REL_CRITERIA };
-                        qs[`v_${i}`] = { type: 'noul', instructions: `[E${i}]氛围是否契合当前对话不出戏？`, criteria: DECISION_VIBE_CRITERIA };
-                        qs[`n_${i}`] = { type: 'noul', instructions: `[E${i}]下一轮回复是否需要此设定？`, criteria: DECISION_NEED_CRITERIA };
-                    });
-                    const raw = await requestDecisionApi(lines.join('\n'), qs, decisionCfg, {
-                        signal,
-                        timeoutMs,
-                        fetchImpl,
-                    });
-                    return { batch, parsed: parseDecisionAnswers(raw, batch) };
-                })
+            const nestedResponses = await Promise.all(
+                batches.map((batch) =>
+                    runWithAutoSplit(
+                        batch,
+                        async (subBatch) => {
+                            const lines = [
+                                `当前对话与语境：\n${semanticQuery}`,
+                                '',
+                                '规则：评估以下每条世界书是否应该注入本轮 RP：',
+                                '(1) 相关度(0-3档)；(2) 氛围是否契合当前对话、避免日常闲聊误弹黑历史出戏；(3) 若条目带有「触发时机」，优先对照触发时机与当前剧情判断是否需要注入。',
+                                '',
+                            ];
+                            const qs = {};
+                            subBatch.forEach((c, i) => {
+                                const card = buildScanCardText(c.entry, { charName, userName, maxChars: scanCardMaxChars });
+                                const prov = c.provenance ? ` | [${c.provenance}]` : '';
+                                lines.push(`[E${i}] (id=${c.id}) ${card}${prov}`);
+                                qs[`r_${i}`] = { type: 'score', instructions: `[E${i}]与当前对话相关度`, criteria: DECISION_REL_CRITERIA };
+                                qs[`v_${i}`] = { type: 'noul', instructions: `[E${i}]氛围是否契合当前对话不出戏？`, criteria: DECISION_VIBE_CRITERIA };
+                                qs[`n_${i}`] = { type: 'noul', instructions: `[E${i}]下一轮回复是否需要此设定？`, criteria: DECISION_NEED_CRITERIA };
+                            });
+                            const raw = await requestDecisionApi(lines.join('\n'), qs, decisionCfg, {
+                                signal,
+                                timeoutMs,
+                                fetchImpl,
+                            });
+                            return { batch: subBatch, parsed: parseDecisionAnswers(raw, subBatch) };
+                        },
+                        signal
+                    )
+                )
             );
+            const batchResponses = nestedResponses.flat();
 
             const kept = [];
             for (const { batch, parsed } of batchResponses) {
@@ -930,6 +1082,7 @@ export async function runSemanticWorldbookSearch({
             evaluated = kept;
         } catch (err) {
             if (signal?.aborted) throw err;
+            dropped.length = droppedBeforeDecision;
             fallbackNote = `${formatFetchError(err, 'Decision')}，已优雅降级`;
             modeUsed = rerankScoreMap.size > 0 ? 'rerank' : 'local';
         }
@@ -1052,7 +1205,6 @@ export async function runSemanticWorldbookSearch({
         modeUsed,
         tookMs: Date.now() - t0,
         reused: false,
-        intentRewrite,
         nextRuntimeState: {
             chatId: runtimeState?.chatId || context.chatId || 'default',
             turnCounter: currentTurn,
@@ -1065,6 +1217,8 @@ export async function runSemanticWorldbookSearch({
             modeUsed,
             totalEntries: entries.length,
             activeGreenEntries: activeEntries.length,
+            skillMetaCount: activeEntries.filter((e) => Boolean(e.skillMeta)).length,
+            skippedExternalCount,
             excludedCount: excludedIds.size,
             rerankScored: rerankScoreMap.size,
             fallbackNote,
@@ -1072,12 +1226,14 @@ export async function runSemanticWorldbookSearch({
         },
     };
 
-    // Store in Swipe cache
-    if (swipeCache.size >= MAX_SWIPE_CACHE_ENTRIES) {
-        const oldestKey = swipeCache.keys().next().value;
-        swipeCache.delete(oldestKey);
+    // Store in Swipe cache only when not degraded by transient API fallback
+    if (!fallbackNote) {
+        if (swipeCache.size >= MAX_SWIPE_CACHE_ENTRIES) {
+            const oldestKey = swipeCache.keys().next().value;
+            swipeCache.delete(oldestKey);
+        }
+        swipeCache.set(fullCacheKey, { ts: Date.now(), result });
     }
-    swipeCache.set(fullCacheKey, { ts: Date.now(), result });
 
     return result;
 }

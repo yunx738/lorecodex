@@ -1,5 +1,5 @@
 /**
- * LoreSense - Dual-Channel RP Query Builder & Optional 1-Shot LLM Intent Rewriter
+ * LoreSense - Dual-Channel RP Query Builder
  * Zero external runtime dependencies.
  */
 
@@ -58,12 +58,46 @@ function fnv1a64Hex(text) {
     return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
 }
 
-function normalizeMessage(msg, ctx) {
+const DEFAULT_STRIP_TAGS_RE =
+    /<([^\s<>/"'=]*(?:think|thought|cot|reason|analy|scratchpad|monolog|inner_|plan|reflect|ooc|status|hud|panel|style|script|updatevar|tableedit|details|recall|supplement|bbi_image|source_reference|思考|思维|推理|推演|分析|构思|草稿|自检|内心|心里话|独白|幕后|状态栏|面板|变量)[^\s<>/"'=]*)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi;
+
+function stripTaggedBlocks(text, stripTags = '', reasoningDelims = null) {
+    let s = String(text ?? '');
+    const taggedUser = s.match(/<本轮用户输入(?:\s[^>]*)?>([\s\S]*?)<\/本轮用户输入>/i);
+    if (taggedUser) s = taggedUser[1];
+    if (reasoningDelims?.prefix && reasoningDelims?.suffix) {
+        const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        s = s.replace(new RegExp(`${esc(reasoningDelims.prefix)}[\\s\\S]*?${esc(reasoningDelims.suffix)}`, 'gi'), '');
+    }
+    s = s.replace(DEFAULT_STRIP_TAGS_RE, '');
+    if (stripTags) {
+        const names = [];
+        const seen = new Set();
+        for (const part of String(stripTags).split(/[,，;；\s]+/)) {
+            const name = part.trim().replace(/^<\/?/, '').replace(/\/?>$/, '').trim();
+            if (!name) continue;
+            const key = name.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            names.push(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        }
+        if (names.length) {
+            s = s.replace(new RegExp(`<(${names.join('|')})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi'), '');
+        }
+    }
+    const wrapped = s.match(/以下是用户的本轮输入[：:]\s*([\s\S]*?)(?:\n\s*以下输入的代码为|$)/);
+    if (wrapped) s = wrapped[1];
+    return s
+        .replace(/\[时间约束词\][\s\S]*$/i, '')
+        .replace(/# 记忆召回[\s\S]*$/i, '');
+}
+
+function normalizeMessage(msg, ctx, stripTags = '', reasoningDelims = null) {
     if (!msg || typeof msg !== 'object') return null;
     if (msg.is_system || msg.role === 'system') return null;
     const isUser = Boolean(msg.is_user || msg.role === 'user');
     const rawText = msg.mes ?? msg.content ?? msg.text ?? '';
-    const text = sanitizeSurrogates(resolveReadOnlyMacros(String(rawText), ctx))
+    const text = sanitizeSurrogates(stripTaggedBlocks(resolveReadOnlyMacros(String(rawText), ctx), stripTags, reasoningDelims))
         .replace(/\r\n?/g, '\n')
         .replace(/[ \t]+/g, ' ')
         .replace(/\n{3,}/g, '\n\n')
@@ -166,6 +200,8 @@ export function buildRpQuery(
         aliases = {},
         scanDepth = 2,
         turnMaxChars = 0,
+        stripTags = '',
+        reasoningDelims = null,
     } = {}
 ) {
     const ctx = { charName: String(charName || ''), userName: String(userName || '') };
@@ -174,7 +210,7 @@ export function buildRpQuery(
     const turnCap = resolveOptionalLimit(turnMaxChars, Infinity);
 
     const normalized = (Array.isArray(chatMessages) ? chatMessages : [])
-        .map((m) => normalizeMessage(m, ctx))
+        .map((m) => normalizeMessage(m, ctx, stripTags, reasoningDelims))
         .filter(Boolean);
 
     let latestUserText = '';
@@ -277,132 +313,4 @@ export function createTimeoutAbort(parentSignal, timeoutMs) {
     };
 
     return { signal: controller.signal, cleanup };
-}
-
-function resolveChatEndpoint(endpoint) {
-    const trimmed = String(endpoint || '').trim().replace(/\/+$/, '');
-    if (!trimmed) return '';
-    if (/\/chat\/completions$/i.test(trimmed)) return trimmed;
-    return `${trimmed}/chat/completions`;
-}
-
-function parseIntentOutput(raw) {
-    const cleaned = sanitizeSurrogates(String(raw || ''))
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
-    if (!cleaned) return { entities: [], intent: '', vibe: '' };
-
-    try {
-        const start = cleaned.indexOf('{');
-        const end = cleaned.lastIndexOf('}');
-        if (start !== -1 && end > start) {
-            const parsed = JSON.parse(cleaned.slice(start, end + 1));
-            const entities = Array.isArray(parsed.entities)
-                ? parsed.entities.map((e) => String(e).trim()).filter(Boolean)
-                : typeof parsed.entities === 'string'
-                    ? parsed.entities.split(/[、,，/]+/).map((s) => s.trim()).filter(Boolean)
-                    : [];
-            const intent = String(parsed.intent || parsed.rewrittenQuery || '').trim();
-            const vibe = String(parsed.vibe || '').trim();
-            return { entities, intent, vibe };
-        }
-    } catch {
-        // Fall back to plain text
-    }
-
-    return { entities: [], intent: cleaned.replace(/\s+/g, ' ').trim(), vibe: '' };
-}
-
-/**
- * Optional 1-shot lightweight OpenAI-compatible intent rewrite (<= 80 chars).
- * Silently falls back to original qSem on error or timeout.
- */
-export async function rewriteIntentWithLlm(
-    qSem,
-    llmCfg,
-    { signal = null, timeoutMs = 2500, fetchImpl = fetch } = {}
-) {
-    const baseQuery = sanitizeSurrogates(String(qSem || '')).trim();
-    const fallbackResult = (error) => ({
-        used: false,
-        fallback: Boolean(error),
-        entities: [],
-        intent: '',
-        vibe: '',
-        queryText: baseQuery,
-        ...(error ? { error } : {}),
-    });
-
-    if (!baseQuery || !llmCfg || typeof llmCfg !== 'object') return fallbackResult();
-
-    const endpoint = resolveChatEndpoint(llmCfg.endpoint || llmCfg.baseUrl || llmCfg.apiUrl || llmCfg.url);
-    const model = String(llmCfg.model || '').trim();
-    const runnerFetch = llmCfg.fetchImpl || fetchImpl;
-    if (!endpoint || !model || typeof runnerFetch !== 'function') return fallbackResult();
-
-    const { signal: mergedSignal, cleanup } = createTimeoutAbort(signal, timeoutMs);
-
-    try {
-        const headers = {
-            'Content-Type': 'application/json',
-            ...(llmCfg.headers && typeof llmCfg.headers === 'object' ? llmCfg.headers : {}),
-        };
-        if (llmCfg.apiKey) {
-            headers.Authorization = `Bearer ${String(llmCfg.apiKey).trim()}`;
-        }
-
-        const systemPrompt =
-            '你是RPG世界书检索意图提炼器。将玩家的潜台词、代称、隐含动作提炼为简明 JSON。' +
-            '仅输出合法JSON：{"entities":["明确实体名"],"intent":"核心事件与意图","vibe":"当前氛围"}，不要输出额外解释。';
-
-        const queryCap = resolveOptionalLimit(llmCfg.queryMaxChars, Infinity);
-        const userQuery = Number.isFinite(queryCap) ? baseQuery.slice(0, queryCap) : baseQuery;
-        const body = {
-            model,
-            messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: userQuery },
-            ],
-        };
-        if (llmCfg.temperature !== undefined && llmCfg.temperature !== null && llmCfg.temperature !== '' && Number.isFinite(Number(llmCfg.temperature))) {
-            body.temperature = Number(llmCfg.temperature);
-        }
-        const mt = Number(llmCfg.maxTokens);
-        if (Number.isFinite(mt) && mt > 0) body.max_tokens = Math.floor(mt);
-        const re = String(llmCfg.reasoningEffort || '').trim().toLowerCase();
-        if (re) body.reasoning_effort = re;
-
-        const res = await runnerFetch(endpoint, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(body),
-            signal: mergedSignal,
-        });
-
-        if (!res.ok) return fallbackResult(`LLM HTTP ${res.status}`);
-
-        const data = await res.json();
-        const rawContent = data?.choices?.[0]?.message?.content ?? data?.choices?.[0]?.text ?? '';
-        const { entities, intent, vibe } = parseIntentOutput(rawContent);
-        if (!intent && entities.length === 0 && !vibe) return fallbackResult('Empty intent rewrite output');
-
-        const parts = [];
-        if (entities.length > 0) parts.push(`[意图实体] ${entities.join('、')}`);
-        if (intent) parts.push(`[核心意图] ${intent}`);
-        if (vibe) parts.push(`[当前氛围] ${vibe}`);
-
-        return {
-            used: true,
-            fallback: false,
-            entities,
-            intent,
-            vibe,
-            queryText: `${parts.join('\n')}\n${baseQuery}`.trim(),
-        };
-    } catch (err) {
-        return fallbackResult(err?.message || 'LLM intent rewrite failed');
-    } finally {
-        cleanup();
-    }
 }
