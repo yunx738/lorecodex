@@ -68,7 +68,7 @@ const defaultSettings = {
     retrievalMode: 'agent',
     ragServer: 'http://127.0.0.1:5240',
     corpus: '',
-    maxOrder: 0,
+    maxOrder: null,
     recentTurns: 5,
     maxScenes: 0,
     maxTurns: 8,
@@ -151,6 +151,7 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         (cfg.corpus || serverDefaultCorpus || '').trim(),
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
+        cfg.chatBase || '',
         cfg.chatModel || '',
         cfg.rerankModel || '',
         cfg.rerankBase || '',
@@ -160,6 +161,7 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         normalizeMaxOrder(cfg.maxOrder),
         normalizeMaxScenes(cfg.maxScenes),
         normalizeMaxTurns(cfg.maxTurns),
+        Math.max(1, Number(cfg.recentTurns) || 5),
         cfg.pov || '',
         cfg.customXmlTag || '',
         cfg.customHeader || '',
@@ -263,8 +265,10 @@ function normalizeMaxTurns(val) {
 }
 
 function normalizeMaxOrder(val) {
+    if (val === null || val === undefined || String(val).trim() === '') return null;
     const n = Number(val);
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Math.floor(n);
 }
 
 function normalizeTemperature(val) {
@@ -873,7 +877,7 @@ function renderLastPreview(cfg) {
     const lmMatched = Array.isArray(lm.matched) ? lm.matched : [];
     const lmSaved = lm.saved || null;
     const statusPill = snap.skip
-        ? `<span class="lorecodex-pill skip">跳过注入</span>`
+        ? `<span class="lorecodex-pill skip">跳过注入</span>${snap.reused ? '<span class="lorecodex-pill" title="用户消息未变，沿用上次检索结果">复用</span>' : ''}`
         : `<span class="lorecodex-pill ok">命中 ${snap.scenes.length} 幕${snap.outlines?.length ? ` · ${snap.outlines.length}大纲` : ''}</span>${snap.reused ? '<span class="lorecodex-pill" title="用户消息未变，沿用上次检索结果">复用</span>' : ''}`;
     const memPill = lmMatched.length
         ? `<span class="lorecodex-pill accent" title="司书笺语直达索引命中">笺语×${lmMatched.length}</span>`
@@ -974,7 +978,7 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
             },
             maxScenes: normalizeMaxScenes(cfg.maxScenes),
             maxTurns: normalizeMaxTurns(cfg.maxTurns),
-            maxOrder,
+            maxOrder: maxOrder === null ? undefined : maxOrder,
             pov: cfg.pov || '',
             apiConfig: buildApiConfig(cfg),
         }, { onProgress, signal });
@@ -1545,7 +1549,28 @@ async function loadActiveStWorldbookEntries(ctx) {
     return entries;
 }
 
-async function runLoreSenseWorldbook(chat) {
+function resolveRawMessagesForTurn(ctx, chat, type) {
+    const rawCtx = Array.isArray(ctx?.chat) && ctx.chat.length
+        ? ctx.chat.filter((m) => m && !m.is_system)
+        : [];
+    const rawChat = Array.isArray(chat) ? chat.filter((m) => m && !m.is_system) : [];
+    const raw = rawCtx.length ? rawCtx : rawChat;
+    if (!raw.length) return [];
+
+    // Swipe/regenerate: ST's interceptor `chat` excludes the AI reply being replaced,
+    // while `ctx.chat` still holds it at the tail. Trim only that trailing AI reply.
+    const isSwipeTrim = (type === 'swipe' || type === 'regenerate')
+        || (rawCtx.length > 1 && rawChat.length === rawCtx.length - 1);
+    if (isSwipeTrim && raw.length > 1) {
+        const tail = raw[raw.length - 1];
+        if (tail && !tail.is_user && !tail.is_system) {
+            return raw.slice(0, -1);
+        }
+    }
+    return raw;
+}
+
+async function runLoreSenseWorldbook(chat, type = 'normal') {
     const cfg = getSettings();
     if (!cfg.loreSenseEnabled) {
         clearLoreSenseInjection();
@@ -1566,7 +1591,7 @@ async function runLoreSenseWorldbook(chat) {
 
         const stateKey = `loresense_state:${chatId}`;
         const runtimeState = await idbGetMeta(stateKey, {});
-        const msgs = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
+        const msgs = resolveRawMessagesForTurn(ctx, chat, type);
 
         const result = await runSemanticWorldbookSearch({
             entries,
@@ -1575,9 +1600,7 @@ async function runLoreSenseWorldbook(chat) {
             config: {
                 mode: cfg.loreSenseMode || 'auto',
                 vibeFloor: LORESENSE_DEFAULT_VIBE_FLOOR,
-                rerankBase: cfg.rerankBase || '',
-                rerankKey: cfg.rerankKey || '',
-                rerankModel: cfg.rerankModel || '',
+                bypassCache: cfg.reuseOnReroll === false,
                 decisionBase: cfg.decisionBase || '',
                 decisionKeys: cfg.decisionKeys || '',
                 decisionModel: cfg.decisionModel || '',
@@ -1685,7 +1708,7 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
     if (type === 'quiet') return;
     await Promise.allSettled([
         runLoreRetrieval(chat).catch((e) => console.warn('[LoreCodex]', e)),
-        runLoreSenseWorldbook(chat),
+        runLoreSenseWorldbook(chat, type),
     ]);
 };
 // 供数据库剧情推进等前置规划插件在改写用户输入前提前检索原作走向，并在紧随其后的正式生成中零重复复用。
@@ -1774,7 +1797,8 @@ jQuery(async () => {
         $('#lorecodex_enabled').prop('checked', Boolean(cfg.enabled));
         $('#lorecodex_preplot').prop('checked', cfg.retrieveBeforePlot !== false);
         $('#lorecodex_loresense_enabled').prop('checked', Boolean(cfg.loreSenseEnabled));
-        $('#lorecodex_loresense_mode').val(cfg.loreSenseMode || 'auto');
+        const validLsModes = new Set(['auto', 'decision', 'local']);
+        $('#lorecodex_loresense_mode').val(validLsModes.has(cfg.loreSenseMode) ? cfg.loreSenseMode : 'auto');
         $('#lorecodex_loresense_max_chars').val(normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS));
         $('#lorecodex_loresense_max_entries').val(normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES));
         $('#lorecodex_corpus').val(cfg.corpus || '');
@@ -2033,15 +2057,19 @@ jQuery(async () => {
         callback: (_args, value) => {
             const raw = String(value || '').trim().toLowerCase();
             if (!raw) {
-                const msg = cfg.maxOrder > 0 ? `序 <= ${cfg.maxOrder}` : '已关闭（全库开放）';
+                const cur = normalizeMaxOrder(cfg.maxOrder);
+                const msg = cur > 0 ? `序 <= ${cur}` : (cur === 0 ? '已关闭（全库开放）' : '跟随书库默认');
                 toastr.info(`LoreCodex 当前防剧透上限：${msg}`);
-                return String(cfg.maxOrder);
+                return cur === null ? '' : String(cur);
             }
-            cfg.maxOrder = raw === 'off' || raw === 'none' || raw === '0' ? 0 : normalizeMaxOrder(raw);
+            cfg.maxOrder = raw === 'default' || raw === 'auto'
+                ? null
+                : (raw === 'off' || raw === 'none' || raw === '0' ? 0 : normalizeMaxOrder(raw));
             saveSettingsDebounced();
             syncUiFromCfg();
-            toastr.info(`LoreCodex 防剧透上限：${cfg.maxOrder > 0 ? '序 <= ' + cfg.maxOrder : '已关闭（全库开放）'}`);
-            return String(cfg.maxOrder);
+            const label = cfg.maxOrder > 0 ? '序 <= ' + cfg.maxOrder : (cfg.maxOrder === 0 ? '已关闭（全库开放）' : '跟随书库默认');
+            toastr.info(`LoreCodex 防剧透上限：${label}`);
+            return cfg.maxOrder === null ? '' : String(cfg.maxOrder);
         },
         helpString: '设置防剧透章节序上限：/loreorder 3（仅检索序<=3）；/loreorder off（关闭限制）',
     }));
@@ -2190,8 +2218,6 @@ jQuery(async () => {
                         <select id="lorecodex_loresense_mode" class="text_pole" style="flex:1;min-width:0;">
                             <option value="auto">自动（优先 Decision）</option>
                             <option value="decision">纯 Decision（推荐）</option>
-                            <option value="hybrid">Hybrid（超大书库粗筛）</option>
-                            <option value="rerank">仅 Rerank</option>
                             <option value="local">纯本地（零 API）</option>
                         </select>
                         <button type="button" id="lorecodex_loresense_build_skill" class="lorecodex-ghost-btn sm" title="用旁路 LLM 为当前激活的世界书批量生成并缓存 Skill 摘要与触发时机（增量跳过已有条目，不改写原世界书文件）">建 Skill</button>
@@ -2255,7 +2281,7 @@ jQuery(async () => {
             }
 
             const plan = estimateBrowserLlmUpgradePlan(pack, { series: '', workers: 8, limitArcs: 0 });
-            if (!plan.totalArcs) {
+            if (!plan.totalArcs && !plan.totalSeriesMeta) {
                 renderStaticLlmWidget();
                 if (typeof toastr !== 'undefined') toastr.info('当前书库已完成全部 LLM 目录构建');
                 return;
@@ -2266,7 +2292,7 @@ jQuery(async () => {
             const ctrl = localUpgAbortCtrl;
 
             let latestProg = {
-                phase: 'arcs',
+                phase: plan.totalArcs > 0 ? 'arcs' : 'series_meta',
                 doneArcs: 0,
                 totalArcs: plan.totalArcs,
                 doneScenes: 0,
@@ -2547,7 +2573,6 @@ jQuery(async () => {
                 if (localCfg.defaultCorpus && corporaMap.has(localCfg.defaultCorpus)) cfg.corpus = localCfg.defaultCorpus;
             }
         }
-        lastRetrievalCache = null;
         saveSettingsDebounced();
         renderConnStatus(ok);
         renderCorpusDropdown();

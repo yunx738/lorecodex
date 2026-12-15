@@ -336,8 +336,17 @@ export async function testStExtension() {
       await run([u]);
       assert.strictEqual(lc.payloads.length, 1, 'reuseOnReroll=false searches every time');
       settings.reuseOnReroll = true;
-      // A failed search leaves nothing to reuse.
+      // A skipped (no-hit) retrieval should also be reused on reroll instead of searching again.
       const okResult = lc.searchResult;
+      lc.searchResult = () => ({ skip: true, reason: '无相关条目', took_ms: 1, turns: 1, scenes: [], chunks: [], outlines: [] });
+      const s = userMsg('今天天气真不错');
+      await run([s]);
+      assert.strictEqual(lc.payloads.length, 1, 'initial skip searches once');
+      await run([s, aiMsg('是啊')], 'swipe');
+      assert.strictEqual(lc.payloads.length, 0, 'reroll after a skipped retrieval must reuse the skip instead of searching again');
+      assert(lc.prompts.some((p) => p.tag === 'lorecodex_context' && p.text === ''), 'reused skip keeps injection cleared');
+      lc.searchResult = okResult;
+      // A failed search leaves nothing to reuse.
       lc.searchResult = () => { throw new Error('boom'); };
       const v = userMsg('失败之后再重roll');
       await run([v]);
@@ -470,6 +479,45 @@ export async function testStExtension() {
       assert(lsSnap && lsSnap.selected.length === 1 && lsSnap.selected[0].title === '霜鸣刃', 'LoreSense snapshot must expose selected entries');
       assert(lsSnap.selected[0].sources.includes('keyword') && lsSnap.selected[0].reason.includes('霜鸣刃'), 'LoreSense snapshot must expose why each entry was selected');
 
+      // 10a) LoreSense swipe cache must hit even when ctx.chat still holds the AI reply being swiped AND entry has sticky/cooldown.
+      lc.worldbooks = {
+        demo_wb: {
+          entries: {
+            '0': { uid: 0, comment: '霜鸣刃', key: ['霜鸣刃'], content: '寒铁锻造的长剑，能斩断以太屏障。', constant: false, disable: false, order: 100, sticky: 2, cooldown: 2 },
+          },
+        },
+      };
+      const lsUser = userMsg('再试一次拔出霜鸣刃！');
+      await run([lsUser], 'normal');
+      const lsSnapFirst = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
+      assert(lsSnapFirst && !lsSnapFirst.reused && lsSnapFirst.selected.length === 1, 'first LoreSense turn must not be marked reused');
+      // Simulate real ST swipe: ctx.chat still has the old AI reply at tail while interceptor `chat` has popped it.
+      lc.prompts.length = 0;
+      lc.payloads.length = 0;
+      lc.context.chat = [lsUser, aiMsg('第一次生成的回复，准备向右滑重roll')];
+      await interceptor([lsUser], 8192, () => {}, 'swipe');
+      const lsSnapSwipe = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
+      assert(lsSnapSwipe && lsSnapSwipe.reused === true && lsSnapSwipe.selected.length === 1, 'LoreSense swipe with trailing AI reply in ctx.chat and sticky/cooldown must reuse cache');
+      // Also verify reuseOnReroll=false bypasses LoreSense swipe cache.
+      settings.reuseOnReroll = false;
+      lc.prompts.length = 0;
+      lc.payloads.length = 0;
+      lc.context.chat = [lsUser, aiMsg('第二次生成的回复')];
+      await interceptor([lsUser], 8192, () => {}, 'swipe');
+      const lsSnapNoReuse = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
+      assert(lsSnapNoReuse && lsSnapNoReuse.reused === false, 'reuseOnReroll=false must bypass LoreSense swipe cache');
+      settings.reuseOnReroll = true;
+
+      // 10a-2) Hidden leading system messages (e.g. summarized/hidden floors in long chats) must NOT cause
+      // resolveRawMessagesForTurn to slice the leading hidden floors and return "无有效对话内容".
+      const hiddenPrefix = Array.from({ length: 20 }, (_, i) => ({ is_user: i % 2 === 0, is_system: true, name: '旧楼层', mes: `已隐藏历史 ${i}` }));
+      const visibleTail = [aiMsg('前文可见回复'), userMsg('我再次握紧了霜鸣刃。')];
+      lc.context.chat = [...hiddenPrefix, ...visibleTail];
+      settings.reuseOnReroll = true;
+      await interceptor(visibleTail, 4096, () => {}, 'normal');
+      const lsSnapHidden = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
+      assert(lsSnapHidden && !lsSnapHidden.skipped && lsSnapHidden.selected.length === 1 && lsSnapHidden.selected[0].title === '霜鸣刃', 'LoreSense must read visible tail when leading chat floors are hidden (is_system=true)');
+
       // 10b) ACU_SKILL_META comment parsing: clean title, skill card for scoring, lossless export, compact rerank query.
       const { parseWorldbookJson, buildScanCardText, exportWorldbookJson } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'worldbook_adapter.js')).href);
       const { runSemanticWorldbookSearch } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'retrieval_engine.js')).href);
@@ -487,28 +535,31 @@ export async function testStExtension() {
       const reExported = exportWorldbookJson(parsedSkillBook);
       assert.strictEqual(reExported.entries['0'].comment, rawSkillComment, 'exportWorldbookJson must preserve original ACU_SKILL_META comment losslessly');
 
-      let capturedRerankBody = null;
-      const rrRes = await runSemanticWorldbookSearch({
+      let capturedDecisionBody = null;
+      const decRes = await runSemanticWorldbookSearch({
         entries: parsedSkillBook.entries,
         chatMessages: [
           aiMsg('前文长描写'.repeat(400)),
           userMsg('可露凯立刻拔枪掩护！'),
         ],
         config: {
-          mode: 'rerank',
-          rerankBase: 'https://mock.rerank/v1',
-          rerankKey: 'sk-test',
-          rerankModel: 'bge-reranker-v2-m3',
+          mode: 'decision',
+          decisionBase: 'https://api.subq.ai/v1/systemone',
+          decisionKey: 'sk-test',
+          decisionModel: 'subq-snap-1.3',
           bypassCache: true,
         },
         fetchImpl: async (_url, init) => {
-          capturedRerankBody = JSON.parse(init.body);
-          return { ok: true, json: async () => ({ results: [{ index: 0, relevance_score: 0.91 }] }) };
+          capturedDecisionBody = JSON.parse(init.body);
+          // Conservative need=0.18 with relevant score=2 must still pass
+          return { ok: true, json: async () => ({ answers: { r_0: { score: 2 }, v_0: { noul: 0.75 }, n_0: { noul: 0.18 } } }) };
         },
       });
-      assert(capturedRerankBody && capturedRerankBody.query.length <= 500 && capturedRerankBody.query.includes('可露凯立刻拔枪掩护'), 'Rerank query must stay compact and keep latest user turn');
-      assert(capturedRerankBody.documents[0].includes('触发时机:') && !capturedRerankBody.documents[0].includes('超长正文'), 'Rerank document must use skillMeta card');
-      assert.strictEqual(rrRes.trace.skillMetaCount, 1, 'trace must report skillMetaCount');
+      const decState = String(capturedDecisionBody?.state || capturedDecisionBody?.input || '');
+      assert(decState.includes('可露凯立刻拔枪掩护'), 'Decision input must keep latest user turn');
+      assert(decState.includes('触发时机:') && !decState.includes('超长正文'), 'Decision scan card must use skillMeta instead of raw long body');
+      assert.strictEqual(decRes.selected.length, 1, 'Relevant entry with conservative need must not be choked');
+      assert.strictEqual(decRes.trace.skillMetaCount, 1, 'trace must report skillMetaCount');
 
       // 10c) Incremental LLM Skill metadata builder & cache merger.
       const { generateWorldbookSkillMeta, mergeCachedSkillMeta } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'skill_builder.js')).href);
@@ -649,6 +700,21 @@ export async function testStExtension() {
       settings.loreSenseMaxChars = 16000;
       settings.loreSenseMaxEntries = 0;
       settings.loreSenseEnabled = false;
+
+      // 13) Spoiler-gate tri-state handoff: null -> undefined (follow corpus default), 0 -> 0 (explicit off), positive -> number.
+      settings.maxOrder = null;
+      await run([userMsg('验证默认跟随书库防剧透')]);
+      assert.strictEqual(lc.payloads.length, 1);
+      assert.strictEqual(lc.payloads[0].maxOrder, undefined, 'maxOrder=null must send undefined so corpus spoiler_gate.default_max_order applies');
+      settings.maxOrder = 0;
+      await run([userMsg('验证显式关闭防剧透')]);
+      assert.strictEqual(lc.payloads.length, 1);
+      assert.strictEqual(lc.payloads[0].maxOrder, 0, 'maxOrder=0 must send 0 so /loreorder off overrides corpus default_max_order');
+      settings.maxOrder = 5;
+      await run([userMsg('验证显式防剧透上限')]);
+      assert.strictEqual(lc.payloads.length, 1);
+      assert.strictEqual(lc.payloads[0].maxOrder, 5, 'positive maxOrder must pass through intact');
+      settings.maxOrder = null;
     }
 
     console.log('  PASS: interceptor retrieval uses literal user text only; stale injections cleared; quiet/depth handled; progress chip shown/removed; reroll, pre-plot, Auto-Rewrite & LoreSense parallel worldbook pipeline verified');
