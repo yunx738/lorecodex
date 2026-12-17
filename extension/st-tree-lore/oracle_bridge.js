@@ -1046,7 +1046,7 @@ export function createStoryOracleBridge({
         const fd = ctx?.chatMetadata?.fate_director || ctx?.chat_metadata?.fate_director;
         const arc = fd?.activeArc;
         if (!arc || typeof arc !== 'object') return null;
-        const curBeat = Array.isArray(arc.beats) ? arc.beats[arc.currentBeatIdx ?? 0] : (arc.currentBeat || null);
+        const curBeat = Array.isArray(arc.beats) ? arc.beats[arc.stageIndex ?? arc.currentBeatIdx ?? 0] : (arc.currentBeat || null);
         return {
             paused: Boolean(arc.paused),
             arcGravity: String(arc.arcGravity || arc.title || '').trim(),

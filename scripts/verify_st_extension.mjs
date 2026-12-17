@@ -1892,6 +1892,24 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
   assert(rwCtx.activePlotGuide && rwCtx.activePlotGuide.summary.includes('日常小事2'));
   assert.strictEqual(rwCtx.activePlotGuides.length, 2, 'activePlotGuides exposes both active <arc_outline> and active <plot_outline>');
   assert(!JSON.stringify(rwCtx).includes('绝密未来正文_ORDER_'), 'getRewriteContext() must never leak future raw textsData');
+
+  // (g) Verify Fate-Director v1.3.1 `activeArc.stageIndex` lookup (with fallback to `currentBeatIdx`)
+  const fdArc = bridge.readFateDirectorActiveArc({
+    chatMetadata: {
+      fate_director: {
+        activeArc: {
+          title: '侍奉部试探篇',
+          stageIndex: 1,
+          beats: [
+            { title: '第一幕：日常开场', structuralTask: '铺垫', onionLockMode: 'full' },
+            { title: '第二幕：匿名来信', structuralTask: '推进', onionLockMode: 'half' },
+          ],
+        },
+      },
+    },
+  });
+  assert.strictEqual(fdArc?.beatTitle, '第二幕：匿名来信', 'readFateDirectorActiveArc must read Fate-Director v1.3.1 activeArc.stageIndex');
+  assert.strictEqual(fdArc?.onionLockMode, 'half');
 }
 
 // Throwaway data only: a fake card and fake ST world-info module, never a real card or lorebook.
