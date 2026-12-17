@@ -1744,14 +1744,14 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
   const charTool = await globalThis.LoreCodexAPI.executeBookTool('lore_get_character', { name: '雪乃' });
   assert(charTool.ok && charTool.unlockedAppearances.some((a) => a.node_id === 'o_001') && charTool.futureAppearances.some((a) => a.node_id === 'o_002'));
 
-  // 4a-2) LoreCodexAPI.askLibrarian(): merges N queries into STRICTLY 1 executeTreeSearchRequest (maxTurns=2, maxOrder=0) + 90s LRU cache & in-flight dedupe + 0-LLM getPlanningMetadata
+  // 4a-2) LoreCodexAPI.askLibrarian(): merges N queries into STRICTLY 1 native executeTreeSearchRequest (user's cfg.retrievalMode/fastEngine/maxTurns, maxOrder=0) + 90s LRU cache & in-flight dedupe + 0-LLM getPlanningMetadata
   lc.payloads.length = 0;
   const prevSr = lc.searchResult;
   lc.searchResult = (pl) => {
     assert.strictEqual(pl.maxOrder, 0, 'askLibrarian must pass maxOrder=0 (full uncensored book) to LoreCodex retrieval model');
-    assert.strictEqual(pl.maxTurns, 2, 'askLibrarian must cap maxTurns at 2 to prevent call explosions (#46)');
-    assert.strictEqual(pl.retrievalMode, 'low-cost', 'askLibrarian must force single-shot low-cost mode (#47)');
-    assert.strictEqual(pl.apiConfig?.fastEngine, 'legacy', 'askLibrarian must disable multi-shard full-book batch fanout (#47)');
+    assert.strictEqual(pl.retrievalMode, undefined, 'askLibrarian must NOT override user cfg.retrievalMode (#51)');
+    assert.strictEqual(pl.maxTurns, 8, 'askLibrarian must preserve native user cfg.maxTurns instead of forcing 2 (#51)');
+    assert.strictEqual(pl.apiConfig?.fastEngine, 'auto', 'askLibrarian must preserve native user cfg.fastEngine instead of forcing legacy (#51)');
     assert.strictEqual(pl.disableMemoryWrite, true, 'askLibrarian must never mutate @session memory');
     return {
       corpus_id: 'oregairu-mock',

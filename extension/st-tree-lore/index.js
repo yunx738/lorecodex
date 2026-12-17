@@ -2714,14 +2714,8 @@ async function askLibrarianForApi({
 
         onProgress?.({ stage: 'librarian_query', index: 0, total: 1, query: combinedQuery, summary: `司书检索中：${combinedQuery.slice(0, 48)}` });
 
-        // Strictly AT MOST 1 executeTreeSearchRequest call in single-shot low-cost mode
-        // with fastEngine='legacy' (local BM25F+Grep top-22 prefilter -> optional 1 Rerank -> 1 Chat call),
-        // guaranteeing strictly 1-2 HTTP requests total and NEVER sharding dozens of full-book batches (#46, #47)!
-        const librarianApiConfig = {
-            ...apiConfig,
-            retrievalMode: 'low-cost',
-            fastEngine: 'legacy',
-        };
+        // Strictly AT MOST 1 executeTreeSearchRequest call per combined query, using 100% native
+        // LoreCodex retrieval configuration (cfg.retrievalMode / cfg.fastEngine / cfg.maxTurns / cfg.maxScenes) (#51).
         let data = null;
         try {
             data = await executeTreeSearchRequest(cfg, {
@@ -2733,15 +2727,14 @@ async function askLibrarianForApi({
                     userName: ctx?.name1 || '旅人',
                     pov: '',
                 },
-                retrievalMode: 'low-cost',
-                maxScenes: Math.min(6, Math.max(4, normalizeMaxScenes(cfg.maxScenes) || 5)),
-                maxTurns: 2,
+                maxScenes: normalizeMaxScenes(cfg.maxScenes),
+                maxTurns: normalizeMaxTurns(cfg.maxTurns),
                 maxOrder: 0, // FULL UNCENSORED BOOK for off-stage Director / Author verification (#39, #41)
                 pov: '',
                 orchestrationMode: true,
                 disableMemoryWrite: true,
                 ...(wikiState.wiki ? { roleWiki: { pages: wikiState.wiki.pages, allowDraft: false, canon: wikiState.wiki.canon } } : {}),
-                apiConfig: librarianApiConfig,
+                apiConfig,
             }, {
                 onProgress: (ev) => onProgress?.({ ...ev, query: combinedQuery, index: 0, total: 1 }),
                 signal,
