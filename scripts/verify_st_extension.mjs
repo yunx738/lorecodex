@@ -1702,18 +1702,100 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
     aiMsg('雪之下合上书页，淡淡看了一眼易拉罐。'),
   ];
 
-  // 4a) prepareOraclePlanning returns full pure provider packet & updates __ST_CONTEXT_PROVIDERS__
+  // 4a) Zero-LLM Direct Book APIs: listCorpora, getBindingState, setBindingState, and all 5 executeBookTool tools
+  settings.chatBase = '';
+  settings.chatKey = '';
+  settings.chatModel = '';
+  const corporaList = await globalThis.LoreCodexAPI.listCorpora({ force: true });
+  assert(corporaList.some((c) => c.id === 'oregairu-mock' && c.arcCount === 3 && c.sceneCount === 3), 'listCorpora must return book metadata without any LLM configured');
+  const bindAfter = globalThis.LoreCodexAPI.setBindingState({
+    corpusId: 'oregairu-mock',
+    maxOrder: 1,
+    lookaheadSteps: 1,
+    bindToCurrentChar: true,
+  });
+  assert.strictEqual(bindAfter.activeCorpusId, 'oregairu-mock');
+  assert.strictEqual(bindAfter.effectiveMaxOrder, 1);
+  assert.strictEqual(bindAfter.lookaheadSteps, 1);
+  assert.strictEqual(bindAfter.charBound, true);
+
+  const ovTool = await globalThis.LoreCodexAPI.executeBookTool('lore_get_overview', {});
+  assert.strictEqual(ovTool.ok, true);
+  assert.strictEqual(ovTool.unlockedArcs.length, 1);
+  assert.strictEqual(ovTool.upcomingArcs.length, 2, 'lore_get_overview exposes ALL future arcs (order > M) with timeline tags for full-book foresight');
+
+  const arcScenesUnlocked = await globalThis.LoreCodexAPI.executeBookTool('lore_get_arc_scenes', { arc_id: 'v1_c1' });
+  assert(arcScenesUnlocked.ok && arcScenesUnlocked.scenes[0].isFuture === false && arcScenesUnlocked.scenes[0].timelineTag.includes('当前及过往已发生情节'));
+  const arcScenesUpcoming = await globalThis.LoreCodexAPI.executeBookTool('lore_get_arc_scenes', { arc_id: 'v2_c1' });
+  assert(arcScenesUpcoming.ok && arcScenesUpcoming.scenes[0].isFuture === true && arcScenesUpcoming.scenes[0].timelineTag.includes('后续原著章节原文'));
+
+  const grepUnlocked = await globalThis.LoreCodexAPI.executeBookTool('lore_grep', { query: 'MAX咖啡' });
+  assert(grepUnlocked.ok && grepUnlocked.hits.some((h) => h.node_id === 'o_001' && h.isFuture === false && h.excerpt.includes('MAX咖啡')));
+  const grepFuture = await globalThis.LoreCodexAPI.executeBookTool('lore_grep', { query: '竹林' });
+  assert(grepFuture.ok && grepFuture.hits.some((h) => h.node_id === 'o_002' && h.isFuture === true && h.excerpt.includes('绝密未来正文_ORDER_2') && h.timelineTag.includes('后续原著章节原文')),
+    'lore_grep (#39) must return full verbatim future excerpts tagged with timeline status for Director foreshadowing verification');
+
+  const readUnlocked = await globalThis.LoreCodexAPI.executeBookTool('lore_read_scene', { node_id: 'o_001' });
+  assert(readUnlocked.ok && readUnlocked.blocked === false && readUnlocked.isFuture === false && readUnlocked.prose.includes('罐装MAX咖啡'));
+  const readFuture = await globalThis.LoreCodexAPI.executeBookTool('lore_read_scene', { node_id: 'o_002' });
+  assert(readFuture.ok && readFuture.blocked === false && readFuture.isFuture === true && readFuture.prose.includes('绝密未来正文_ORDER_2') && readFuture.timelineTag.includes('后续原著章节原文'),
+    'lore_read_scene (#39) must return full verbatim future prose tagged with timeline status so Director foreshadowing never conflicts');
+
+  const charTool = await globalThis.LoreCodexAPI.executeBookTool('lore_get_character', { name: '雪乃' });
+  assert(charTool.ok && charTool.unlockedAppearances.some((a) => a.node_id === 'o_001') && charTool.futureAppearances.some((a) => a.node_id === 'o_002'));
+
+  // 4a-2) LoreCodexAPI.askLibrarian(): delegates multi-query search to LoreCodex's retrieval model across FULL UNCENSORED BOOK (maxOrder: 0)
+  lc.payloads.length = 0;
+  const prevSr = lc.searchResult;
+  lc.searchResult = (pl) => {
+    assert.strictEqual(pl.maxOrder, 0, 'askLibrarian must pass maxOrder=0 (full uncensored book) to LoreCodex retrieval model');
+    assert.strictEqual(pl.disableMemoryWrite, true, 'askLibrarian must never mutate @session memory');
+    const isFutureQuery = String(pl.query || '').includes('伏笔') || String(pl.query || '').includes('京都');
+    return {
+      corpus_id: 'oregairu-mock',
+      engine: 'agent',
+      guide: isFutureQuery ? '司书导读：京都夜谈（第2阶段）存在重要伏笔。' : '司书导读：侍奉部日常（第1阶段）。',
+      scenes: isFutureQuery
+        ? [{ node_id: 'o_002', arc_title: '第二卷 修学旅行前的微妙空气', title: '京都夜谈前的试探', order: 2, text: oregairuCorpus.textsData.o_002.text }]
+        : [{ node_id: 'o_001', arc_title: '第一卷 第一章 侍奉部的日常委托', title: '活动室的红茶与沉默', order: 1, text: oregairuCorpus.textsData.o_001.text }],
+      outlines: [],
+      took_ms: 2,
+      turns: 2,
+    };
+  };
+  try {
+    const libRes = await globalThis.LoreCodexAPI.askLibrarian({
+      queries: ['侍奉部日常喝MAX咖啡', '京都修学旅行伏笔细节'],
+      purpose: 'outline',
+      currentOrder: 1,
+    });
+    assert.strictEqual(libRes.ok, true);
+    assert.strictEqual(libRes.results.length, 2, 'askLibrarian executes all targeted queries');
+    assert(libRes.engineUsed.includes('司书模型检索'), 'askLibrarian reports LoreCodex retrieval model engine');
+    assert.strictEqual(libRes.results[0].scenes[0].isFuture, false);
+    assert.strictEqual(libRes.results[1].scenes[0].isFuture, true);
+    assert(libRes.results[1].scenes[0].text.includes('绝密未来正文_ORDER_2') && libRes.results[1].scenes[0].timelineTag.includes('后续原著章节原文'),
+      'askLibrarian returns full verbatim future text tagged with timeline status');
+    assert(libRes.formattedEvidenceText.includes('司书导读：京都夜谈') && libRes.formattedEvidenceText.includes('原作者写作风格与事件规模参考'));
+  } finally {
+    lc.searchResult = prevSr;
+  }
+
+  // Restore lookaheadSteps=2 and verify prepareOraclePlanning works with ZERO LoreCodex LLM configured
+  globalThis.LoreCodexAPI.setBindingState({ lookaheadSteps: 2 });
   const planPacket = await globalThis.LoreCodexAPI.prepareOraclePlanning({
     mode: 'outline',
-    userText: '侍奉部放学后喝红茶与社团委托',
+    userText: '侍奉部放学后喝红茶与MAX咖啡',
     lookaheadSteps: 2,
   });
   assert.strictEqual(planPacket.schemaVersion, 1);
   assert.strictEqual(planPacket.enabled, true);
   assert.strictEqual(planPacket.temporalGate?.currentMaxOrder, 1);
   assert.strictEqual(planPacket.authorStyle?.stylePlotCoupling?.couplingMode, 'micro_subtext_interiority');
-  assert(typeof planPacket.unlockedContextText === 'string');
-  assert(planPacket.orchestrationBlockText.includes('<lorecodex_oracle_orchestration') && !planPacket.orchestrationBlockText.includes('绝密未来正文_ORDER_'));
+  assert(planPacket.bookOverviewText.includes('我的青春恋爱喜剧果然有问题'), 'prepareOraclePlanning must include non-empty bookOverviewText with 0 LLM');
+  assert(planPacket.matchedScenesText.includes('o_001'), 'prepareOraclePlanning must include fast local matchedScenesText with 0 LLM');
+  assert(typeof planPacket.unlockedContextText === 'string' && planPacket.unlockedContextText.length > 0);
+  assert(planPacket.orchestrationBlockText.includes('<lorecodex_oracle_orchestration'));
   assert.strictEqual(globalThis.LoreCodexAPI.getOracleProviderBlock(), planPacket.orchestrationBlockText);
   const providerEntry = (globalThis.__ST_CONTEXT_PROVIDERS__ || []).find((p) => p.id === 'lorecodex_oracle_provider');
   assert(providerEntry && providerEntry.getContext() === planPacket.orchestrationBlockText, '__ST_CONTEXT_PROVIDERS__ must expose lorecodex_oracle_provider');

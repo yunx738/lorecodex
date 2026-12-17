@@ -1,5 +1,5 @@
 import { wikiStorageKey, canonStorageKey, canonPage, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles } from './engine/role_wiki.js';
-import { createStoryOracleBridge, normalizeLookaheadSteps } from './oracle_bridge.js';
+import { createStoryOracleBridge, executeLocalBookTool, formatTimelineTag, normalizeLookaheadSteps } from './oracle_bridge.js';
 
 const stRootUrl = new URL(
     import.meta.url.includes('/scripts/extensions/')
@@ -123,6 +123,8 @@ const corporaMap = new Map();
 let localPacksCache = [];
 const localPacksMap = new Map();
 const localAgentsCache = new Map();
+const localFullPacksCache = new Map();
+let corporaLoadInflight = null;
 let serverDefaultCorpus = '';
 let lastHealthInfo = null;
 let lastLocalStorageError = '';
@@ -759,6 +761,7 @@ async function refreshLocalPacks() {
     localPacksCache = [];
     localPacksMap.clear();
     localAgentsCache.clear();
+    localFullPacksCache.clear();
     lastLocalStorageError = '';
     const storageMode = normalizeStorageMode(extension_settings[MODULE_NAME]?.storageMode);
     const demoSeededKey = storageMode === 'st-files' ? 'demo_seeded:st-files' : 'demo_seeded';
@@ -894,6 +897,9 @@ async function fetchCorporaAndHealth(cfg) {
             corporaMap.set(p.id, {
                 id: p.id,
                 name: `${p.config?.name || p.id}`,
+                description: String(p.config?.description || p.config?.world_premise || '').trim(),
+                orderLabel: String(p.config?.spoiler_gate?.order_label || '章节进度').trim(),
+                defaultMaxOrder: normalizeMaxOrder(p.config?.spoiler_gate?.default_max_order),
                 stats: st,
                 prompt_framing: p.config?.prompt_framing,
                 author_style: p.config?.author_style,
@@ -2364,21 +2370,418 @@ function updateOrchestrationSnapshotFromSearchData({ cfg, ctx, chatId, corpusId,
     return lastOrchestrationSnapshot;
 }
 
+async function ensureCorporaLoaded(cfg = getSettings(), { force = false } = {}) {
+    if (!force && (corporaMap.size > 0 || localPacksCache.length > 0)) return true;
+    if (corporaLoadInflight) return await corporaLoadInflight;
+    corporaLoadInflight = fetchCorporaAndHealth(cfg)
+        .then(() => true)
+        .catch(() => false)
+        .finally(() => { corporaLoadInflight = null; });
+    return await corporaLoadInflight;
+}
+
+async function loadFullPackForBookTools(cfg, targetCorpusId = '') {
+    await ensureCorporaLoaded(cfg);
+    const cid = String(targetCorpusId || wikiCorpus(cfg) || '').trim();
+    if (!cid) return null;
+    if (localFullPacksCache.has(cid)) return localFullPacksCache.get(cid);
+    if (localPacksMap.has(cid)) {
+        const metaPack = localPacksMap.get(cid);
+        const full = await idbGetCorpus(cid).catch(() => null);
+        const resolved = full || metaPack;
+        if (resolved) {
+            localFullPacksCache.set(cid, resolved);
+            return resolved;
+        }
+    }
+    if (!cfg.localMode) {
+        const server = getServerBase(cfg);
+        try {
+            const [idxRes, cfgRes] = await Promise.all([
+                fetch(`${server}/corpora/${encodeURIComponent(cid)}/index`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+                fetch(`${server}/corpora/${encodeURIComponent(cid)}/config`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+            ]);
+            if (idxRes) {
+                const remotePack = { id: cid, config: cfgRes || corporaMap.get(cid) || { name: cid }, indexData: idxRes, textsData: {} };
+                localFullPacksCache.set(cid, remotePack);
+                return remotePack;
+            }
+        } catch (_) {}
+    }
+    return null;
+}
+
+async function listCorporaForApi({ force = false } = {}) {
+    const cfg = getSettings();
+    await ensureCorporaLoaded(cfg, { force });
+    const out = [];
+    for (const [id, meta] of corporaMap.entries()) {
+        const localPack = localPacksMap.get(id);
+        const arcs = localPack?.indexData?.arcs || [];
+        const stats = meta.stats || {};
+        out.push({
+            id,
+            name: String(meta.name || id),
+            description: String(meta.description || localPack?.config?.description || localPack?.config?.world_premise || '').trim().slice(0, 200),
+            arcCount: Number(stats.arcs) || arcs.length || 0,
+            sceneCount: Number(stats.scenes) || 0,
+            orderLabel: String(meta.orderLabel || localPack?.config?.spoiler_gate?.order_label || '章节进度').trim(),
+            defaultMaxOrder: meta.defaultMaxOrder ?? normalizeMaxOrder(localPack?.config?.spoiler_gate?.default_max_order),
+            maxOrderAvailable: Number(stats.max_order) || null,
+            isLocal: Boolean(meta.isLocal || localPacksMap.has(id)),
+        });
+    }
+    return out;
+}
+
+function resolveActiveCorpusIdForApi(cfg, ctx, requestedCorpusId = '') {
+    const req = String(requestedCorpusId || '').trim();
+    if (req) return req;
+    const charKey = String(ctx?.name2 || '').trim();
+    const boundCid = charKey ? String(cfg.charBindings?.[charKey]?.corpus || '').trim() : '';
+    if (boundCid) return boundCid;
+    return String(cfg.corpus || localPacksCache[0]?.id || serverDefaultCorpus || '').trim();
+}
+
+function getBindingStateForApi() {
+    const cfg = getSettings();
+    const ctx = getContext();
+    const activeCorpusId = resolveActiveCorpusIdForApi(cfg, ctx);
+    const meta = activeCorpusId ? (corporaMap.get(activeCorpusId) || localPacksMap.get(activeCorpusId)?.config || null) : null;
+    const configuredMax = normalizeMaxOrder(cfg.maxOrder);
+    const defaultMax = normalizeMaxOrder(meta?.defaultMaxOrder ?? meta?.spoiler_gate?.default_max_order);
+    const effectiveMaxOrder = configuredMax === 0
+        ? null
+        : (configuredMax !== null ? configuredMax : (defaultMax > 0 ? defaultMax : null));
+    const charKey = String(ctx?.name2 || '').trim();
+    return {
+        enabled: Boolean(cfg.enabled),
+        localMode: isUsingLocalEngine(cfg),
+        activeCorpusId,
+        activeCorpusName: String(meta?.name || activeCorpusId || ''),
+        maxOrder: configuredMax,
+        effectiveMaxOrder,
+        lookaheadSteps: normalizeLookaheadSteps(cfg.lookaheadSteps, 2),
+        pov: String(cfg.pov || '').trim(),
+        characterName: charKey,
+        charBound: Boolean(charKey && cfg.charBindings?.[charKey]?.corpus === activeCorpusId && activeCorpusId),
+    };
+}
+
+function setBindingStateForApi({ corpusId, maxOrder, lookaheadSteps, pov, bindToCurrentChar } = {}) {
+    const cfg = getSettings();
+    const ctx = getContext();
+    if (corpusId !== undefined) {
+        cfg.corpus = String(corpusId || '').trim();
+    }
+    if (maxOrder !== undefined) {
+        cfg.maxOrder = maxOrder === '' || maxOrder === null ? null : normalizeMaxOrder(maxOrder);
+    }
+    if (lookaheadSteps !== undefined) {
+        cfg.lookaheadSteps = normalizeLookaheadSteps(lookaheadSteps, 2);
+    }
+    if (pov !== undefined) {
+        cfg.pov = String(pov || '').trim();
+    }
+    const charKey = String(ctx?.name2 || '').trim();
+    if (bindToCurrentChar === true && charKey && cfg.corpus) {
+        cfg.charBindings[charKey] = {
+            corpus: cfg.corpus,
+            maxOrder: normalizeMaxOrder(cfg.maxOrder),
+            pov: cfg.pov || '',
+        };
+    } else if (bindToCurrentChar === false && charKey && cfg.charBindings?.[charKey]) {
+        delete cfg.charBindings[charKey];
+    }
+    lastOrchestrationSnapshot = null;
+    lastRetrievalCache = null;
+    saveSettingsDebounced();
+    try {
+        $('#lorecodex_corpus').val(cfg.corpus || '');
+        $('#lorecodex_lookahead_steps').val(normalizeLookaheadSteps(cfg.lookaheadSteps, 2));
+    } catch (_) {}
+    return getBindingStateForApi();
+}
+
+async function executeBookToolForApi(toolName, args = {}, {
+    corpusId = '',
+    maxOrder = undefined,
+    lookaheadSteps = undefined,
+    ctx: overrideCtx = null,
+} = {}) {
+    const cfg = getSettings();
+    const ctx = overrideCtx || getContext();
+    const pack = await loadFullPackForBookTools(cfg, corpusId);
+    if (!pack) {
+        return { ok: false, tool: String(toolName || ''), error: '当前尚未导入或选择原著书库，请先在 LoreCodex 导入书库。' };
+    }
+    const resolvedMaxOrder = maxOrder !== undefined ? normalizeMaxOrder(maxOrder) : normalizeMaxOrder(cfg.maxOrder);
+    const resolvedLookahead = normalizeLookaheadSteps(lookaheadSteps ?? cfg.lookaheadSteps, 2);
+    const msgs = filterEffectiveMessages(ctx?.chat || []);
+    const wikiState = await loadTurnWikiState(cfg, ctx, msgs, String(ctx?.chatId || ''), true).catch(() => ({ wiki: null }));
+    const authorStyleOverride = await idbGetMeta(`style_profile:${pack.id}`, null).catch(() => null);
+    const fateDirectorArc = oracleBridge.readFateDirectorActiveArc(ctx);
+
+    const res = executeLocalBookTool(toolName, args, {
+        pack,
+        maxOrder: resolvedMaxOrder,
+        lookaheadSteps: resolvedLookahead,
+        wiki: wikiState.wiki,
+        fateDirectorArc,
+        authorStyleOverride,
+    });
+
+    // If remote-only corpus (no local textsData) and reading a specific scene, fetch full verbatim prose from server
+    if (
+        String(toolName || '').toLowerCase() === 'lore_read_scene'
+        && res?.ok && !res.prose && !cfg.localMode && !localPacksMap.has(pack.id)
+    ) {
+        const nid = String(args?.node_id ?? args?.nodeId ?? '').trim();
+        const params = new URLSearchParams({ corpus: pack.id, id: nid, maxOrder: '0' });
+        const r = await fetch(`${getServerBase(cfg)}/tree-scene?${params}`).catch(() => null);
+        if (r?.ok) {
+            const sc = await r.json().catch(() => null);
+            if (sc?.text) {
+                res.prose = sc.text;
+                res.text = `【${sc.arc_title || ''} · ${sc.title || nid} (${nid})】\n${res.timelineTag || ''}\n${sc.text}`;
+            }
+        }
+    }
+    return res;
+}
+
+async function askLibrarianForApi({
+    queries = [],
+    purpose = 'outline',
+    corpusId: requestedCorpusId = '',
+    currentOrder: requestedCurrentOrder = undefined,
+    recentChatOverride = null,
+    onProgress = null,
+    signal = null,
+    ctx: overrideCtx = null,
+} = {}) {
+    const cfg = getSettings();
+    const ctx = overrideCtx || getContext();
+    await ensureCorporaLoaded(cfg);
+    const corpusId = resolveActiveCorpusIdForApi(cfg, ctx, requestedCorpusId);
+    if (!corpusId) {
+        return {
+            ok: false,
+            error: '当前尚未选择或导入原著书库，请先在 LoreCodex 导入或选择书库。',
+            corpusId: '',
+            corpusName: '',
+            engineUsed: 'none',
+            results: [],
+            formattedEvidenceText: '',
+            authorStyle: null,
+        };
+    }
+
+    const rawList = Array.isArray(queries) ? queries : [queries];
+    const queryList = [...new Set(rawList.map((q) => String(q || '').trim()).filter(Boolean))].slice(0, 4);
+    if (!queryList.length) {
+        queryList.push(String(purpose || ctx?.name2 || '当前阶段原著剧情与人物信息').trim());
+    }
+
+    const corpusMeta = corporaMap.get(corpusId) || null;
+    const pack = await loadFullPackForBookTools(cfg, corpusId);
+    const orderLabel = String(corpusMeta?.orderLabel || pack?.config?.spoiler_gate?.order_label || '章节进度').trim();
+    const currentOrder = (requestedCurrentOrder !== undefined && requestedCurrentOrder !== '' && requestedCurrentOrder !== null)
+        ? normalizeMaxOrder(requestedCurrentOrder)
+        : normalizeMaxOrder(cfg.maxOrder);
+    const effectiveCurrentOrder = currentOrder === 0 ? null : currentOrder;
+
+    const msgs = filterEffectiveMessages(ctx?.chat || []);
+    const recentChat = Array.isArray(recentChatOverride)
+        ? recentChatOverride
+        : collectRecentChat(msgs, cfg.recentTurns, cfg.stripTags);
+    const wikiState = await loadTurnWikiState(cfg, ctx, msgs, String(ctx?.chatId || ''), true)
+        .catch(() => ({ wikiKey: '', wiki: null, memory: null, archive: null }));
+    const authorStyleOverride = await idbGetMeta(`style_profile:${corpusId}`, null).catch(() => null);
+    const apiConfig = buildApiConfig(cfg);
+
+    const runSingleQuery = async (q, idx) => {
+        onProgress?.({ stage: 'librarian_query', index: idx, total: queryList.length, query: q, summary: `司书检索中（${idx + 1}/${queryList.length}）：${q.slice(0, 40)}` });
+        let data = null;
+        try {
+            data = await executeTreeSearchRequest(cfg, {
+                corpus: corpusId,
+                query: q,
+                recentChat,
+                sceneAnchor: {
+                    charName: ctx?.name2 || '',
+                    userName: ctx?.name1 || '旅人',
+                    pov: '',
+                },
+                maxScenes: Math.min(5, Math.max(3, normalizeMaxScenes(cfg.maxScenes) || 4)),
+                maxTurns: Math.min(5, normalizeMaxTurns(cfg.maxTurns)),
+                maxOrder: 0, // FULL UNCENSORED BOOK for off-stage Director / Author verification (#39, #41)
+                pov: '',
+                orchestrationMode: true,
+                disableMemoryWrite: true,
+                ...(wikiState.wiki ? { roleWiki: { pages: wikiState.wiki.pages, allowDraft: false, canon: wikiState.wiki.canon } } : {}),
+                apiConfig,
+            }, {
+                onProgress: (ev) => onProgress?.({ ...ev, query: q, index: idx, total: queryList.length }),
+                signal,
+            });
+        } catch (err) {
+            console.warn('[LoreCodex/askLibrarian] executeTreeSearchRequest fallback to local grep:', err?.message || err);
+        }
+
+        const annotateScene = (sc) => {
+            const ord = sc?.order !== undefined && sc?.order !== null && Number.isFinite(Number(sc.order))
+                ? Math.floor(Number(sc.order))
+                : null;
+            const isFuture = effectiveCurrentOrder !== null && ord !== null && ord > effectiveCurrentOrder;
+            return {
+                node_id: String(sc?.node_id || ''),
+                arc_id: String(sc?.arc_id || ''),
+                arc_title: String(sc?.arc_title || ''),
+                title: String(sc?.title || sc?.node_id || ''),
+                order: ord,
+                isFuture,
+                timelineTag: formatTimelineTag(ord, effectiveCurrentOrder, orderLabel),
+                text: String(sc?.text || '').trim(),
+            };
+        };
+
+        let scenes = Array.isArray(data?.scenes) ? data.scenes.map(annotateScene).filter((s) => s.text) : [];
+        const outlines = Array.isArray(data?.outlines) ? data.outlines : [];
+        let guide = String(data?.guide || '').trim();
+        let rawEngine = String(data?.engine || '').trim();
+
+        // Fallback to local full-book grep + verbatim read if retrieval returned no scenes
+        if (!scenes.length && pack) {
+            const grepRes = executeLocalBookTool('lore_grep', { query: q, limit: 3 }, {
+                pack,
+                maxOrder: effectiveCurrentOrder,
+                wiki: wikiState.wiki,
+            });
+            if (grepRes?.ok && Array.isArray(grepRes.hits) && grepRes.hits.length) {
+                for (const h of grepRes.hits.slice(0, 3)) {
+                    const rd = executeLocalBookTool('lore_read_scene', { node_id: h.node_id, maxChars: 2400 }, {
+                        pack,
+                        maxOrder: effectiveCurrentOrder,
+                    });
+                    if (rd?.ok && rd.prose) {
+                        scenes.push({
+                            node_id: rd.node_id,
+                            arc_id: rd.arc_id,
+                            arc_title: rd.arc_title,
+                            title: rd.title,
+                            order: rd.order,
+                            isFuture: rd.isFuture,
+                            timelineTag: rd.timelineTag,
+                            text: rd.prose,
+                        });
+                    }
+                }
+                if (!rawEngine) rawEngine = 'local-direct';
+            }
+        }
+
+        // Collect full canon character profiles mentioned in query or matched scenes
+        const characters = [];
+        if (wikiState.wiki?.canon?.length) {
+            const hay = `${q} ${scenes.map((s) => `${s.title} ${s.text.slice(0, 200)}`).join(' ')}`.toLowerCase();
+            for (const prof of wikiState.wiki.canon) {
+                if (!prof?.name) continue;
+                if (!hay.includes(String(prof.name).toLowerCase())) continue;
+                const fullCard = canonPage(prof, { maxOrder: null });
+                if (fullCard?.body) {
+                    characters.push({ name: prof.name, body: String(fullCard.body).trim().slice(0, 1200) });
+                }
+            }
+        }
+
+        return {
+            query: q,
+            engine: rawEngine || 'local-direct',
+            guide,
+            scenes,
+            outlines,
+            characters,
+        };
+    };
+
+    const results = await Promise.all(queryList.map((q, idx) => runSingleQuery(q, idx)));
+    const primaryEngine = results.find((r) => r.engine && r.engine !== 'local-direct')?.engine
+        || results[0]?.engine
+        || 'local-direct';
+    const engineUsed = primaryEngine === 'local-direct'
+        ? '本地检索 (local-direct)'
+        : `司书模型检索 (${primaryEngine})`;
+
+    const authorStyle = pack
+        ? deriveCorpusAuthorStyle({
+            corpusConfig: pack.config || corpusMeta || { name: corpusId },
+            indexData: pack.indexData || { arcs: [] },
+            textsData: pack.textsData || {},
+            maxOrder: effectiveCurrentOrder,
+            overrideProfile: authorStyleOverride,
+        })
+        : buildFallbackAuthorAndHorizon(cfg, ctx, corpusId, { wiki: wikiState.wiki, authorStyleOverride }).authorStyle;
+
+    const corpusName = String(corpusMeta?.name || pack?.config?.name || corpusId).trim();
+    const formattedParts = [
+        `【LoreCodex 司书全本检索结果 · 《${corpusName}》（检索方式：${engineUsed} · 当前故事进度参考：${effectiveCurrentOrder !== null ? `${orderLabel} <= ${effectiveCurrentOrder}` : '全书开放'}）】`,
+    ];
+    for (const r of results) {
+        formattedParts.push(`\n### 检索问题：${r.query}`);
+        if (r.guide) formattedParts.push(`司书导读：${r.guide}`);
+        if (r.scenes.length) {
+            for (const sc of r.scenes) {
+                const snippet = sc.text.length > 2600 ? `${sc.text.slice(0, 2600)}\n…（后文略）` : sc.text;
+                formattedParts.push(`- [${sc.node_id}] ${sc.timelineTag} ${sc.arc_title ? sc.arc_title + ' · ' : ''}${sc.title}\n${snippet}`);
+            }
+        } else {
+            formattedParts.push('- （本问题在原著中未命中直接对应原文）');
+        }
+        for (const ol of (r.outlines || []).slice(0, 2)) {
+            if (ol?.outline_text || ol?.description) {
+                formattedParts.push(`- [章节梗概] ${ol.title || ol.arc_id}：${String(ol.outline_text || ol.description).slice(0, 300)}`);
+            }
+        }
+        for (const ch of r.characters) {
+            formattedParts.push(`- [原著人物档案 · ${ch.name}] ${ch.body}`);
+        }
+    }
+    if (authorStyle?.proseDigestText) {
+        formattedParts.push(`\n### 原作者写作风格与事件规模参考\n${authorStyle.proseDigestText}`);
+    }
+
+    return {
+        ok: true,
+        corpusId,
+        corpusName,
+        engineUsed,
+        currentOrder: effectiveCurrentOrder,
+        results,
+        formattedEvidenceText: formattedParts.join('\n'),
+        authorStyle,
+    };
+}
+
 async function prepareOraclePlanning({
     mode = 'outline',
     userText = '',
+    corpusId: requestedCorpusId = '',
+    maxOrder: requestedMaxOrder = undefined,
     lookaheadSteps: requestedLookaheadSteps = null,
     arc = null,
     waypoint = null,
     ctx: overrideCtx = null,
+    onProgress = null,
     signal = null,
 } = {}) {
     const cfg = getSettings();
     const ctx = overrideCtx || getContext();
+    await ensureCorporaLoaded(cfg);
     const chatId = String(ctx?.chatId || '');
     const activePlotGuide = await oracleBridge.readActivePlotGuide(ctx).catch(() => null);
     const activePlotGuides = oracleBridge.getCachedActivePlotGuides(ctx);
-    const corpusId = String(wikiCorpus(cfg) || '').trim();
+    const corpusId = resolveActiveCorpusIdForApi(cfg, ctx, requestedCorpusId);
     const corpusMeta = corporaMap.get(corpusId) || null;
     const msgs = filterEffectiveMessages(ctx?.chat || []);
     const recentChat = collectRecentChat(msgs, cfg.recentTurns, cfg.stripTags);
@@ -2404,75 +2807,69 @@ async function prepareOraclePlanning({
         : null;
     const lookaheadSteps = normalizeLookaheadSteps(requestedLookaheadSteps ?? cfg.lookaheadSteps, 2);
     const fateDirectorArc = arc || oracleBridge.readFateDirectorActiveArc(ctx);
-    const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+    const maxOrder = requestedMaxOrder !== undefined ? normalizeMaxOrder(requestedMaxOrder) : normalizeMaxOrder(cfg.maxOrder);
 
-    let data = null;
-    if (cfg.enabled && corpusId) {
-        try {
-            data = await executeTreeSearchRequest(cfg, {
-                corpus: corpusId,
-                query: compositeQuery,
-                recentChat,
-                sceneAnchor: {
-                    charName: ctx?.name2 || '',
-                    userName: ctx?.name1 || '旅人',
-                    pov: cfg.pov || '',
-                },
-                maxScenes: Math.min(4, Math.max(2, normalizeMaxScenes(cfg.maxScenes) || 3)),
-                maxTurns: Math.min(4, normalizeMaxTurns(cfg.maxTurns)),
-                maxOrder: maxOrder === null ? undefined : maxOrder,
-                pov: cfg.pov || '',
-                orchestrationMode: true,
-                includeHorizon: true,
-                lookaheadSteps,
-                plotGuidance: collectActivePlotGuidanceString(ctx) || undefined,
-                ...(fateDirectorArc ? { fateDirectorArc } : {}),
-                ...(authorStyleOverride ? { authorStyleOverride } : {}),
-                ...(wikiState.wiki ? { roleWiki: { pages: wikiState.wiki.pages, allowDraft: false, canon: wikiState.wiki.canon } } : {}),
-                disableMemoryWrite: true,
-                apiConfig: buildApiConfig(cfg),
-            }, { signal });
-        } catch (err) {
-            console.warn('[LoreCodex] prepareOraclePlanning tree search fallback:', err?.message || err);
-        }
-    }
-
-    if (data) {
-        return updateOrchestrationSnapshotFromSearchData({
-            cfg,
-            ctx,
-            chatId,
-            corpusId: data.corpus_id || corpusId,
-            corpusName: data.corpus_name || corpusMeta?.name || corpusId,
-            data,
+    const pack = corpusId ? await loadFullPackForBookTools(cfg, corpusId) : null;
+    const overviewRes = pack
+        ? executeLocalBookTool('lore_get_overview', {}, {
+            pack,
+            maxOrder,
+            lookaheadSteps,
             wiki: wikiState.wiki,
-            effectiveMaxOrder: maxOrder,
-        });
-    }
+            fateDirectorArc,
+            authorStyleOverride,
+        })
+        : null;
 
-    const fallback = buildFallbackAuthorAndHorizon(cfg, ctx, corpusId, {
-        wiki: wikiState.wiki,
-        authorStyleOverride,
-    });
+    // Delegate actual book search to LoreCodex's Librarian (`askLibrarianForApi`) across full uncensored book
+    const librarianRes = corpusId
+        ? await askLibrarianForApi({
+            queries: [compositeQuery],
+            purpose: mode,
+            corpusId,
+            currentOrder: maxOrder,
+            recentChatOverride: recentChat,
+            onProgress,
+            signal,
+            ctx,
+        }).catch(() => null)
+        : null;
+
+    const bookOverviewText = overviewRes?.ok ? overviewRes.text : '';
+    const matchedScenesText = librarianRes?.ok && librarianRes.results?.some((r) => r.scenes.length || r.guide)
+        ? librarianRes.formattedEvidenceText
+        : '';
+
+    const fallback = overviewRes?.ok
+        ? { authorStyle: overviewRes.authorStyle, temporalGate: overviewRes.temporalGate }
+        : buildFallbackAuthorAndHorizon(cfg, ctx, corpusId, { wiki: wikiState.wiki, authorStyleOverride });
+
+    const temporalGate = fallback.temporalGate || null;
+    const authorStyle = librarianRes?.authorStyle || fallback.authorStyle || null;
     const canonCharacterDigest = buildCanonCharacterDigest(
         wikiState.wiki,
-        fallback.temporalGate?.currentMaxOrder ?? maxOrder,
+        temporalGate?.currentMaxOrder ?? maxOrder,
     );
-    const unlockedEvidenceDigest = lastInjectionSnapshot && !lastInjectionSnapshot.skip
-        ? buildUnlockedEvidenceDigest(lastInjectionSnapshot)
-        : '';
-    const unlockedContextText = [unlockedEvidenceDigest, canonCharacterDigest].filter(Boolean).join('\n\n');
+    const unlockedEvidenceDigest = matchedScenesText
+        || (lastInjectionSnapshot && !lastInjectionSnapshot.skip ? buildUnlockedEvidenceDigest(lastInjectionSnapshot) : '');
+    const unlockedContextText = [bookOverviewText, unlockedEvidenceDigest, canonCharacterDigest]
+        .filter(Boolean)
+        .join('\n\n');
+
     lastOrchestrationSnapshot = {
         schemaVersion: 1,
-        enabled: Boolean(cfg.enabled),
+        enabled: Boolean(corpusId),
         chatId,
         corpusId,
-        corpusName: String(corpusMeta?.name || localPacksMap.get(corpusId)?.config?.name || corpusId || ''),
+        corpusName: String(librarianRes?.corpusName || corpusMeta?.name || pack?.config?.name || corpusId || ''),
+        engineUsed: librarianRes?.engineUsed || '本地检索 (local-direct)',
         configuredMaxOrder: maxOrder,
-        temporalGate: fallback.temporalGate,
-        authorStyle: fallback.authorStyle,
+        temporalGate,
+        authorStyle,
         activePlotGuide,
         activePlotGuides,
+        bookOverviewText,
+        matchedScenesText,
         unlockedEvidenceDigest,
         canonCharacterDigest,
         unlockedContextText,
@@ -2559,7 +2956,7 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
     await runUnifiedTurnPipeline(chat, { type });
 };
 // 供数据库剧情推进、故事神谕（Story Oracle）及 SillyTavern-Auto-Rewrite 协同调用（纯原著检索与写作风格参考提供方）。
-globalThis.LoreCodexAPI = {
+const loreCodexApi = {
     async retrieveBeforePlot({ userMessage = '', hasExistingUserMessage = false, signal = null } = {}) {
         try {
             const cfg = getSettings();
@@ -2593,11 +2990,20 @@ globalThis.LoreCodexAPI = {
             snapshot: lastInjectionSnapshot,
         };
     },
+    listCorpora: (opts) => listCorporaForApi(opts),
+    getBindingState: () => getBindingStateForApi(),
+    setBindingState: (patch) => setBindingStateForApi(patch),
+    askLibrarian: (opts) => askLibrarianForApi(opts),
+    executeBookTool: (toolName, args, opts) => executeBookToolForApi(toolName, args, opts),
+    getBookOverview: (opts) => executeBookToolForApi('lore_get_overview', {}, opts),
     prepareOraclePlanning,
     getRewriteContext: () => buildSyncRewriteContext(),
     getOracleProviderBlock: () => oracleBridge.getCachedOracleProviderBlock(),
     refreshActivePlotGuide: (overrideCtx = null) => oracleBridge.readActivePlotGuide(overrideCtx || getContext()),
 };
+globalThis.LoreCodexAPI = loreCodexApi;
+try { if (typeof window !== 'undefined') window.LoreCodexAPI = loreCodexApi; } catch (_) {}
+try { if (typeof window !== 'undefined' && window.parent && window.parent !== window) window.parent.LoreCodexAPI = loreCodexApi; } catch (_) {}
 // 仅供离线测试（scripts/verify_st_extension.mjs）在不挂载设置面板时加载书库。
 globalThis.__loreCodexTestHooks = {
     refreshCorpora: () => fetchCorporaAndHealth(getSettings()),

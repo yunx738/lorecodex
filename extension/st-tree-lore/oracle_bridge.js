@@ -12,6 +12,10 @@
  *     packet (`buildOracleOrchestrationXml`) and expose it via `window.__ST_CONTEXT_PROVIDERS__`.
  */
 
+import { isOrderAllowed, normalizeOrder, stripMarkup } from './engine/core_utils.js';
+import { deriveCorpusAuthorStyle, extractLookaheadHorizon } from './engine/author_style.js';
+import { canonPage } from './engine/role_wiki.js';
+
 const PLOT_ENTRY_RE = /^剧情指导(?:\d+)?$/;
 const NATURAL_LANGUAGE_RULE = '大纲与正文表述使用贴合故事背景的自然语言，避免出现网络黑话、圈层术语或评论腔套话（除非角色自身设定原本就使用这类词汇）。';
 
@@ -287,7 +291,12 @@ export function buildOracleOrchestrationXml(planCtx, { fateDirectorArc = null } 
     if (tg.unlockedStageSummary) {
         unlockedLines.push(`- 当前所处时间点与原著进度：${tg.unlockedStageSummary}`);
     }
-    if (planCtx.unlockedEvidenceDigest) {
+    if (planCtx.bookOverviewText) {
+        unlockedLines.push(`- 当前书库目录概览：\n${planCtx.bookOverviewText}`);
+    }
+    if (planCtx.matchedScenesText) {
+        unlockedLines.push(`- 检索命中的已发生原著片段：\n${planCtx.matchedScenesText}`);
+    } else if (planCtx.unlockedEvidenceDigest) {
         unlockedLines.push(`- 当前已发生的原著情节与人物参考依据：\n${planCtx.unlockedEvidenceDigest}`);
     }
     if (planCtx.canonCharacterDigest) {
@@ -350,6 +359,501 @@ export function buildOracleOrchestrationXml(planCtx, { fateDirectorArc = null } 
         styleMandate,
         `</lorecodex_oracle_orchestration>`,
     ].join('\n');
+}
+
+function effectiveSceneOrder(sc, arc) {
+    const sOrd = normalizeOrder(sc?.order);
+    if (sOrd !== null) return sOrd;
+    return normalizeOrder(arc?.order);
+}
+
+function resolveEffectiveCeiling(packConfig, requestedMaxOrder) {
+    if (requestedMaxOrder === 0) return null; // explicit open
+    const explicit = normalizeOrder(requestedMaxOrder);
+    if (explicit !== null) return explicit;
+    const defOrd = normalizeOrder(packConfig?.spoiler_gate?.default_max_order);
+    if (packConfig?.spoiler_gate?.enabled && defOrd !== null && defOrd > 0) return defOrd;
+    return null;
+}
+
+function buildAliasLookup(aliases) {
+    const groups = [];
+    if (Array.isArray(aliases)) {
+        for (const g of aliases) {
+            if (Array.isArray(g) && g.length) groups.push(g.map((x) => String(x || '').trim()).filter(Boolean));
+        }
+    } else if (aliases && typeof aliases === 'object') {
+        for (const [k, v] of Object.entries(aliases)) {
+            const list = [String(k || '').trim(), ...(Array.isArray(v) ? v : [v]).map((x) => String(x || '').trim())].filter(Boolean);
+            if (list.length) groups.push([...new Set(list)]);
+        }
+    }
+    return (term) => {
+        const t = String(term || '').trim();
+        if (!t) return [];
+        const low = t.toLowerCase();
+        const found = new Set([t]);
+        for (const g of groups) {
+            if (g.some((x) => x.toLowerCase() === low)) {
+                for (const x of g) found.add(x);
+            }
+        }
+        return [...found];
+    };
+}
+
+function extractGrepTokens(query, expandAliases, knownTerms = []) {
+    const raw = String(query || '').trim();
+    if (!raw) return [];
+    const rawLow = raw.toLowerCase();
+    const out = new Set();
+    if (raw.length >= 2 && raw.length <= 24) out.add(raw);
+    for (const term of knownTerms) {
+        const t = String(term || '').trim();
+        if (t.length >= 2 && rawLow.includes(t.toLowerCase())) {
+            out.add(t);
+            for (const a of expandAliases(t)) {
+                if (a.length >= 2) out.add(a);
+            }
+        }
+    }
+    const pieces = raw
+        .split(/[\s,，、。！？!?；;：:（）()「」『』""''【】\[\]·—\-/\\|的了与和在把对去给]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 2);
+    for (const p of pieces.slice(0, 14)) {
+        out.add(p);
+        for (const a of expandAliases(p)) {
+            if (a.length >= 2) out.add(a);
+        }
+        // For long unspaced CJK phrases, add 2-char/3-char sub-tokens + ASCII runs so natural sentences match reliably
+        const asciiRuns = p.match(/[a-zA-Z0-9_+-]{2,}/g) || [];
+        for (const run of asciiRuns) out.add(run);
+        if (p.length >= 5) {
+            for (let i = 0; i <= Math.min(p.length - 2, 16); i += 2) {
+                const seg = p.slice(i, i + 2);
+                if (seg.length === 2) out.add(seg);
+            }
+        }
+    }
+    if (!out.size && raw.length >= 1) out.add(raw);
+    return [...out].slice(0, 28);
+}
+
+export function formatTimelineTag(ord, M, orderLabel = '章节进度') {
+    const stagePrefix = ord !== null && ord !== undefined ? `${orderLabel} ${ord} · ` : '';
+    if (M !== null && ord !== null && ord > M) {
+        return `[${stagePrefix}后续原著章节原文（完整开放供核对伏笔细节、人物底牌与因果衔接，确保中间过渡绝不与后续原文冲突；仅注意不要把该章事件提前搬到当前章上演，也不要让剧中角色提前知晓未发生的事）]`;
+    }
+    return `[${stagePrefix}当前及过往已发生情节]`;
+}
+
+/**
+ * Execute one of the 5 zero-LLM local book-reading tools (`<5ms`, 0 LoreCodex LLM calls):
+ *  - `lore_get_overview` (alias `getBookOverview`)
+ *  - `lore_get_arc_scenes`
+ *  - `lore_grep`
+ *  - `lore_read_scene`
+ *  - `lore_get_character`
+ *
+ * Story Oracle is the off-stage Director / Author: ALL chapters (past, current, and future) are 100% open
+ * for full-book search and verbatim reading so foreshadowing, props, and character motives never conflict
+ * with later original text. Every returned item is clearly tagged with its timeline status relative to `M`.
+ */
+export function executeLocalBookTool(toolName, args = {}, {
+    pack = null,
+    maxOrder = null,
+    lookaheadSteps = 2,
+    wiki = null,
+    fateDirectorArc = null,
+    authorStyleOverride = null,
+} = {}) {
+    if (!pack || typeof pack !== 'object') {
+        return { ok: false, error: '当前未加载可用的原著书库，请先选择或导入书库。' };
+    }
+    const name = String(toolName || '').trim().toLowerCase();
+    const cfg = pack.config || {};
+    const indexData = pack.indexData || { arcs: [] };
+    const textsData = pack.textsData || {};
+    const arcs = Array.isArray(indexData.arcs) ? indexData.arcs : [];
+    const M = resolveEffectiveCeiling(cfg, maxOrder);
+    const delta = normalizeLookaheadSteps(lookaheadSteps, 2);
+    const orderLabel = String(cfg?.spoiler_gate?.order_label || '章节进度').trim() || '章节进度';
+    const expandAliases = buildAliasLookup(cfg.aliases);
+    const corpusId = String(pack.id || cfg.id || '').trim();
+    const corpusName = String(cfg.name || corpusId || '当前作品').trim();
+
+    // 1) lore_get_overview / getBookOverview
+    if (name === 'lore_get_overview' || name === 'getbookoverview') {
+        const temporalGate = extractLookaheadHorizon({
+            corpusConfig: cfg,
+            indexData,
+            maxOrder: M,
+            lookaheadSteps: delta,
+            canonProfiles: Array.isArray(wiki?.canon) ? wiki.canon : [],
+            fateDirectorArc,
+        });
+        const authorStyle = deriveCorpusAuthorStyle({
+            corpusConfig: cfg,
+            indexData,
+            textsData,
+            maxOrder: M,
+            overrideProfile: authorStyleOverride,
+        });
+
+        const unlockedArcs = [];
+        const upcomingArcs = [];
+        const characterCounts = new Map();
+
+        for (const arc of arcs) {
+            if (!arc) continue;
+            const arcOrd = normalizeOrder(arc.order);
+            const scenes = Array.isArray(arc.scenes) ? arc.scenes : [];
+            for (const c of [...(arc.characters || []), ...scenes.flatMap((s) => s.characters || [])]) {
+                const cn = String(c || '').trim();
+                if (cn) characterCounts.set(cn, (characterCounts.get(cn) || 0) + 1);
+            }
+            const isFutureArc = M !== null && arcOrd !== null && arcOrd > M;
+            const entry = {
+                arc_id: String(arc.arc_id || ''),
+                order: arcOrd,
+                series: String(arc.series || ''),
+                title: String(arc.title || arc.arc_id || ''),
+                description: String(arc.description || scenes[0]?.summary || '').trim().slice(0, 140),
+                sceneCount: scenes.length,
+                isFuture: isFutureArc,
+                timelineTag: formatTimelineTag(arcOrd, M, orderLabel),
+            };
+            if (isFutureArc) upcomingArcs.push(entry);
+            else unlockedArcs.push(entry);
+        }
+
+        const characters = [...characterCounts.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 28)
+            .map(([n]) => n);
+
+        const lines = [
+            `《${corpusName}》原著书库全本目录概览（当前故事所处进度：${M !== null ? `${orderLabel} <= ${M}` : '全书开放'}；所有章节均可直接搜索并阅读完整原文，便于核对伏笔与人物底牌）`,
+        ];
+        if (cfg.world_premise || cfg.description) {
+            lines.push(`世界观简介：${String(cfg.world_premise || cfg.description).trim().slice(0, 260)}`);
+        }
+        if (characters.length) {
+            lines.push(`全书主要人物：${characters.slice(0, 18).join('、')}`);
+        }
+        if (unlockedArcs.length) {
+            lines.push('【当前及过往已发生卷章（可用 lore_get_arc_scenes / lore_read_scene 查阅原文）】');
+            for (const a of unlockedArcs.slice(0, 25)) {
+                lines.push(`- [${a.arc_id}]${a.order !== null ? ` (${orderLabel} ${a.order})` : ''} ${a.title}（${a.sceneCount}幕）${a.description ? `：${a.description}` : ''}`);
+            }
+        }
+        if (upcomingArcs.length) {
+            lines.push('【后续原著章节（完整开放查阅原文，供核对伏笔细节、人物底牌与因果衔接；仅注意不要把后续事件提前搬到当前章上演）】');
+            for (const a of upcomingArcs.slice(0, 25)) {
+                lines.push(`- [${a.arc_id}] (${orderLabel} ${a.order}) ${a.title}（${a.sceneCount}幕）${a.description ? `：${a.description}` : ''}`);
+            }
+        }
+        if (authorStyle?.proseDigestText) {
+            lines.push(`【原作者写法特点】${authorStyle.proseDigestText}`);
+        }
+
+        return {
+            ok: true,
+            tool: 'lore_get_overview',
+            corpusId,
+            corpusName,
+            worldPremise: String(cfg.world_premise || cfg.description || '').trim(),
+            orderLabel,
+            effectiveMaxOrder: M,
+            lookaheadSteps: delta,
+            temporalGate,
+            authorStyle,
+            unlockedArcs,
+            upcomingArcs,
+            upcomingLockedArcs: upcomingArcs,
+            futureInvariants: temporalGate.futureInvariants,
+            characters,
+            text: lines.join('\n'),
+        };
+    }
+
+    // 2) lore_get_arc_scenes
+    if (name === 'lore_get_arc_scenes') {
+        const target = String(args?.arc_id ?? args?.arcId ?? args?.title ?? '').trim();
+        if (!target) return { ok: false, tool: 'lore_get_arc_scenes', error: '请提供要查看的章节编号 arc_id 或章节名。' };
+        const low = target.toLowerCase();
+        const arc = arcs.find((a) => String(a?.arc_id || '').toLowerCase() === low)
+            || arcs.find((a) => String(a?.title || '').toLowerCase().includes(low));
+        if (!arc) {
+            return { ok: false, tool: 'lore_get_arc_scenes', error: `未找到编号或标题匹配「${target}」的章节。` };
+        }
+        const scenesOut = [];
+        for (const sc of Array.isArray(arc.scenes) ? arc.scenes : []) {
+            const ord = effectiveSceneOrder(sc, arc);
+            const isFuture = M !== null && ord !== null && ord > M;
+            const timelineTag = formatTimelineTag(ord, M, orderLabel);
+            scenesOut.push({
+                node_id: String(sc.node_id || ''),
+                order: ord,
+                title: String(sc.title || sc.node_id || ''),
+                summary: String(sc.summary || '').trim(),
+                characters: Array.isArray(sc.characters) ? sc.characters : [],
+                unlocked: !isFuture,
+                isFuture,
+                timelineTag,
+            });
+        }
+        const text = [
+            `章节 [${arc.arc_id}] 《${arc.title || arc.arc_id}》共 ${scenesOut.length} 幕（所有场景均可用 lore_read_scene 阅读完整原文）：`,
+            ...scenesOut.map((s) => `- [${s.node_id}] ${s.timelineTag} ${s.title}${s.summary ? `：${s.summary}` : ''}`),
+        ].join('\n');
+        return {
+            ok: true,
+            tool: 'lore_get_arc_scenes',
+            arc_id: String(arc.arc_id || ''),
+            title: String(arc.title || ''),
+            scenes: scenesOut,
+            text,
+        };
+    }
+
+    // 3) lore_grep — searches ALL chapters (past, current, and future) verbatim textsData + indexData
+    if (name === 'lore_grep') {
+        const query = String(args?.query || '').trim();
+        const limit = Math.min(20, Math.max(1, Math.floor(Number(args?.limit) || 8)));
+        if (!query) return { ok: false, tool: 'lore_grep', error: '请提供搜索关键词 query。' };
+        const tokens = extractGrepTokens(query, expandAliases);
+        const lowTokens = tokens.map((t) => t.toLowerCase());
+        const hits = [];
+
+        for (const arc of arcs) {
+            if (!arc) continue;
+            for (const sc of Array.isArray(arc.scenes) ? arc.scenes : []) {
+                const ord = effectiveSceneOrder(sc, arc);
+                const isFuture = M !== null && ord !== null && ord > M;
+                const timelineTag = formatTimelineTag(ord, M, orderLabel);
+
+                const metaHay = [
+                    arc.title,
+                    arc.description,
+                    sc.title,
+                    sc.summary,
+                    ...(Array.isArray(sc.characters) ? sc.characters : []),
+                    ...(Array.isArray(arc.characters) ? arc.characters : []),
+                    ...(Array.isArray(arc.key_items) ? arc.key_items : []),
+                ].filter(Boolean).join(' ');
+                const metaLow = metaHay.toLowerCase();
+
+                let score = 0;
+                const matched = [];
+                for (let i = 0; i < lowTokens.length; i++) {
+                    if (metaLow.includes(lowTokens[i])) {
+                        score += 2;
+                        matched.push(tokens[i]);
+                    }
+                }
+
+                const rawEntry = textsData[sc.node_id];
+                const cleanBody = stripMarkup(typeof rawEntry === 'string' ? rawEntry : String(rawEntry?.text || '')).trim();
+                const bodyLow = cleanBody.toLowerCase();
+                let firstPos = -1;
+                for (let i = 0; i < lowTokens.length; i++) {
+                    const pos = bodyLow.indexOf(lowTokens[i]);
+                    if (pos >= 0) {
+                        score += 3;
+                        if (!matched.includes(tokens[i])) matched.push(tokens[i]);
+                        if (firstPos < 0 || pos < firstPos) firstPos = pos;
+                    }
+                }
+
+                let excerpt = '';
+                if (score > 0) {
+                    if (cleanBody) {
+                        const start = firstPos >= 0 ? Math.max(0, firstPos - 80) : 0;
+                        const slice = cleanBody.slice(start, start + 260).replace(/\s+/g, ' ').trim();
+                        excerpt = `${start > 0 ? '…' : ''}${slice}${start + 260 < cleanBody.length ? '…' : ''}`;
+                    } else {
+                        excerpt = String(sc.summary || arc.description || '').trim().slice(0, 180);
+                    }
+                    hits.push({
+                        node_id: String(sc.node_id || ''),
+                        arc_id: String(arc.arc_id || ''),
+                        arc_title: String(arc.title || ''),
+                        title: String(sc.title || ''),
+                        order: ord,
+                        unlocked: !isFuture,
+                        isFuture,
+                        timelineTag,
+                        score,
+                        matchedTokens: matched.slice(0, 6),
+                        excerpt,
+                    });
+                }
+            }
+        }
+
+        hits.sort((a, b) => (b.score - a.score) || (Number(a.isFuture) - Number(b.isFuture)));
+        const top = hits.slice(0, limit);
+        const text = top.length
+            ? [
+                `在《${corpusName}》全本中搜索「${query}」命中 ${top.length} 条：`,
+                ...top.map((h) => `- [${h.node_id}] ${h.timelineTag} ${h.arc_title} · ${h.title}：${h.excerpt}`),
+            ].join('\n')
+            : `在《${corpusName}》中未找到与「${query}」直接匹配的片段。`;
+        return { ok: true, tool: 'lore_grep', query, hits: top, text };
+    }
+
+    // 4) lore_read_scene — ALWAYS returns full verbatim original prose for ANY chapter, with timelineTag
+    if (name === 'lore_read_scene') {
+        const nid = String(args?.node_id ?? args?.nodeId ?? '').trim();
+        if (!nid) return { ok: false, tool: 'lore_read_scene', error: '请提供要阅读的场景编号 node_id。' };
+        let foundArc = null;
+        let foundScene = null;
+        for (const arc of arcs) {
+            const sc = (arc?.scenes || []).find((s) => String(s?.node_id || '') === nid);
+            if (sc) {
+                foundArc = arc;
+                foundScene = sc;
+                break;
+            }
+        }
+        if (!foundScene) {
+            return { ok: false, tool: 'lore_read_scene', error: `未找到编号为「${nid}」的场景。` };
+        }
+        const ord = effectiveSceneOrder(foundScene, foundArc);
+        const isFuture = M !== null && ord !== null && ord > M;
+        const timelineTag = formatTimelineTag(ord, M, orderLabel);
+        const rawEntry = textsData[nid];
+        const cleanBody = stripMarkup(typeof rawEntry === 'string' ? rawEntry : String(rawEntry?.text || '')).trim();
+        const maxChars = Math.min(12000, Math.max(800, Math.floor(Number(args?.maxChars) || 6000)));
+        const body = cleanBody.length > maxChars ? `${cleanBody.slice(0, maxChars)}\n…（后文略）` : cleanBody;
+        return {
+            ok: true,
+            tool: 'lore_read_scene',
+            blocked: false,
+            isFuture,
+            timelineTag,
+            node_id: nid,
+            arc_id: String(foundArc?.arc_id || ''),
+            arc_title: String(foundArc?.title || ''),
+            title: String(foundScene.title || nid),
+            order: ord,
+            characters: Array.isArray(foundScene.characters) ? foundScene.characters : [],
+            text: `【${foundArc?.title || ''} · ${foundScene.title || nid} (${nid})】\n${timelineTag}\n${body}`,
+            prose: body,
+        };
+    }
+
+    // 5) lore_get_character — full appearances & full canon profiles across all chapters, clearly tagged by timeline
+    if (name === 'lore_get_character') {
+        const charName = String(args?.name ?? args?.character ?? '').trim();
+        if (!charName) return { ok: false, tool: 'lore_get_character', error: '请提供人物名称 name。' };
+        const aliases = expandAliases(charName);
+        const lowAliases = aliases.map((a) => a.toLowerCase());
+        const matchesName = (str) => {
+            const low = String(str || '').trim().toLowerCase();
+            return low && lowAliases.some((a) => low === a || low.includes(a) || a.includes(low));
+        };
+
+        const unlockedAppearances = [];
+        const futureAppearances = [];
+        for (const arc of arcs) {
+            if (!arc) continue;
+            for (const sc of Array.isArray(arc.scenes) ? arc.scenes : []) {
+                const cast = [...(sc.characters || []), ...(arc.characters || [])];
+                const inCast = cast.some(matchesName);
+                const inText = !inCast && matchesName(`${sc.title || ''} ${sc.summary || ''}`);
+                if (!inCast && !inText) continue;
+                const ord = effectiveSceneOrder(sc, arc);
+                const isFuture = M !== null && ord !== null && ord > M;
+                const item = {
+                    node_id: String(sc.node_id || ''),
+                    arc_title: String(arc.title || ''),
+                    title: String(sc.title || ''),
+                    order: ord,
+                    isFuture,
+                    timelineTag: formatTimelineTag(ord, M, orderLabel),
+                    summary: String(sc.summary || '').trim().slice(0, 140),
+                };
+                if (isFuture) futureAppearances.push(item);
+                else unlockedAppearances.push(item);
+            }
+        }
+
+        const canonProfiles = [];
+        const hiddenFutureNotes = [];
+        for (const prof of Array.isArray(wiki?.canon) ? wiki.canon : []) {
+            if (!matchesName(prof?.name)) continue;
+            // Full profile open for Director verification; annotate future facts clearly!
+            const fullPage = canonPage(prof, { maxOrder: null });
+            if (fullPage?.body) {
+                canonProfiles.push({ name: prof.name, body: String(fullPage.body).trim() });
+            }
+            if (M !== null && Array.isArray(prof.facts)) {
+                const futureFacts = prof.facts.filter((f) => {
+                    const fOrd = normalizeOrder(f?.order);
+                    return fOrd !== null && fOrd > M;
+                });
+                if (futureFacts.length) {
+                    hiddenFutureNotes.push(`${prof.name} 在 ${orderLabel} > ${M} 仍有 ${futureFacts.length} 条后续经历（已完整开放给导演核对伏笔与人物底牌，请勿在当前章让角色提前知晓或点破）。`);
+                }
+            }
+        }
+
+        const wikiPages = [];
+        for (const pg of Array.isArray(wiki?.pages) ? wiki.pages : []) {
+            if (!matchesName(pg?.title)) continue;
+            const isFuture = M !== null && Number.isFinite(Number(pg.order)) && Number(pg.order) > M;
+            wikiPages.push({
+                title: pg.title,
+                order: pg.order ?? null,
+                isFuture,
+                body: String(pg.body || '').trim().slice(0, 1200),
+            });
+        }
+
+        if (futureAppearances.length > 0) {
+            hiddenFutureNotes.push(`${charName} 在后续原著章节中仍有 ${futureAppearances.length} 幕出场，中间剧情请保持其存活与后续往来可能。`);
+        }
+
+        const lines = [`【人物全本资料：${charName}${aliases.length > 1 ? `（别名：${aliases.join(' / ')}）` : ''}】`];
+        for (const cp of canonProfiles) lines.push(`- 原作人物完整档案（供导演核对性格底色与伏笔）：\n${cp.body.slice(0, 1500)}`);
+        for (const wp of wikiPages) lines.push(`- 角色设定页《${wp.title}》${wp.isFuture ? '（后续阶段设定，暂不提前公开）' : ''}：\n${wp.body}`);
+        if (unlockedAppearances.length) {
+            lines.push(`- 当前及过往已发生章节出场记录（共 ${unlockedAppearances.length} 幕）：`);
+            for (const ap of unlockedAppearances.slice(0, 8)) {
+                lines.push(`  · [${ap.node_id}] ${ap.timelineTag} ${ap.arc_title} · ${ap.title}${ap.summary ? `：${ap.summary}` : ''}`);
+            }
+        }
+        if (futureAppearances.length) {
+            lines.push(`- 后续原著章节出场记录（共 ${futureAppearances.length} 幕，可用 lore_read_scene 查阅原文核对伏笔）：`);
+            for (const ap of futureAppearances.slice(0, 8)) {
+                lines.push(`  · [${ap.node_id}] ${ap.timelineTag} ${ap.arc_title} · ${ap.title}${ap.summary ? `：${ap.summary}` : ''}`);
+            }
+        }
+        if (hiddenFutureNotes.length) {
+            lines.push(`- 后续剧情衔接提醒：${hiddenFutureNotes.join(' ')}`);
+        }
+
+        return {
+            ok: true,
+            tool: 'lore_get_character',
+            name: charName,
+            aliases,
+            unlockedAppearances: unlockedAppearances.slice(0, 16),
+            futureAppearances: futureAppearances.slice(0, 16),
+            canonProfiles,
+            wikiPages,
+            hiddenFutureNotes,
+            text: lines.join('\n'),
+        };
+    }
+
+    return {
+        ok: false,
+        error: `未知的书库查询工具「${toolName}」，可用工具：lore_get_overview、lore_get_arc_scenes、lore_grep、lore_read_scene、lore_get_character。`,
+    };
 }
 
 export function createStoryOracleBridge({
