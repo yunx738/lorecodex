@@ -244,6 +244,9 @@ export function normalizeCorpusConfig(raw, corpusId) {
                 String(pf.priority_rule || '').trim() ||
                 '【事实优先级】若原作片段细节与当前世界书/角色卡设定或本局对话已确认的新发展存在冲突，一律以本局当前时间线为准。',
         },
+        ...(cfg.author_style && typeof cfg.author_style === 'object' && !Array.isArray(cfg.author_style)
+            ? { author_style: { ...cfg.author_style } }
+            : {}),
     };
 }
 

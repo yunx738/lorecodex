@@ -6,6 +6,7 @@ const { pathToFileURL } = require('url');
 
 const CORE_MODULES = [
   ['coreUtils', 'core_utils.js'],
+  ['authorStyle', 'author_style.js'],
   ['llmStream', 'llm_stream.js'],
   ['librarianMemory', 'librarian_memory.js'],
   ['retrieval', 'retrieval.js'],

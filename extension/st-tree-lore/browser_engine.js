@@ -116,3 +116,9 @@ export {
     summarizeFastRecallForAgent,
     assembleUnifiedPrompt,
 } from './engine/knowledge_layer.js';
+
+export {
+    normalizeAuthorStyleConfig,
+    deriveCorpusAuthorStyle,
+    extractLookaheadHorizon,
+} from './engine/author_style.js';

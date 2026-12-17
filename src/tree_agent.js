@@ -377,8 +377,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
               fallbackSearchFn,
               allowProseGuideFallback: true,
               validateSearchPayload: (p) => {
-                const q = String(p?.query || '').trim();
-                const od = String(p?.onDemand || '').trim();
+                const q = String(p?.query || p?.plotGuidance || '').trim();
+                const od = String(p?.onDemand || '').trim() || (p?.orchestrationMode ? 'orchestration' : '');
                 const rc = Array.isArray(p?.recentChat) ? p.recentChat : [];
                 if (!q && !od && !rc.length) {
                   throw new Error('empty query and recentChat');
@@ -512,6 +512,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     grepScenes,
     getCharacterTimeline,
     async getCharacterIndex(options) { return (await getSharedCoreAgent()).getCharacterIndex(options); },
+    async getAuthorStyleProfile(options) { return (await getSharedCoreAgent()).getAuthorStyleProfile(options); },
+    async extractLookaheadHorizon(options) { return (await getSharedCoreAgent()).extractLookaheadHorizon(options); },
     crossfireSearch,
     search,
   };

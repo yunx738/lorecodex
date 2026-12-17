@@ -5,6 +5,7 @@ import { buildCharacterTimeline, buildSceneObiText, createBm25fIndex, filterArcs
 import { buildAgentTools, buildAgentSystemPrompt, buildLowCostSystemPrompt } from './prompts.js';
 import { createWikiReader, verifyCanonFacts, visibleCanonFacts, canonReady, canonAliases, canonPage, textMentionsAny, mentionOffset, reportedSpeech } from './role_wiki.js';
 import { researchStep } from './canon_research.js';
+import { deriveCorpusAuthorStyle, extractLookaheadHorizon } from './author_style.js';
 
 let browserStoragePromise = null;
 async function getBrowserStorage() {
@@ -1592,8 +1593,14 @@ export function createTreeAgentCore(pack, adapters = {}) {
         if (typeof adapters.validateSearchPayload === 'function') {
             adapters.validateSearchPayload(payload);
         }
-        const query = String(payload.query || '').trim();
-        const onDemand = String(payload.onDemand || '').trim();
+        const plotGuidance = String(payload.plotGuidance || '').trim();
+        const rawQuery = String(payload.query || '').trim();
+        const query = rawQuery || plotGuidance;
+        const augmentedQuery = (rawQuery && plotGuidance && rawQuery.length <= 36)
+            ? `${rawQuery}\n${plotGuidance}`
+            : query;
+        const onDemand = String(payload.onDemand || '').trim()
+            || (payload.orchestrationMode ? (augmentedQuery || '检索当前阶段的原著情节与人物信息') : '');
         const recentChat = Array.isArray(payload.recentChat) ? payload.recentChat : [];
         const maxOrder = resolveMaxOrder(payload.maxOrder);
         const maxTurns = Math.min(Math.max(Number(payload.maxTurns) || 8, 2), 12);
@@ -1671,7 +1678,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             emit('engine', '使用 ' + prefix + (lowCost ? ' + 低成本单轮' : ' + 多轮推理'));
             try {
                 const opts = { onProgress, signal, t0, maxOrder, maxScenes, pov, visibleArcs,
-                    wiki, canonEnabled, canon, query, onDemand, recentChat, maxTurns, maxChars };
+                    wiki, canonEnabled, canon, query: augmentedQuery, onDemand, recentChat, maxTurns, maxChars };
                 result = lowCost ? await searchLowCost(payload, apiCfg, opts)
                     : await searchAgent(payload, apiCfg, opts);
             } catch (err) {
@@ -1686,7 +1693,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             if (failure) fallback('旁路模型', failure, engine);
             emit('engine', '使用' + labels[engine] + ' · BM25F + 别名检索');
             const last = recentChat.at(-1);
-            const q = onDemand || query || cleanRecentMessageText(last?.text || last?.mes || last?.content);
+            const q = onDemand || augmentedQuery || cleanRecentMessageText(last?.text || last?.mes || last?.content);
             emit('tool', '搜索「' + q.slice(0, 60) + '」');
             const { candidates } = await runAgentCrossFireTool(q, directCfg, {
                 visibleArcs, maxOrder, limit: maxScenes, signal, onFallback: fallback,
@@ -1742,7 +1749,51 @@ export function createTreeAgentCore(pack, adapters = {}) {
         for (const sc of result.scenes || []) emit('tool', '采用原幕 · ' + (sc.title || sc.node_id));
         emit('done', `命中 ${result.scenes?.length || 0} 幕 · ${result.wiki_pages?.length || 0} 页 Wiki`);
         const notes = trace_steps.filter(s => s.stage === 'fallback').map(s => s.summary);
-        return { ...result, engine, trace_steps, ...(notes.length ? { fallback_note: notes.join('，'), trace: [...(result.trace || []), ...notes] } : {}) };
+
+        let orchestrationExtras = {};
+        if (payload.orchestrationMode || payload.includeHorizon || payload.lookaheadSteps !== undefined) {
+            const matchedOrders = (result.scenes || [])
+                .filter((s) => !String(s?.arc_key || '').startsWith('lore_') && !/设定|档案|世界书/i.test(String(s?.category || '')))
+                .map((s) => normalizeOrder(s?.order))
+                .filter((n) => n !== null);
+            const detectedFrontierOrder = matchedOrders.length ? Math.max(...matchedOrders) : null;
+            const stageSummaryParts = [
+                result.timeline_note,
+                result.guide ? String(result.guide).replace(/\s+/g, ' ').slice(0, 260) : '',
+            ].filter(Boolean);
+            const temporalGate = extractLookaheadHorizon({
+                corpusConfig,
+                indexData,
+                maxOrder,
+                detectedOrder: maxOrder === null ? detectedFrontierOrder : null,
+                lookaheadSteps: payload.lookaheadSteps,
+                unlockedStageSummary: stageSummaryParts.join(' · '),
+                canonProfiles: Array.isArray(payload.roleWiki?.canon) ? payload.roleWiki.canon : [],
+                fateDirectorArc: payload.fateDirectorArc || null,
+            });
+            const activeTones = [...new Set((result.scenes || []).flatMap((s) => Array.isArray(s?.tone_tags) ? s.tone_tags : []))];
+            const authorStyle = deriveCorpusAuthorStyle({
+                corpusConfig,
+                indexData,
+                textsData,
+                maxOrder: temporalGate.maxOrder,
+                overrideProfile: payload.authorStyleOverride || null,
+                activeToneTags: activeTones,
+            });
+            orchestrationExtras = {
+                detected_frontier_order: detectedFrontierOrder,
+                temporal_gate: temporalGate,
+                author_style: authorStyle,
+            };
+        }
+
+        return {
+            ...result,
+            ...orchestrationExtras,
+            engine,
+            trace_steps,
+            ...(notes.length ? { fallback_note: notes.join('，'), trace: [...(result.trace || []), ...notes] } : {}),
+        };
     }
 
     async function searchAgent(payload, apiCfg, { onProgress, signal, t0, maxOrder, maxScenes, pov, visibleArcs,
@@ -2714,6 +2765,24 @@ export function createTreeAgentCore(pack, adapters = {}) {
         getCharacterIndex,
         getSceneText,
         getAliases: (term) => expandAliases(term),
+        getAuthorStyleProfile: (opts = {}) => deriveCorpusAuthorStyle({
+            corpusConfig,
+            indexData,
+            textsData,
+            maxOrder: opts.maxOrder !== undefined ? resolveMaxOrder(opts.maxOrder) : resolveMaxOrder(null),
+            overrideProfile: opts.overrideProfile || null,
+            activeToneTags: opts.activeToneTags || [],
+        }),
+        extractLookaheadHorizon: (opts = {}) => extractLookaheadHorizon({
+            corpusConfig,
+            indexData,
+            maxOrder: opts.maxOrder !== undefined ? resolveMaxOrder(opts.maxOrder) : resolveMaxOrder(null),
+            detectedOrder: opts.detectedOrder ?? null,
+            lookaheadSteps: opts.lookaheadSteps ?? 2,
+            unlockedStageSummary: opts.unlockedStageSummary || '',
+            canonProfiles: opts.canonProfiles || [],
+            fateDirectorArc: opts.fateDirectorArc || null,
+        }),
         grepScenes,
         resolveMaxOrder,
         crossfireSearch,

@@ -73,6 +73,9 @@ function normalizeCorpusConfig(raw, corpusId) {
       default_user: String(ui.default_user || '旅人').trim(),
       presets: Array.isArray(ui.presets) ? ui.presets : [],
     },
+    ...(cfg.author_style && typeof cfg.author_style === 'object' && !Array.isArray(cfg.author_style)
+      ? { author_style: { ...cfg.author_style } }
+      : {}),
   };
 }
 

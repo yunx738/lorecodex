@@ -1,4 +1,5 @@
-import { wikiStorageKey, canonStorageKey, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles } from './engine/role_wiki.js';
+import { wikiStorageKey, canonStorageKey, canonPage, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles } from './engine/role_wiki.js';
+import { createStoryOracleBridge, normalizeWarmupTurns, normalizeIntervalTurns, normalizeLookaheadSteps } from './oracle_bridge.js';
 
 const stRootUrl = new URL(
     import.meta.url.includes('/scripts/extensions/')
@@ -62,6 +63,9 @@ const {
     wikiToLoreSenseEntries,
     summarizeFastRecallForAgent,
     assembleUnifiedPrompt,
+    normalizeAuthorStyleConfig,
+    deriveCorpusAuthorStyle,
+    extractLookaheadHorizon,
 } = engineMod;
 
 const MODULE_NAME = 'st_tree_lore';
@@ -111,6 +115,11 @@ const defaultSettings = {
     loreSenseMode: 'auto',
     loreSenseMaxChars: 16000,
     loreSenseMaxEntries: 0,
+    autoOutlineTakeover: false,
+    independentOutlineAudit: true,
+    autoOutlineWarmupTurns: 3,
+    autoOutlineIntervalTurns: 6,
+    lookaheadSteps: 2,
 };
 
 let corporaCache = [];
@@ -124,6 +133,8 @@ let lastLocalStorageError = '';
 let lastInjectionSnapshot = null;
 // 重生成时只忽略最后一条用户消息之后的回复，前文编辑必须使缓存失效。
 let lastRetrievalCache = null;
+let lastOrchestrationSnapshot = null;
+let syncDrawerOracleUiHook = null;
 
 const batchEditors = new WeakMap();
 
@@ -152,7 +163,7 @@ function isAutoRewriteTurn(ctx, chat) {
     return hasMarker(ctx?.chat) || hasMarker(chat);
 }
 
-function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision) {
+function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision, plotGuidance = '') {
     const effective = filterEffectiveMessages(msgs);
     let idx = -1;
     for (let i = effective.length - 1; i >= 0; i--) {
@@ -189,6 +200,7 @@ function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision) {
         cfg.customHeader || '',
         cfg.customPriorityRule || '',
         cfg.stripTags || '',
+        plotGuidance || '',
     ]);
 }
 
@@ -889,6 +901,7 @@ async function fetchCorporaAndHealth(cfg) {
                 name: `${p.config?.name || p.id}`,
                 stats: st,
                 prompt_framing: p.config?.prompt_framing,
+                author_style: p.config?.author_style,
                 isLocal: true,
             });
         }
@@ -1056,6 +1069,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, {
     memory,
     fastRecallBundle = null,
     forPrePlot = false,
+    plotGuidance = '',
     onProgress = updateRetrievalProgress,
     getTimeoutReason = null,
 }) {
@@ -1065,6 +1079,8 @@ async function runTreeRetrieval(cfg, ctx, recentChat, {
     const maxOrder = normalizeMaxOrder(cfg.maxOrder);
     const fastRecall = fastRecallBundle?.fastRecall || null;
     const rawFastWorldbookEntries = Array.isArray(fastRecallBundle?.worldbookEntries) ? fastRecallBundle.worldbookEntries : [];
+    const lookaheadSteps = normalizeLookaheadSteps(cfg.lookaheadSteps, 2);
+    const fateDirectorArc = oracleBridge.readFateDirectorActiveArc(ctx);
 
     let data;
     try {
@@ -1084,6 +1100,10 @@ async function runTreeRetrieval(cfg, ctx, recentChat, {
             maxOrder: maxOrder === null ? undefined : maxOrder,
             pov: cfg.pov || '',
             apiConfig: buildApiConfig(cfg),
+            includeHorizon: true,
+            lookaheadSteps,
+            ...(plotGuidance ? { plotGuidance } : {}),
+            ...(fateDirectorArc ? { fateDirectorArc } : {}),
             ...(fastRecall ? { fastRecall } : {}),
             ...(wiki ? { roleWiki: { pages: wiki.pages, allowDraft: wiki.allowDraft, session: wiki.session, canon: wiki.canon } } : {}),
             ...((forPrePlot || sessionRecall?.length) ? { disableMemoryWrite: true } : {}),
@@ -1130,6 +1150,16 @@ async function runTreeRetrieval(cfg, ctx, recentChat, {
     const outlines = Array.isArray(data.outlines) ? data.outlines : [];
 
     const limit = maxOrder > 0 && data.max_order > 0 ? Math.min(maxOrder, data.max_order) : maxOrder || data.max_order;
+    updateOrchestrationSnapshotFromSearchData({
+        cfg,
+        ctx,
+        chatId: chatIdAtStart,
+        corpusId: data.corpus_id || corpusId,
+        corpusName: data.corpus_name || corpusMeta?.name || corpusId,
+        data,
+        wiki,
+        effectiveMaxOrder: limit ?? null,
+    });
     const reader = createWikiReader(wiki, limit);
     const grants = data.traversal?.read_wiki_sections;
     for (const id of data.traversal?.read_wiki || []) {
@@ -1424,10 +1454,11 @@ async function runLoreRetrieval(chat, signal, {
         const fastWbSig = Array.isArray(fastRecallBundle?.worldbookEntries)
             ? fastRecallBundle.worldbookEntries.map((e) => e.id).join(',')
             : '';
+        const plotGuidance = collectActivePlotGuidanceString(ctx);
         const wikiRevTuple = [wiki?.revision, wiki?.adaptationRevision, archive?.contentRevision ?? wiki?.canonRevision, memory?.state.hash, wiki?.session, externalRecall, fastWbSig];
-        const cacheKey = retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevTuple);
+        const cacheKey = retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevTuple, plotGuidance);
         const fallbackCoreKey = (!forPrePlot && Array.isArray(chat) && chat !== msgs)
-            ? retrievalCacheKey(cfg, ctx, chat, collectRecentChat(chat, cfg.recentTurns, cfg.stripTags), wikiKey, wikiRevTuple)
+            ? retrievalCacheKey(cfg, ctx, chat, collectRecentChat(chat, cfg.recentTurns, cfg.stripTags), wikiKey, wikiRevTuple, plotGuidance)
             : '';
         const matchedPrePlot = Boolean(
             !forPrePlot
@@ -1471,6 +1502,7 @@ async function runLoreRetrieval(chat, signal, {
             memory,
             fastRecallBundle,
             forPrePlot,
+            plotGuidance,
             onProgress,
             getTimeoutReason,
         });
@@ -2103,9 +2135,14 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
             }
         }
 
-        const wikiState = input.query
-            ? await loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, input.externalRecall)
-            : { wikiKey: '', wiki: null, memory: null, archive: null };
+        const [wikiState] = await Promise.all([
+            input.query
+                ? loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, input.externalRecall)
+                : Promise.resolve({ wikiKey: '', wiki: null, memory: null, archive: null }),
+            !forPrePlot && input.query
+                ? oracleBridge.readActivePlotGuide(ctx).catch(() => null)
+                : Promise.resolve(null),
+        ]);
         if (ctrl.signal.aborted && !timeoutReason) {
             return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
         }
@@ -2170,11 +2207,375 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
     }
 }
 
+function collectActivePlotGuidanceString(ctx) {
+    const parts = [];
+    const activeGuide = oracleBridge.getCachedActivePlotGuide(ctx);
+    if (activeGuide?.compactRetrievalHint) {
+        parts.push(activeGuide.compactRetrievalHint);
+    }
+    try {
+        const soGuidance = globalThis.StoryOracleAPI?.guidance?.getActive?.()?.directive
+            || ctx?.extensionPrompts?.story_oracle_plan?.value
+            || '';
+        const cleaned = String(soGuidance || '').replace(/\s+/g, ' ').trim();
+        if (cleaned) parts.push(`【单轮导演微调】${cleaned.slice(0, 240)}`);
+    } catch (_) {}
+    return parts.join('\n').slice(0, 800);
+}
+
+function buildUnlockedEvidenceDigest(data) {
+    if (!data || typeof data !== 'object') return '';
+    const lines = [];
+    if (!data.skip && data.guide) {
+        lines.push(`【司书检索导读】${String(data.guide).trim().slice(0, 650)}`);
+    }
+    const scenes = Array.isArray(data.scenes) ? data.scenes.slice(0, 4) : [];
+    for (const sc of scenes) {
+        const head = `[${sc.node_id || 'scene'}] ${sc.arc_title ? sc.arc_title + ' · ' : ''}${sc.title || ''}${sc.order !== null && sc.order !== undefined ? ` (order=${sc.order})` : ''}`.trim();
+        const excerpt = String(sc.text || sc.summary || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+        lines.push(`- ${head}${excerpt ? `：${excerpt}` : ''}`);
+    }
+    const outlines = Array.isArray(data.outlines) ? data.outlines.slice(0, 4) : [];
+    for (const ol of outlines) {
+        const head = `[大纲:${ol.node_id || ol.arc_id || ''}] ${ol.arc_title || ol.title || ''}`;
+        const sum = String(ol.summary || ol.description || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+        if (sum) lines.push(`- ${head}：${sum}`);
+    }
+    return lines.join('\n').slice(0, 2200);
+}
+
+function buildCanonCharacterDigest(wiki, effectiveMaxOrder = null) {
+    if (!wiki || typeof wiki !== 'object') return '';
+    const lines = [];
+    const maxOrd = normalizeMaxOrder(effectiveMaxOrder);
+    const canonList = Array.isArray(wiki.canon) ? wiki.canon : [];
+    for (const profile of canonList.slice(0, 6)) {
+        if (!profile?.name) continue;
+        const page = canonPage(profile, { maxOrder: maxOrd > 0 ? maxOrd : null });
+        if (!page?.body) continue;
+        const compactBody = String(page.body).replace(/\s+/g, ' ').trim().slice(0, 260);
+        lines.push(`- 【原作人物:${profile.name}】${compactBody}`);
+    }
+    const pages = Array.isArray(wiki.pages) ? wiki.pages : [];
+    for (const pg of pages.slice(0, 6)) {
+        if (!pg?.title || !pg?.body) continue;
+        if (maxOrd > 0 && Number.isFinite(Number(pg.order)) && Number(pg.order) > maxOrd) continue;
+        const safeBody = String(pg.body)
+            .replace(/##\s*(?:秘密|底牌|隐藏)[\s\S]*?(?=\n##\s|$)/gi, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 220);
+        if (safeBody) lines.push(`- 【角色设定:${pg.title}】${safeBody}`);
+    }
+    return lines.join('\n').slice(0, 2000);
+}
+
+function buildFallbackAuthorAndHorizon(cfg, ctx, corpusId, { wiki = null, authorStyleOverride = null, detectedFrontierOrder = null } = {}) {
+    const cid = String(corpusId || '').trim();
+    const cachedAgent = cid ? localAgentsCache.get(cid) : null;
+    const localPack = cid ? localPacksMap.get(cid) : null;
+    const corpusMeta = cid ? corporaMap.get(cid) : null;
+    const configuredMax = normalizeMaxOrder(cfg.maxOrder);
+    const lookaheadSteps = normalizeLookaheadSteps(cfg.lookaheadSteps, 2);
+    const fateDirectorArc = oracleBridge.readFateDirectorActiveArc(ctx);
+
+    let authorStyle = null;
+    let temporalGate = null;
+
+    if (cachedAgent && typeof cachedAgent.getAuthorStyleProfile === 'function') {
+        authorStyle = cachedAgent.getAuthorStyleProfile({
+            maxOrder: configuredMax ?? detectedFrontierOrder,
+            overrideStyle: authorStyleOverride,
+        });
+    } else if (localPack && typeof deriveCorpusAuthorStyle === 'function') {
+        authorStyle = deriveCorpusAuthorStyle({
+            config: localPack.config || corpusMeta || { name: cid },
+            indexData: localPack.indexData || { arcs: [] },
+            textsData: localPack.textsData || {},
+            maxOrder: configuredMax ?? detectedFrontierOrder,
+            overrideStyle: authorStyleOverride,
+        });
+    } else if (typeof deriveCorpusAuthorStyle === 'function') {
+        authorStyle = deriveCorpusAuthorStyle({
+            config: corpusMeta || { name: cid || ctx?.name2 || '当前作品' },
+            indexData: { arcs: [] },
+            textsData: {},
+            maxOrder: configuredMax ?? detectedFrontierOrder,
+            overrideStyle: authorStyleOverride,
+        });
+    }
+
+    if (cachedAgent && typeof cachedAgent.extractLookaheadHorizon === 'function') {
+        temporalGate = cachedAgent.extractLookaheadHorizon({
+            maxOrder: configuredMax,
+            detectedFrontierOrder,
+            lookaheadSteps,
+            canonProfiles: wiki?.canon || [],
+            fateDirectorArc,
+        });
+    } else if (typeof extractLookaheadHorizon === 'function') {
+        temporalGate = extractLookaheadHorizon({
+            config: localPack?.config || corpusMeta || {},
+            indexData: localPack?.indexData || { arcs: [] },
+            maxOrder: configuredMax,
+            detectedFrontierOrder,
+            lookaheadSteps,
+            canonProfiles: wiki?.canon || [],
+            fateDirectorArc,
+        });
+    }
+
+    return { authorStyle, temporalGate };
+}
+
+function updateOrchestrationSnapshotFromSearchData({ cfg, ctx, chatId, corpusId, corpusName, data, wiki = null, effectiveMaxOrder = null }) {
+    const cid = String(corpusId || '').trim();
+    const detected = Number.isFinite(Number(data?.detected_frontier_order)) && Number(data.detected_frontier_order) > 0
+        ? Math.floor(Number(data.detected_frontier_order))
+        : null;
+    const fallback = (!data?.author_style || !data?.temporal_gate)
+        ? buildFallbackAuthorAndHorizon(cfg, ctx, cid, { wiki, detectedFrontierOrder: detected })
+        : { authorStyle: null, temporalGate: null };
+
+    const temporalGate = data?.temporal_gate || fallback.temporalGate || null;
+    const authorStyle = data?.author_style || fallback.authorStyle || null;
+    const activePlotGuide = oracleBridge.getCachedActivePlotGuide(ctx);
+    const activePlotGuides = oracleBridge.getCachedActivePlotGuides(ctx);
+    const unlockedEvidenceDigest = buildUnlockedEvidenceDigest(data);
+    const canonCharacterDigest = buildCanonCharacterDigest(
+        wiki,
+        temporalGate?.currentMaxOrder ?? effectiveMaxOrder ?? normalizeMaxOrder(cfg.maxOrder),
+    );
+
+    lastOrchestrationSnapshot = {
+        schemaVersion: 1,
+        enabled: Boolean(cfg.enabled),
+        chatId: String(chatId || ctx?.chatId || ''),
+        corpusId: cid,
+        corpusName: String(corpusName || corporaMap.get(cid)?.name || cid || ''),
+        configuredMaxOrder: normalizeMaxOrder(cfg.maxOrder),
+        temporalGate,
+        authorStyle,
+        activePlotGuide,
+        activePlotGuides,
+        unlockedEvidenceDigest,
+        canonCharacterDigest,
+        updatedAt: Date.now(),
+    };
+    oracleBridge.updateCachedOracleProviderBlock(lastOrchestrationSnapshot);
+    return lastOrchestrationSnapshot;
+}
+
+async function prepareOraclePlanning({
+    mode = 'outline',
+    userText = '',
+    arc = null,
+    waypoint = null,
+    ctx: overrideCtx = null,
+    signal = null,
+} = {}) {
+    const cfg = getSettings();
+    const ctx = overrideCtx || getContext();
+    const chatId = String(ctx?.chatId || '');
+    const activePlotGuide = await oracleBridge.readActivePlotGuide(ctx).catch(() => null);
+    const activePlotGuides = oracleBridge.getCachedActivePlotGuides(ctx);
+    const corpusId = String(wikiCorpus(cfg) || '').trim();
+    const corpusMeta = corporaMap.get(corpusId) || null;
+    const msgs = filterEffectiveMessages(ctx?.chat || []);
+    const recentChat = collectRecentChat(msgs, cfg.recentTurns, cfg.stripTags);
+
+    const queryParts = [];
+    if (userText && String(userText).trim()) queryParts.push(String(userText).trim());
+    if (arc && typeof arc === 'object') {
+        const arcBits = [arc.title, arc.goal, waypoint?.title || waypoint?.description || arc.currentWaypoint].filter(Boolean);
+        if (arcBits.length) queryParts.push(arcBits.join(' · '));
+    }
+    if (activePlotGuide?.compactRetrievalHint) queryParts.push(activePlotGuide.compactRetrievalHint);
+    if (!queryParts.length) {
+        const tailText = recentChat.slice(-4).map((m) => m.text).filter(Boolean).join('\n');
+        queryParts.push(tailText || String(ctx?.name2 || '当前剧情编排'));
+    }
+    const compositeQuery = queryParts.join('\n').slice(0, 2600);
+
+    const wikiState = corpusId
+        ? await loadTurnWikiState(cfg, ctx, msgs, chatId, true).catch(() => ({ wikiKey: '', wiki: null, memory: null, archive: null }))
+        : { wikiKey: '', wiki: null, memory: null, archive: null };
+    const authorStyleOverride = corpusId
+        ? await idbGetMeta(`style_profile:${corpusId}`, null).catch(() => null)
+        : null;
+    const lookaheadSteps = normalizeLookaheadSteps(cfg.lookaheadSteps, 2);
+    const fateDirectorArc = arc || oracleBridge.readFateDirectorActiveArc(ctx);
+    const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+
+    let data = null;
+    if (cfg.enabled && corpusId) {
+        try {
+            data = await executeTreeSearchRequest(cfg, {
+                corpus: corpusId,
+                query: compositeQuery,
+                recentChat,
+                sceneAnchor: {
+                    charName: ctx?.name2 || '',
+                    userName: ctx?.name1 || '旅人',
+                    pov: cfg.pov || '',
+                },
+                maxScenes: Math.min(4, Math.max(2, normalizeMaxScenes(cfg.maxScenes) || 3)),
+                maxTurns: Math.min(4, normalizeMaxTurns(cfg.maxTurns)),
+                maxOrder: maxOrder === null ? undefined : maxOrder,
+                pov: cfg.pov || '',
+                orchestrationMode: true,
+                includeHorizon: true,
+                lookaheadSteps,
+                plotGuidance: collectActivePlotGuidanceString(ctx) || undefined,
+                ...(fateDirectorArc ? { fateDirectorArc } : {}),
+                ...(authorStyleOverride ? { authorStyleOverride } : {}),
+                ...(wikiState.wiki ? { roleWiki: { pages: wikiState.wiki.pages, allowDraft: false, canon: wikiState.wiki.canon } } : {}),
+                disableMemoryWrite: true,
+                apiConfig: buildApiConfig(cfg),
+            }, { signal });
+        } catch (err) {
+            console.warn('[LoreCodex] prepareOraclePlanning tree search fallback:', err?.message || err);
+        }
+    }
+
+    if (data) {
+        return updateOrchestrationSnapshotFromSearchData({
+            cfg,
+            ctx,
+            chatId,
+            corpusId: data.corpus_id || corpusId,
+            corpusName: data.corpus_name || corpusMeta?.name || corpusId,
+            data,
+            wiki: wikiState.wiki,
+            effectiveMaxOrder: maxOrder,
+        });
+    }
+
+    const fallback = buildFallbackAuthorAndHorizon(cfg, ctx, corpusId, {
+        wiki: wikiState.wiki,
+        authorStyleOverride,
+    });
+    const canonCharacterDigest = buildCanonCharacterDigest(
+        wikiState.wiki,
+        fallback.temporalGate?.currentMaxOrder ?? maxOrder,
+    );
+    lastOrchestrationSnapshot = {
+        schemaVersion: 1,
+        enabled: Boolean(cfg.enabled),
+        chatId,
+        corpusId,
+        corpusName: String(corpusMeta?.name || localPacksMap.get(corpusId)?.config?.name || corpusId || ''),
+        configuredMaxOrder: maxOrder,
+        temporalGate: fallback.temporalGate,
+        authorStyle: fallback.authorStyle,
+        activePlotGuide,
+        activePlotGuides,
+        unlockedEvidenceDigest: lastInjectionSnapshot && !lastInjectionSnapshot.skip
+            ? buildUnlockedEvidenceDigest(lastInjectionSnapshot)
+            : '',
+        canonCharacterDigest,
+        mode,
+        updatedAt: Date.now(),
+    };
+    oracleBridge.updateCachedOracleProviderBlock(lastOrchestrationSnapshot);
+    return lastOrchestrationSnapshot;
+}
+
+function buildSyncRewriteContext() {
+    const cfg = getSettings();
+    const ctx = getContext();
+    const chatId = String(ctx?.chatId || '');
+    const corpusId = String(wikiCorpus(cfg) || '').trim();
+    const activePlotGuide = oracleBridge.getCachedActivePlotGuide(ctx);
+    const activePlotGuides = oracleBridge.getCachedActivePlotGuides(ctx);
+    if (!cfg.enabled && !activePlotGuide && !activePlotGuides.length) {
+        return null;
+    }
+
+    const configuredMaxOrder = normalizeMaxOrder(cfg.maxOrder);
+    if (
+        lastOrchestrationSnapshot
+        && lastOrchestrationSnapshot.chatId === chatId
+        && lastOrchestrationSnapshot.corpusId === corpusId
+        && lastOrchestrationSnapshot.configuredMaxOrder === configuredMaxOrder
+    ) {
+        return {
+            schemaVersion: 1,
+            enabled: Boolean(cfg.enabled),
+            chatId,
+            corpusId,
+            corpusName: lastOrchestrationSnapshot.corpusName,
+            temporalGate: lastOrchestrationSnapshot.temporalGate,
+            authorStyle: lastOrchestrationSnapshot.authorStyle,
+            activePlotGuide,
+            activePlotGuides,
+            unlockedEvidenceDigest: lastOrchestrationSnapshot.unlockedEvidenceDigest || '',
+            canonCharacterDigest: lastOrchestrationSnapshot.canonCharacterDigest || '',
+        };
+    }
+
+    const fallback = buildFallbackAuthorAndHorizon(cfg, ctx, corpusId);
+    const corpusMeta = corporaMap.get(corpusId) || localPacksMap.get(corpusId)?.config || null;
+    return {
+        schemaVersion: 1,
+        enabled: Boolean(cfg.enabled),
+        chatId,
+        corpusId,
+        corpusName: String(corpusMeta?.name || corpusId || ''),
+        temporalGate: fallback.temporalGate,
+        authorStyle: fallback.authorStyle,
+        activePlotGuide,
+        activePlotGuides,
+        unlockedEvidenceDigest: lastInjectionSnapshot && !lastInjectionSnapshot.skip
+            ? buildUnlockedEvidenceDigest(lastInjectionSnapshot)
+            : '',
+        canonCharacterDigest: '',
+    };
+}
+
+const oracleBridge = createStoryOracleBridge({
+    getSettings,
+    saveSettingsDebounced,
+    getContext,
+    worldInfoMod,
+    isIgnoredSyntheticMessage,
+    getRequestHeaders: stGetRequestHeaders,
+    extensionSettings: extension_settings,
+    prepareOraclePlanning,
+    onSettingsChanged: () => {
+        if (typeof syncDrawerOracleUiHook === 'function') syncDrawerOracleUiHook();
+    },
+});
+
+// Synchronously attach to StoryOracleAPI if already initialized, and listen for `story-oracle-ready`
+// BEFORE `story-oracle-outline` (loading_order 101) registers its `outline` mode asynchronously.
+if (globalThis.StoryOracleAPI) {
+    oracleBridge.attachStoryOracleBridge(globalThis.StoryOracleAPI);
+}
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('story-oracle-ready', (ev) => {
+        oracleBridge.attachStoryOracleBridge(ev?.detail || globalThis.StoryOracleAPI);
+    });
+}
+if (eventSource && typeof eventSource.on === 'function') {
+    if (event_types?.MESSAGE_RECEIVED) {
+        eventSource.on(event_types.MESSAGE_RECEIVED, (messageId, type) => (
+            oracleBridge.onMainMessageReceived(messageId, type).catch(() => {})
+        ));
+    }
+    if (event_types?.CHAT_CHANGED) {
+        eventSource.on(event_types.CHAT_CHANGED, () => {
+            lastOrchestrationSnapshot = null;
+            oracleBridge.onChatChanged();
+        });
+    }
+}
+
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
     if (type === 'quiet') return;
     await runUnifiedTurnPipeline(chat, { type });
 };
-// 供数据库剧情推进等前置规划插件在改写用户输入前提前检索原作走向，并在紧随其后的正式生成中零重复复用。
+// 供数据库剧情推进、Story Oracle 大纲编排及 SillyTavern-Auto-Rewrite 协同调用。
 globalThis.LoreCodexAPI = {
     async retrieveBeforePlot({ userMessage = '', hasExistingUserMessage = false, signal = null } = {}) {
         try {
@@ -2209,11 +2610,20 @@ globalThis.LoreCodexAPI = {
             snapshot: lastInjectionSnapshot,
         };
     },
+    prepareOraclePlanning,
+    getRewriteContext: () => buildSyncRewriteContext(),
+    getOracleProviderBlock: () => oracleBridge.getCachedOracleProviderBlock(),
+    refreshActivePlotGuide: (overrideCtx = null) => oracleBridge.readActivePlotGuide(overrideCtx || getContext()),
+    setAutoOutlineTakeover: (enabled, opts) => oracleBridge.setAutoOutlineTakeover(enabled, opts),
+    setIndependentOutlineAudit: (enabled, opts) => oracleBridge.setIndependentOutlineAudit(enabled, opts),
+    runAutoOutlineNow: (opts) => oracleBridge.runAutoOutlineNow(opts),
+    syncBuiltinOutlineTemplates: (opts) => oracleBridge.syncBuiltinTemplates(opts),
 };
 // 仅供离线测试（scripts/verify_st_extension.mjs）在不挂载设置面板时加载书库。
 globalThis.__loreCodexTestHooks = {
     refreshCorpora: () => fetchCorporaAndHealth(getSettings()),
     getLastLoreSenseSnapshot: () => lastLoreSenseSnapshot,
+    getOracleBridge: () => oracleBridge,
 };
 
 function getActiveCharKey() {
@@ -2258,6 +2668,11 @@ jQuery(async () => {
             customHeader: cfg.customHeader || '',
             customPriorityRule: cfg.customPriorityRule || '',
             stripTags: cfg.stripTags || '',
+            autoOutlineTakeover: Boolean(cfg.autoOutlineTakeover),
+            independentOutlineAudit: cfg.independentOutlineAudit !== false,
+            autoOutlineWarmupTurns: normalizeWarmupTurns(cfg.autoOutlineWarmupTurns, 3),
+            autoOutlineIntervalTurns: normalizeIntervalTurns(cfg.autoOutlineIntervalTurns, 6),
+            lookaheadSteps: normalizeLookaheadSteps(cfg.lookaheadSteps, 2),
             charKey,
             charBinding: charKey ? (cfg.charBindings?.[charKey] || null) : null,
         };
@@ -2273,12 +2688,23 @@ jQuery(async () => {
         $('#lorecodex_loresense_max_chars').val(normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS));
         $('#lorecodex_loresense_max_entries').val(normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES));
         $('#lorecodex_corpus').val(cfg.corpus || '');
+        const autoOn = Boolean(cfg.autoOutlineTakeover);
+        const auditOn = cfg.independentOutlineAudit !== false;
+        $('#lorecodex_auto_outline_btn')
+            .toggleClass('active', autoOn)
+            .attr('aria-pressed', String(autoOn))
+            .text(autoOn ? '自动更新大纲：已开启' : '自动更新大纲：已关闭');
+        $('#lorecodex_independent_audit').prop('checked', auditOn);
+        $('#lorecodex_warmup_turns').val(normalizeWarmupTurns(cfg.autoOutlineWarmupTurns, 3));
+        $('#lorecodex_interval_turns').val(normalizeIntervalTurns(cfg.autoOutlineIntervalTurns, 6));
+        $('#lorecodex_lookahead_steps').val(normalizeLookaheadSteps(cfg.lookaheadSteps, 2));
         const needsApi = !String(cfg.chatBase || '').trim() || (isUsingLocalEngine(cfg) && !String(cfg.chatKey || '').trim());
         $('#lorecodex_api_banner').toggle(needsApi);
         const badges = [];
         if (cfg.retrievalMode === 'low-cost') badges.push('低成本单轮');
         if (Number(cfg.maxOrder) > 0) badges.push(`防剧透≤${cfg.maxOrder}`);
         if (String(cfg.pov || '').trim()) badges.push(`视角:${String(cfg.pov).trim()}`);
+        if (autoOn) badges.push('自动更新大纲');
         const badgeWrap = $('#lorecodex_active_badges');
         if (badges.length) {
             badgeWrap.html(
@@ -2463,6 +2889,8 @@ jQuery(async () => {
         lastInjectionSnapshot = null;
         lastLoreSenseSnapshot = null;
         lastRetrievalCache = null;
+        lastOrchestrationSnapshot = null;
+        oracleBridge.onChatChanged();
         renderLastPreview(cfg);
         renderLoreSensePreview();
         const charKey = getActiveCharKey();
@@ -2675,6 +3103,44 @@ jQuery(async () => {
                 <div id="lorecodex_api_banner" class="lorecodex-api-banner" style="display:none;">
                     <span>未配置旁路模型，将按配置使用决策、重排或纯本地检索</span>
                     <button type="button" id="lorecodex_go_api" class="lorecodex-ghost-btn sm">去配置</button>
+                </div>
+
+                <div id="lorecodex_oracle_box" class="lorecodex-sec">
+                    <div class="lorecodex-conn-bar" style="flex-wrap:wrap;gap:6px;">
+                        <div>
+                            <strong>剧情大纲联动 · Story Oracle</strong>
+                            <div class="lorecodex-muted">原著进度衔接 · 原作写作风格 · 生成后独立复核</div>
+                        </div>
+                        <button type="button" id="lorecodex_auto_outline_btn" class="lorecodex-ghost-btn sm${cfg.autoOutlineTakeover ? ' active' : ''}" aria-pressed="${Boolean(cfg.autoOutlineTakeover)}">${cfg.autoOutlineTakeover ? '自动更新大纲：已开启' : '自动更新大纲：已关闭'}</button>
+                    </div>
+                    <div class="lorecodex-row" style="justify-content:space-between;align-items:center;margin-top:4px;gap:6px;flex-wrap:wrap;">
+                        <label class="lorecodex-switch" title="开启后每次生成大纲都会额外复核一次，检查人物言行是否贴合原有性格、事件规模是否符合原作风格，以及是否把后续章节的重要情节提前写出">
+                            <input id="lorecodex_independent_audit" type="checkbox" ${cfg.independentOutlineAudit !== false ? 'checked' : ''} />
+                            <span class="lorecodex-switch-track"></span>
+                            <span class="lorecodex-switch-label">生成后独立复核大纲</span>
+                        </label>
+                        <div class="lorecodex-row" style="gap:5px;">
+                            <button type="button" id="lorecodex_outline_run_now" class="lorecodex-ghost-btn sm" title="立即结合当前对话与原著进度生成一次本章大纲并写入剧情指导世界书">立即生成大纲</button>
+                            <button type="button" id="lorecodex_sync_outline_tpls" class="lorecodex-ghost-btn sm" title="将内置的沙盒导演、分卷和分篇大纲模板与预设同步到 Story Oracle">同步内置大纲模板</button>
+                        </div>
+                    </div>
+                    <details class="lorecodex-adv" style="margin-top:4px;">
+                        <summary>开局延后轮数 · 每章间隔轮数 · 后续剧情参考范围</summary>
+                        <div class="lorecodex-ls-limits" style="margin-top:6px;">
+                            <label class="lorecodex-ls-limit-field" title="新开局尚未有本章剧情指导时，至少完成多少轮正式对话后才自动生成首章（0 = 首章仅手动生成）">
+                                <span>开局延后轮数</span>
+                                <input id="lorecodex_warmup_turns" type="number" min="0" max="20" step="1" class="text_pole" value="${normalizeWarmupTurns(cfg.autoOutlineWarmupTurns, 3)}" />
+                            </label>
+                            <label class="lorecodex-ls-limit-field" title="已有当前章剧情指导后，每满多少轮正式对话自动生成下一章大纲">
+                                <span>每章间隔轮数</span>
+                                <input id="lorecodex_interval_turns" type="number" min="1" max="30" step="1" class="text_pole" value="${normalizeIntervalTurns(cfg.autoOutlineIntervalTurns, 6)}" />
+                            </label>
+                            <label class="lorecodex-ls-limit-field" title="向后参考多少个章节序的目录摘要以避免前后矛盾（只读目录摘要，绝不读取后续原文）">
+                                <span>后续剧情参考范围</span>
+                                <input id="lorecodex_lookahead_steps" type="number" min="1" max="5" step="1" class="text_pole" value="${normalizeLookaheadSteps(cfg.lookaheadSteps, 2)}" />
+                            </label>
+                        </div>
+                    </details>
                 </div>
 
                 <div class="lorecodex-sec lorecodex-resources">
@@ -3004,9 +3470,66 @@ jQuery(async () => {
         }
     };
 
+    syncDrawerOracleUiHook = syncUiFromCfg;
+
     $('#lorecodex_enabled').on('change', function () {
         cfg.enabled = $(this).prop('checked');
         saveSettingsDebounced();
+    });
+
+    $('#lorecodex_auto_outline_btn').on('click', function () {
+        oracleBridge.setAutoOutlineTakeover(!cfg.autoOutlineTakeover);
+        syncUiFromCfg();
+    });
+
+    $('#lorecodex_independent_audit').on('change', function () {
+        oracleBridge.setIndependentOutlineAudit($(this).prop('checked'), { silentToast: true });
+        syncUiFromCfg();
+    });
+
+    $('#lorecodex_outline_run_now').on('click', async function () {
+        const $btn = $(this);
+        $btn.prop('disabled', true);
+        try {
+            await oracleBridge.runAutoOutlineNow({ reason: 'drawer_manual' });
+        } finally {
+            $btn.prop('disabled', false);
+        }
+    });
+
+    $('#lorecodex_sync_outline_tpls').on('click', async function () {
+        const $btn = $(this);
+        $btn.prop('disabled', true);
+        try {
+            await oracleBridge.syncBuiltinTemplates({ silentToast: false });
+        } finally {
+            $btn.prop('disabled', false);
+        }
+    });
+
+    $('#lorecodex_warmup_turns').on('change', function () {
+        const next = normalizeWarmupTurns($(this).val(), 3);
+        cfg.autoOutlineWarmupTurns = next;
+        $(this).val(next);
+        saveSettingsDebounced();
+        oracleBridge.syncAllControlUis();
+    });
+
+    $('#lorecodex_interval_turns').on('change', function () {
+        const next = normalizeIntervalTurns($(this).val(), 6);
+        cfg.autoOutlineIntervalTurns = next;
+        $(this).val(next);
+        saveSettingsDebounced();
+        oracleBridge.syncAllControlUis();
+    });
+
+    $('#lorecodex_lookahead_steps').on('change', function () {
+        const next = normalizeLookaheadSteps($(this).val(), 2);
+        cfg.lookaheadSteps = next;
+        $(this).val(next);
+        lastOrchestrationSnapshot = null;
+        saveSettingsDebounced();
+        oracleBridge.syncAllControlUis();
     });
 
     $('#lorecodex_preplot').on('change', function () {
@@ -3262,7 +3785,16 @@ jQuery(async () => {
                 cfg.stripTags = String(p.stripTags || '').trim();
                 lastRetrievalCache = null;
             }
+            if (p.autoOutlineTakeover !== undefined) cfg.autoOutlineTakeover = Boolean(p.autoOutlineTakeover);
+            if (p.independentOutlineAudit !== undefined) cfg.independentOutlineAudit = Boolean(p.independentOutlineAudit);
+            if (p.autoOutlineWarmupTurns !== undefined) cfg.autoOutlineWarmupTurns = normalizeWarmupTurns(p.autoOutlineWarmupTurns, 3);
+            if (p.autoOutlineIntervalTurns !== undefined) cfg.autoOutlineIntervalTurns = normalizeIntervalTurns(p.autoOutlineIntervalTurns, 6);
+            if (p.lookaheadSteps !== undefined) {
+                cfg.lookaheadSteps = normalizeLookaheadSteps(p.lookaheadSteps, 2);
+                lastOrchestrationSnapshot = null;
+            }
             saveSettingsDebounced();
+            oracleBridge.syncAllControlUis();
             clearLoreSenseSwipeCache?.();
             if (prevLocalMode !== cfg.localMode || prevStorageMode !== cfg.storageMode || prevServer !== cfg.ragServer) {
                 resolvedServerBase = '';
