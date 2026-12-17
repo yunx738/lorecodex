@@ -1,3 +1,5 @@
+import { wikiStorageKey, canonStorageKey, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles } from './engine/role_wiki.js';
+
 const stRootUrl = new URL(
     import.meta.url.includes('/scripts/extensions/')
         ? import.meta.url.slice(0, import.meta.url.indexOf('/scripts/extensions/') + 1)
@@ -55,6 +57,11 @@ const {
     formatLoreSensePayload,
     mergeCachedSkillMeta,
     generateWorldbookSkillMeta,
+    createEntityResolver,
+    detectMissingCanonEntities,
+    wikiToLoreSenseEntries,
+    summarizeFastRecallForAgent,
+    assembleUnifiedPrompt,
 } = engineMod;
 
 const MODULE_NAME = 'st_tree_lore';
@@ -100,6 +107,7 @@ const defaultSettings = {
     charBindings: {},
     uiTheme: 'lamp',
     loreSenseEnabled: false,
+    autoQueueMissingCanon: 'off',
     loreSenseMode: 'auto',
     loreSenseMaxChars: 16000,
     loreSenseMaxEntries: 0,
@@ -114,8 +122,18 @@ let serverDefaultCorpus = '';
 let lastHealthInfo = null;
 let lastLocalStorageError = '';
 let lastInjectionSnapshot = null;
-// 重roll / 继续时复用上一次检索：同一聊天、同一条用户消息、同一组检索设置就不再翻一遍书。
+// 重生成时只忽略最后一条用户消息之后的回复，前文编辑必须使缓存失效。
 let lastRetrievalCache = null;
+
+const batchEditors = new WeakMap();
+
+function wikiCorpus(cfg) {
+    return cfg.corpus || (isUsingLocalEngine(cfg) ? localPacksCache[0]?.id : serverDefaultCorpus);
+}
+
+function currentWikiKey(ctx, cfg) {
+    return wikiStorageKey(ctx, wikiCorpus(cfg));
+}
 
 function isIgnoredSyntheticMessage(m) {
     return Boolean(m?._qrf_plot_pending_placeholder || m?.extra?.auto_rewrite_temporary);
@@ -134,7 +152,7 @@ function isAutoRewriteTurn(ctx, chat) {
     return hasMarker(ctx?.chat) || hasMarker(chat);
 }
 
-function retrievalCacheKey(cfg, ctx, msgs) {
+function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision) {
     const effective = filterEffectiveMessages(msgs);
     let idx = -1;
     for (let i = effective.length - 1; i >= 0; i--) {
@@ -142,17 +160,21 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         if (m && m.is_user && !m.is_system && m.mes) { idx = i; break; }
     }
     if (idx < 0) return '';
-    const cleanedMes = cleanMessage(effective[idx].mes);
+    const cleanedMes = cleanMessage(effective[idx].mes, cfg.stripTags);
     if (!cleanedMes) return '';
     return JSON.stringify([
         ctx?.chatId ?? '',
+        wikiKey, wikiRevision,
+        ctx?.name1 ?? '',
+        ctx?.name2 ?? '',
         idx,
-        cleanedMes,
+        String(effective[idx].mes),
+        idx === effective.length - 1 ? recentChat : collectRecentChat(effective.slice(0, idx + 1), cfg.recentTurns, cfg.stripTags),
         (cfg.corpus || serverDefaultCorpus || '').trim(),
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
         cfg.chatBase || '',
-        cfg.chatModel || '',
+        cfg.chatModel || '', Boolean(cfg.chatKey), Boolean(cfg.rerankKey), Boolean(cfg.decisionKeys), cfg.decisionBase,
         cfg.rerankModel || '',
         cfg.rerankBase || '',
         cfg.fastEngine || 'auto',
@@ -176,6 +198,7 @@ const TOOL_LABELS = {
     list_story_arcs: '查看目录',
     get_arc_scenes: '展开篇章',
     read_scene: '精读原文',
+    read_wiki: '阅读角色 Wiki',
     grep_scenes: '全文搜索',
     fallback_search: '补充检索',
 };
@@ -194,12 +217,19 @@ function progressHost() {
     return { host: document.body || form, fixed: true };
 }
 
+const engineLabels = { agent: '多轮推理', 'low-cost': '低成本单轮', 'decision-direct': '决策直出', 'rerank-direct': '重排直出', 'local-direct': '纯本地' };
+
+function traceRow(step) {
+    const time = (Number(step.ms || 0) / 1000).toFixed(1);
+    return `<li${step.stage === 'fallback' ? ' class="lorecodex-ls-warn"' : ''}><time>${time}s</time> ${escHtml(step.summary)}</li>`;
+}
+
 function renderRetrievalProgress() {
     const p = retrievalProgress;
     if (!p.el) return;
     const sec = Math.floor((Date.now() - p.t0) / 1000);
     p.el.querySelector('.lorecodex-progress-text').textContent = `LoreCodex 翻书中${p.detail ? ' · ' + p.detail : ''}`;
-    p.el.querySelector('.lorecodex-progress-time').textContent = `${sec}s`;
+    p.el.querySelector('.lorecodex-progress-time').textContent = `${p.count} 步 · ${sec}s`;
 }
 
 function startRetrievalProgress(cfg) {
@@ -209,11 +239,21 @@ function startRetrievalProgress(cfg) {
     const el = document.createElement('div');
     el.className = fixed ? 'lorecodex-progress lorecodex-progress-fixed' : 'lorecodex-progress';
     el.setAttribute('data-lc-theme', cfg?.uiTheme === 'paper' ? 'paper' : 'lamp');
-    el.setAttribute('role', 'status');
-    el.innerHTML = '<span class="lorecodex-progress-dot"></span><span class="lorecodex-progress-text"></span><span class="lorecodex-progress-time"></span>';
-    if (!fixed) host.classList?.add('lorecodex-progress-host');
+    el.innerHTML = '<span class="lorecodex-progress-dot"></span><span class="lorecodex-progress-text" role="status"></span><span class="lorecodex-progress-time"></span><button type="button" class="lorecodex-trace-toggle" aria-expanded="false">轨迹 ▾</button><ol class="lorecodex-timeline" hidden></ol>';
+    const toggle = el.querySelector('.lorecodex-trace-toggle');
+    const list = el.querySelector('.lorecodex-timeline');
+    toggle.onclick = () => {
+        list.hidden = !list.hidden;
+        toggle.setAttribute('aria-expanded', String(!list.hidden));
+        toggle.textContent = list.hidden ? '轨迹 ▾' : '轨迹 ▴';
+        list.scrollTop = list.scrollHeight;
+    };
+    if (fixed) {
+        const top = document.getElementById('form_sheld')?.getBoundingClientRect?.().top;
+        if (top > 0) el.style.bottom = Math.max(16, window.innerHeight - top + 6) + 'px';
+    } else host.classList?.add('lorecodex-progress-host');
     host.appendChild(el);
-    Object.assign(retrievalProgress, { el, t0: Date.now(), detail: '' });
+    Object.assign(retrievalProgress, { el, t0: Date.now(), detail: '', count: 0 });
     renderRetrievalProgress();
     retrievalProgress.timer = setInterval(renderRetrievalProgress, 1000);
 }
@@ -226,9 +266,16 @@ function updateRetrievalProgress(d) {
     if (tools.length) parts.push([...new Set(tools.map((n) => TOOL_LABELS[n] || n))].join('、'));
     else if (d.kind === 'content') parts.push('整理结果');
     else if (d.kind === 'reasoning') parts.push('思考');
-    const next = parts.join(' · ');
-    if (next !== retrievalProgress.detail) {
-        retrievalProgress.detail = next;
+    const p = retrievalProgress;
+    const next = d.summary ? [engineLabels[d.engine], d.summary].filter(Boolean).join(' · ') : parts.join(' · ');
+    if (d.summary) {
+        const list = p.el.querySelector('.lorecodex-timeline');
+        list.insertAdjacentHTML('beforeend', traceRow(d));
+        list.scrollTop = list.scrollHeight;
+        p.count++;
+    }
+    if (d.summary || next !== p.detail) {
+        p.detail = next;
         renderRetrievalProgress();
     }
 }
@@ -866,6 +913,8 @@ function getEffectiveFraming(corpusMeta, cfg) {
 }
 
 function renderLastPreview(cfg) {
+    $('#lorecodex_wiki_open').text(lastInjectionSnapshot?.wikiDraft ? '审阅改稿' : '打开 Wiki');
+    $('#lorecodex_canon_open').text(lastInjectionSnapshot?.canonDraft ? '审阅档案' : '打开图鉴');
     const box = $('#lorecodex_last_preview');
     if (!box.length) return;
     if (!lastInjectionSnapshot) {
@@ -884,6 +933,15 @@ function renderLastPreview(cfg) {
         : (lmSaved?.action === 'created' ? `<span class="lorecodex-pill accent" title="司书笺语记入新条目">新录笺语</span>` : '');
     const orderPill = snap.max_order ? `<span class="lorecodex-pill accent">序≤${escHtml(snap.max_order)}</span>` : '';
     const memDetails = [];
+    for (const person of snap.characterLookups || []) {
+        const action = person.page_ids?.length ? '已定位档案' : person.node_id ? '缺档，已查原幕 ' + person.node_id : '未找到匹配原文';
+        memDetails.push(escHtml(person.name + ' · ' + action));
+    }
+    if (snap.wikiRead?.length) memDetails.push('Wiki 已读 ' + snap.wikiRead.length + ' 页，采用 ' + (snap.wikiTitles?.map(t => escHtml(t)).join('、') || '0 页'));
+    if (snap.memoryStatus) memDetails.push(escHtml(snap.memoryStatus));
+    if (snap.draftNotice) memDetails.push(escHtml(snap.draftNotice));
+    if (snap.canonDraft) memDetails.push('原作人物档案待审核 · ' + escHtml(snap.canonDraft.name));
+    if (snap.wikiDraft) memDetails.push('Agent 有一份待审建议，请在下一轮前查看');
     if (lmMatched.length) memDetails.push(`笺语命中：${lmMatched.slice(0, 3).map((m) => `《${escHtml(m.topic)}》`).join('、')}`);
     if (lmSaved?.topic) {
         const actLabel = lmSaved.action === 'created' ? '新录' : lmSaved.action === 'merged' ? '合并' : '复用';
@@ -902,15 +960,18 @@ function renderLastPreview(cfg) {
     box.html(`
         <details class="lorecodex-last-details">
             <summary class="lorecodex-last-summary">
-                <span class="lorecodex-row" style="gap:5px;flex-wrap:nowrap;min-width:0;">
+                <span class="lorecodex-row" style="gap:5px;flex-wrap:wrap;min-width:0;">
                     <span class="lorecodex-muted" style="flex-shrink:0;">上次检索</span>
+                    ${engineLabels[snap.engine] ? `<span class="lorecodex-pill accent">${escHtml(engineLabels[snap.engine])}</span>` : ''}
                     ${statusPill}
                     ${memPill}
                     ${orderPill}
+                    ${snap.fallback_note ? `<span class="lorecodex-ls-warn">已回退 · ${escHtml(snap.fallback_note)}</span>` : ''}
                 </span>
                 <span class="lorecodex-muted" style="flex-shrink:0;">${Number(snap.took_ms) || 0}ms · ${Number(snap.turns) || 0}轮</span>
             </summary>
             <div class="lorecodex-last-body">
+                ${snap.trace_steps?.length ? `<ol class="lorecodex-timeline">${snap.trace_steps.map(traceRow).join('')}</ol>` : ''}
                 ${memBlock}
                 ${snap.skip
                     ? `<div class="lorecodex-muted">原因：${escHtml(snap.reason || '无命中')}</div>`
@@ -928,24 +989,49 @@ function renderLastPreview(cfg) {
 async function executeTreeSearchRequest(cfg, payload, { onProgress = null, signal = null } = {}) {
     const cid = payload.corpus || cfg.corpus || serverDefaultCorpus || '';
     if (isUsingLocalEngine(cfg) || (cid && localPacksMap.has(cid) && !corporaCache.some(c => c.id === cid))) {
-        const localAgent = await getLocalAgent(cid);
+        let localAgent = await getLocalAgent(cid);
+        if (signal?.aborted) return;
+        if (!localAgent && !cid && payload.roleWiki) {
+            localAgent = createBrowserTreeAgent({ id: 'role-wiki', config: { name: '角色 Wiki' }, indexData: { arcs: [] }, textsData: {} });
+        }
         if (!localAgent) {
             throw new Error(`内置免服务端引擎中尚未导入书库 "${cid || '空'}"，请在下方「免服务端内置书库管理」导入小说或世界书`);
         }
         const out = await localAgent.search(payload, buildApiConfig(cfg), { onProgress, signal });
-        const run = await idbRecordRun(payload, out).catch(() => null);
+        if (signal?.aborted) return;
+        const run = payload.canonResearch || payload.roleWiki?.session ? null : await idbRecordRun(payload, out).catch(() => null);
         return run ? { ...out, run_id: run.id } : out;
     }
     const server = getServerBase(cfg);
     const resp = await fetch(`${server}/tree-search`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: onProgress ? 'application/x-ndjson' : 'application/json' },
         body: JSON.stringify(payload),
         signal: signal || undefined,
     });
     if (!resp.ok) {
         const errBody = await resp.json().catch(() => ({}));
         throw new Error(errBody.error || `HTTP ${resp.status}`);
+    }
+    if (resp.headers?.get('content-type')?.includes('application/x-ndjson')) {
+        const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
+        let pending = '';
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) throw new Error('检索连接提前结束');
+                const lines = (pending + value).split('\n');
+                pending = lines.pop();
+                for (const line of lines) {
+                    const event = JSON.parse(line);
+                    if (event.error) throw new Error(event.error);
+                    if (event.result) return event.result;
+                    if (event.step) onProgress?.(event.step);
+                }
+            }
+        } finally {
+            reader.releaseLock();
+        }
     }
     return await resp.json();
 }
@@ -956,12 +1042,29 @@ function escapeClosingXmlTag(text, xmlTag) {
     return String(text || '').replace(new RegExp(`</\\s*${safeTag}\\s*>`, 'gi'), `&lt;/${xmlTag}&gt;`);
 }
 
-async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall, clear, cacheKey = '', signal = null, chatIdAtStart = '', onProgress = updateRetrievalProgress, getTimeoutReason = null }) {
+async function runTreeRetrieval(cfg, ctx, recentChat, {
+    query,
+    onDemand,
+    sessionRecall,
+    externalRecall,
+    clear,
+    cacheKey = '',
+    signal,
+    chatIdAtStart = '',
+    wikiKey,
+    wiki,
+    memory,
+    fastRecallBundle = null,
+    forPrePlot = false,
+    onProgress = updateRetrievalProgress,
+    getTimeoutReason = null,
+}) {
     const depth = normalizeDepth(cfg.depth);
-    const recentChat = collectRecentChat(chat, cfg.recentTurns || 5, cfg.stripTags);
     const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
     const corpusMeta = corporaMap.get(corpusId) || null;
     const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+    const fastRecall = fastRecallBundle?.fastRecall || null;
+    const rawFastWorldbookEntries = Array.isArray(fastRecallBundle?.worldbookEntries) ? fastRecallBundle.worldbookEntries : [];
 
     let data;
     try {
@@ -981,13 +1084,23 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
             maxOrder: maxOrder === null ? undefined : maxOrder,
             pov: cfg.pov || '',
             apiConfig: buildApiConfig(cfg),
-        }, { onProgress, signal });
+            ...(fastRecall ? { fastRecall } : {}),
+            ...(wiki ? { roleWiki: { pages: wiki.pages, allowDraft: wiki.allowDraft, session: wiki.session, canon: wiki.canon } } : {}),
+            ...((forPrePlot || sessionRecall?.length) ? { disableMemoryWrite: true } : {}),
+        }, {
+            onProgress: (d) => {
+                if (!signal?.aborted) {
+                    onProgress({ ...d, ms: (d.ms || 0) + (fastRecallBundle?.senseMs || 0) });
+                }
+            },
+            signal,
+        });
+        if (!data && signal?.aborted) {
+            throw signal.reason || new Error('检索已中止');
+        }
     } catch (err) {
         const timeoutReason = typeof getTimeoutReason === 'function' ? getTimeoutReason() : '';
-        if (signal?.aborted && !timeoutReason) {
-            clear();
-            return;
-        }
+        if (signal?.aborted && !timeoutReason) return { agentHandled: false, ok: false, skip: true, promptText: '' };
         const errMsg = timeoutReason || err?.message || String(err);
         console.warn('[LoreCodex] tree-search failed:', errMsg);
         clear();
@@ -1005,20 +1118,73 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
         };
         renderLastPreview(cfg);
         if (typeof toastr !== 'undefined') toastr.warning(`LoreCodex 检索失败: ${escHtml(errMsg)}`);
-        return;
+        return { agentHandled: false, ok: false, skip: true, promptText: '' };
     }
     // Guard against CHAT_CHANGED race: drop stale results if user switched chats while retrieval was in flight.
     const currentChatId = getContext()?.chatId ?? '';
-    if (signal?.aborted || (chatIdAtStart && currentChatId && currentChatId !== chatIdAtStart)) {
-        clear();
-        return;
+    if (signal?.aborted || currentChatId !== chatIdAtStart || currentWikiKey(getContext(), cfg) !== wikiKey) {
+        return { agentHandled: true, ok: false, skip: true, promptText: '' };
     }
     const scenes = Array.isArray(data.scenes) ? data.scenes : [];
     const chunks = Array.isArray(data.chunks) ? data.chunks : [];
     const outlines = Array.isArray(data.outlines) ? data.outlines : [];
 
-    if (data.skip || (!scenes.length && !chunks.length && !outlines.length && !data.guide)) {
+    const limit = maxOrder > 0 && data.max_order > 0 ? Math.min(maxOrder, data.max_order) : maxOrder || data.max_order;
+    const reader = createWikiReader(wiki, limit);
+    const grants = data.traversal?.read_wiki_sections;
+    for (const id of data.traversal?.read_wiki || []) {
+        if (grants && !Object.hasOwn(grants, id)) continue;
+        reader.open([id], grants?.[id]);
+    }
+    const characterLookups = Array.isArray(data.traversal?.character_lookups) ? data.traversal.character_lookups : [];
+    const wikiPages = reader.select(data.skip ? [] : (data.wiki_pages || []).map(p => p.id));
+    const finalWorldbookEntries = Array.isArray(data.selected_worldbook_ids)
+        ? rawFastWorldbookEntries.filter((it) => {
+            const id = String(it?.id ?? it?.entry?.id ?? it?.entry?.uid ?? '');
+            return data.selected_worldbook_ids.includes(id);
+        })
+        : rawFastWorldbookEntries;
+    const offset = fastRecallBundle?.senseMs || 0;
+    const traceSteps = [...(fastRecallBundle?.senseSteps || []),
+        ...(data.trace_steps || []).map(step => ({ ...step, ms: step.ms + offset }))];
+    if (finalWorldbookEntries.length) {
+        const names = finalWorldbookEntries.map(it => it.title || it.entry?.comment || it.id);
+        const step = { stage: 'tool', engine: data.engine, ms: (data.took_ms || 0) + offset, summary: '命中世界书 · ' + names.join('、') };
+        traceSteps.push(step);
+        updateRetrievalProgress(step);
+    }
+    const wikiInfo = {
+        engine: data.engine, fallback_note: data.fallback_note, trace_steps: traceSteps,
+        characterLookups,
+        wikiKey, wikiRevision: wiki?.revision, wikiRead: [...reader.read], wikiTitles: wikiPages.map(p => p.title),
+        canonDraft: null, canonRevision: wiki?.canonRevision,
+        wikiDraft: reader.draft({ ...data.wiki_draft, page_id: data.wiki_draft?.id }),
+        memoryStatus: externalRecall ? '外部召回 · 本轮内置记忆暂停' : '',
+    };
+    if (memory) {
+        const { key, stored, state } = memory;
+        const currentChat = getContext()?.chat || [];
+        const live = sessionState(currentChat, stored);
+        if (live.through !== state.through || live.hash !== state.hash) {
+            clear();
+            return { agentHandled: true, ok: false, skip: true, promptText: '' };
+        }
+        const update = sessionUpdate(data.session_update, state, currentChat, s => cleanMessage(s, cfg.stripTags), limit);
+        const existing = state.priorItems.some(e => e.section === update?.section);
+        const granted = reader.grants.get(sessionPageId);
+        if (update && (!existing || granted === null || granted?.includes(update.section))) {
+            const saved = await idbSetMeta(key, {
+                enabled: true, revision: stored.revision + 1, history: [...state.history, update].slice(-100),
+            }, { expectedRevision: stored.revision });
+            if (signal?.aborted || getContext()?.chatId !== chatIdAtStart || currentWikiKey(getContext(), cfg) !== wikiKey) {
+                return { agentHandled: true, ok: false, skip: true, promptText: '' };
+            }
+            wikiInfo.memoryStatus = saved ? '本局已更新「' + update.section + '」· 第 ' + update.floor + ' 条消息' : '本局记忆保存失败或已在别处更新';
+        }
+    }
+    if (!wikiPages.length && !finalWorldbookEntries.length && (data.skip || (!scenes.length && !chunks.length && !outlines.length && !data.guide))) {
         lastInjectionSnapshot = {
+            ...wikiInfo,
             corpus_id: data.corpus_id || corpusId,
             corpus_name: data.corpus_name || corpusMeta?.name || corpusId,
             skip: true,
@@ -1034,67 +1200,43 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
         lastRetrievalCache = cacheKey ? {
             key: cacheKey,
             chatId: chatIdAtStart,
+            cleanQuery: query,
             promptText: '',
             skip: true,
+            fallback: Boolean(data.fallback_note),
             snapshot: lastInjectionSnapshot,
-            pendingPlotReuse: false,
+            pendingPlotReuse: Boolean(forPrePlot),
         } : null;
         console.debug(`[LoreCodex] skipped (${data.took_ms}ms): ${data.reason || 'no hit'}`);
         clear();
-        return;
+        clearLoreSenseInjection();
+        return { agentHandled: true, ok: true, skip: true, promptText: '' };
     }
-
-    const profLines = (data.profiles || []).slice(0, 3);
-    const profBlock = profLines.length
-        ? `\n\n【角色档案参考】\n` + profLines.map(p => `《${p.tag}》\n${String(p.text || '').slice(0, 700)}`).join('\n\n')
-        : '';
-    const relLines = (data.relations || []).slice(0, 8);
-    const relBlock = relLines.length ? `\n\n【实体关系图谱】\n${relLines.join('\n')}` : '';
-
-    const guideBlock = data.guide
-        ? `\n\n【记忆导读${data.timeline_note ? ' | ' + data.timeline_note : ''}】\n${data.guide}`
-        : '';
-
-    const outlineBlock = outlines.length
-        ? `\n\n【跨篇章宏观脉络大纲】\n` + outlines.map(o =>
-            `《${o.title} [${o.arc_id}]》（${o.category} · ${o.scene_count}幕）\n概要：${o.description || ''}\n${o.outline_text}`
-        ).join('\n\n')
-        : '';
-
-    const sceneBlock = scenes.length
-        ? '\n\n' + scenes.map((s, i) => {
-            const povNote = (cfg.pov && s.present === false) ? ` | 注：${cfg.pov}当时不在场，仅作背景或转述记忆` : '';
-            const cat = s.category ? ` (${s.category})` : '';
-            const st = s.title ? ` | ${s.title}` : '';
-            const ord = s.order !== null && s.order !== undefined ? ` | 序${s.order}` : '';
-            return `【原著场景 ${i + 1} | ${s.arc_title || ''}${cat}${st}${ord} [node:${s.node_id}]${povNote}】\n${s.text}`;
-        }).join('\n\n')
-        : '';
-
-    const chunkBlock = chunks.length
-        ? '\n\n' + chunks.map((c, i) =>
-            `【设定/补全词条 ${i + 1} | ${c.era || ''}${c.tag || c.group}${c.chapter ? ' | 所属：' + c.chapter : ''}】\n${c.text}`
-        ).join('\n\n')
-        : '';
 
     const activeMeta = corporaMap.get(data.corpus_id || corpusId) || corpusMeta;
     const framing = getEffectiveFraming(activeMeta, cfg);
-    const spoilerNote = data.max_order ? `\n【防剧透进度锁定】当前仅解锁至进度序 <= ${data.max_order} 的已知章节，请严守角色当下认知边界。` : '';
-
-    const rawBody = `${framing.header}\n${framing.priorityRule}${spoilerNote}${guideBlock}${outlineBlock}${profBlock}${sceneBlock}${chunkBlock}${relBlock}`;
-    const safeBody = escapeClosingXmlTag(rawBody, framing.xmlTag);
-    const promptText = `<${framing.xmlTag}>\n${safeBody}\n</${framing.xmlTag}>`;
+    const assembled = assembleUnifiedPrompt({
+        framing,
+        data: data.skip ? { max_order: data.max_order } : data,
+        cfg,
+        wikiPages,
+        worldbookEntries: finalWorldbookEntries,
+        escapeClosingXmlTag,
+    });
+    const promptText = assembled.text;
 
     lastInjectionSnapshot = {
+        ...wikiInfo,
         corpus_id: data.corpus_id || corpusId,
         corpus_name: data.corpus_name || activeMeta?.name || corpusId,
-        skip: false,
+        skip: !assembled.hasContent,
         took_ms: data.took_ms,
         turns: data.turns,
         max_order: data.max_order,
-        guide: data.guide || '',
-        scenes,
-        outlines,
+        guide: data.skip ? '' : (data.guide || ''),
+        scenes: data.skip ? [] : scenes,
+        outlines: data.skip ? [] : outlines,
+        worldbook_count: assembled.worldbookCount,
         librarian_memory: data.librarian_memory || null,
         run_id: data.run_id || '',
         prompt_chars: promptText.length,
@@ -1103,14 +1245,22 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
     lastRetrievalCache = cacheKey ? {
         key: cacheKey,
         chatId: chatIdAtStart,
+        cleanQuery: query,
         promptText,
-        skip: false,
+        skip: !assembled.hasContent,
+        fallback: Boolean(data.fallback_note),
         snapshot: lastInjectionSnapshot,
-        pendingPlotReuse: false,
+        pendingPlotReuse: Boolean(forPrePlot),
     } : null;
 
-    console.log(`[LoreCodex] Injected [${data.corpus_id}] ${scenes.length} scenes, ${outlines.length} outlines (${data.took_ms}ms, turns=${data.turns})`, data.trace);
-    setExtensionPrompt(PROMPT_TAG, promptText, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
+    console.log(`[LoreCodex] Unified inject [${data.corpus_id}] ${scenes.length} scenes, ${wikiPages.length} wiki, ${assembled.worldbookCount} worldbook (${data.took_ms}ms, turns=${data.turns})`, data.trace);
+    clearLoreSenseInjection();
+    if (promptText) {
+        setExtensionPrompt(PROMPT_TAG, promptText, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
+    } else {
+        clear();
+    }
+    return { agentHandled: true, ok: true, skip: !assembled.hasContent, promptText };
 }
 
 /** 用户原话里明确要求引用原文时，按精确查原文处理。 */
@@ -1128,6 +1278,7 @@ function clearInjection(cfg) {
 function applyCachedRetrieval(cfg, cached, clear) {
     lastInjectionSnapshot = { ...cached.snapshot, reused: true };
     renderLastPreview(cfg);
+    clearLoreSenseInjection();
     if (cached.skip || !cached.promptText) {
         clear();
     } else {
@@ -1135,9 +1286,13 @@ function applyCachedRetrieval(cfg, cached, clear) {
     }
 }
 
+function decisionMemoryActive() {
+    return typeof globalThis.decisionMemoryInterceptor === 'function' && extension_settings.st_decision_memory?.enabled === true;
+}
+
 /**
  * 只用字面内容构造检索输入：最后一条用户消息（清理后）。
- * @returns {{ query: string, onDemand: string, sessionRecall: string[] }}
+ * @returns {{ query: string, onDemand: string, sessionRecall: string[], externalRecall: boolean }}
  */
 function buildRetrievalInput(chat, stripTags = '') {
     const lastUserMsg = filterEffectiveMessages(chat).filter(m => m && m.is_user && !m.is_system && m.mes).slice(-1)[0];
@@ -1145,7 +1300,39 @@ function buildRetrievalInput(chat, stripTags = '') {
     const query = rawQ.length <= 3500 ? rawQ : (rawQ.slice(0, 1200) + '\n…\n' + rawQ.slice(-2300));
     const onDemand = query && USER_QUOTE_RE.test(query) ? query : '';
     const sessionRecall = lastUserMsg ? extractSessionRecall(lastUserMsg.mes) : [];
-    return { query, onDemand, sessionRecall };
+    return { query, onDemand, sessionRecall, externalRecall: decisionMemoryActive() || /# 记忆召回|<recall\b/i.test(lastUserMsg?.mes || '') };
+}
+
+async function loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall) {
+    const wikiKey = currentWikiKey(ctx, cfg);
+    const canUseWiki = wikiKey && cfg.retrievalMode !== 'low-cost';
+    const sessionKey = canUseWiki && !externalRecall && ctx.chat === msgs && sessionStorageKey(wikiKey, chatIdAtStart);
+    const canonKey = canUseWiki && canonStorageKey(wikiCorpus(cfg));
+    const [stored, session, archive, adapted] = await Promise.all([
+        canUseWiki ? idbGetMeta(wikiKey, null) : null, sessionKey ? idbGetMeta(sessionKey, null) : null,
+        canonKey ? idbGetMeta(canonKey, null) : null,
+        canUseWiki ? idbGetMeta(cardRoleKey(wikiKey), null) : null,
+    ]);
+    const memory = session?.enabled ? { key: sessionKey, stored: session, state: sessionState(msgs, session) } : null;
+    const cardWiki = stored?.enabled && (stored.pages?.length || stored.allowDraft) ? stored : null;
+    const roles = activeCardRoles(adapted, normalizeMaxOrder(cfg.maxOrder));
+    // People handed to the native lorebook must not be injected a second time from the shared original.
+    const handed = new Set((adapted?.roles || []).filter(p => p.native).map(p => p.name));
+    const wiki = memory || archive?.enabled || roles.length ? {
+        ...cardWiki, pages: [...(cardWiki?.pages || []), ...roles], session: memory?.state.priorItems,
+        adaptationRevision: roles.length || handed.size ? adapted.revision : undefined,
+        canon: archive?.enabled ? archive.profiles.filter(p => !handed.has(p.name)) : undefined, canonRevision: archive?.revision,
+    } : cardWiki;
+    return { wikiKey, wiki, memory, archive };
+}
+
+function getActiveCorpusAliases(cfg) {
+    const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
+    const meta = corporaMap.get(corpusId);
+    if (meta?.aliases && typeof meta.aliases === 'object') return meta.aliases;
+    const cachedAgent = localAgentsCache.get(corpusId);
+    if (cachedAgent?.aliases && typeof cachedAgent.aliases === 'object') return cachedAgent.aliases;
+    return {};
 }
 
 function buildPrePlotMessages(ctx, userMessage, hasExistingUserMessage = false) {
@@ -1170,62 +1357,21 @@ function buildPrePlotMessages(ctx, userMessage, hasExistingUserMessage = false) 
     ];
 }
 
-let loreRagRunning = false;
 let activeRetrievalAbort = null;
 const RETRIEVAL_IDLE_TIMEOUT_MS = 180000;
 const RETRIEVAL_MAX_TIMEOUT_MS = 600000;
-async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = false } = {}) {
+
+async function runLoreRetrieval(chat, signal, {
+    fastRecallBundle = null,
+    preloaded = null,
+    forPrePlot = false,
+    onProgress = updateRetrievalProgress,
+    getTimeoutReason = null,
+} = {}) {
     const cfg = getSettings();
     if (!cfg.enabled) {
         clearInjection(cfg);
-        return { ok: true, skip: true, promptText: '', snapshot: null };
-    }
-    if (loreRagRunning) {
-        // Abort stale in-flight retrieval instead of silently dropping the new turn.
-        if (activeRetrievalAbort) {
-            try { activeRetrievalAbort.abort(); } catch (_) {}
-        }
-        clearInjection(cfg);
-        return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
-    }
-    loreRagRunning = true;
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    activeRetrievalAbort = ctrl;
-    let timeoutReason = '';
-    let idleTimeoutId = null;
-    const cidForMode = (cfg.corpus || serverDefaultCorpus || '').trim();
-    const usesLocalProgress = isUsingLocalEngine(cfg) || (cidForMode && localPacksMap.has(cidForMode) && !corporaCache.some(c => c.id === cidForMode));
-    const triggerTimeoutAbort = (reason) => {
-        if (!ctrl || ctrl.signal.aborted) return;
-        timeoutReason = reason;
-        try { ctrl.abort(new Error(reason)); } catch (_) { try { ctrl.abort(); } catch (__) {} }
-    };
-    const armIdleTimeout = () => {
-        if (!ctrl || !usesLocalProgress) return;
-        if (idleTimeoutId) clearTimeout(idleTimeoutId);
-        idleTimeoutId = setTimeout(
-            () => triggerTimeoutAbort(`检索超时中止（连续 ${Math.round(RETRIEVAL_IDLE_TIMEOUT_MS / 1000)} 秒无进展）`),
-            RETRIEVAL_IDLE_TIMEOUT_MS
-        );
-    };
-    armIdleTimeout();
-    const maxTimeoutId = ctrl
-        ? setTimeout(
-            () => triggerTimeoutAbort(`检索超时中止（总耗时超过 ${Math.round(RETRIEVAL_MAX_TIMEOUT_MS / 1000)} 秒）`),
-            RETRIEVAL_MAX_TIMEOUT_MS
-        )
-        : null;
-    const onProgressWithKeepalive = (evt) => {
-        armIdleTimeout();
-        updateRetrievalProgress(evt);
-    };
-    let onExternalAbort = null;
-    if (ctrl && externalSignal) {
-        if (externalSignal.aborted) ctrl.abort();
-        else if (typeof externalSignal.addEventListener === 'function') {
-            onExternalAbort = () => { try { ctrl.abort(); } catch (_) {} };
-            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-        }
+        return { ok: true, agentHandled: false, skip: true, promptText: '', snapshot: null };
     }
     const clear = () => clearInjection(cfg);
     try {
@@ -1238,6 +1384,7 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
                 console.log('[LoreCodex] Reused current turn retrieval during Auto-Rewrite');
                 return {
                     ok: true,
+                    agentHandled: true,
                     reused: true,
                     skip: Boolean(lastRetrievalCache.skip),
                     promptText: lastRetrievalCache.promptText || '',
@@ -1245,13 +1392,13 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
                 };
             }
             console.log('[LoreCodex] Skipped duplicate search during Auto-Rewrite');
-            return { ok: true, reused: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+            return { ok: true, agentHandled: true, reused: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
         }
         // 读原始聊天记录：interceptor 传入的 chat 已套用仅作用于提示词的正则并拼入附件，内容和用户原话不一定一致。
-        const msgs = forPrePlot
+        const msgs = preloaded?.msgs || (forPrePlot
             ? (Array.isArray(chat) ? chat : [])
-            : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []));
-        const { query, onDemand, sessionRecall } = buildRetrievalInput(msgs, cfg.stripTags);
+            : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : [])));
+        const { query, onDemand, sessionRecall, externalRecall } = preloaded?.input || buildRetrievalInput(msgs, cfg.stripTags);
         if (!query) {
             if (!forPrePlot && lastRetrievalCache?.pendingPlotReuse && lastRetrievalCache.chatId === chatIdAtStart) {
                 lastRetrievalCache.pendingPlotReuse = false;
@@ -1259,6 +1406,7 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
                 console.log('[LoreCodex] Reused pre-plot retrieval for injected generation');
                 return {
                     ok: true,
+                    agentHandled: true,
                     reused: true,
                     skip: Boolean(lastRetrievalCache.skip),
                     promptText: lastRetrievalCache.promptText || '',
@@ -1266,11 +1414,20 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
                 };
             }
             clear();
-            return { ok: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+            return { ok: true, agentHandled: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
         }
-        const cacheKey = retrievalCacheKey(cfg, ctx, msgs);
+        const recentChat = collectRecentChat(msgs, cfg.recentTurns, cfg.stripTags);
+        const { wikiKey, wiki, memory, archive } = preloaded?.wikiState || await loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall);
+        if (signal?.aborted || currentWikiKey(getContext(), cfg) !== wikiKey || (getContext()?.chatId ?? '') !== chatIdAtStart) {
+            return { ok: false, agentHandled: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        }
+        const fastWbSig = Array.isArray(fastRecallBundle?.worldbookEntries)
+            ? fastRecallBundle.worldbookEntries.map((e) => e.id).join(',')
+            : '';
+        const wikiRevTuple = [wiki?.revision, wiki?.adaptationRevision, archive?.contentRevision ?? wiki?.canonRevision, memory?.state.hash, wiki?.session, externalRecall, fastWbSig];
+        const cacheKey = retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevTuple);
         const fallbackCoreKey = (!forPrePlot && Array.isArray(chat) && chat !== msgs)
-            ? retrievalCacheKey(cfg, ctx, chat)
+            ? retrievalCacheKey(cfg, ctx, chat, collectRecentChat(chat, cfg.recentTurns, cfg.stripTags), wikiKey, wikiRevTuple)
             : '';
         const matchedPrePlot = Boolean(
             !forPrePlot
@@ -1282,8 +1439,7 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
                 || (lastRetrievalCache.cleanQuery && query === lastRetrievalCache.cleanQuery)
             )
         );
-        if (matchedPrePlot || (cfg.reuseOnReroll !== false && cacheKey && lastRetrievalCache?.key === cacheKey)) {
-            // 推进前已检索或用户消息没变（重roll、继续、删掉回复后重发）：沿用上次结果，不再调用旁路模型。
+        if (matchedPrePlot || (cfg.reuseOnReroll !== false && !lastRetrievalCache?.fallback && cacheKey && lastRetrievalCache?.key === cacheKey)) {
             lastRetrievalCache.pendingPlotReuse = Boolean(forPrePlot);
             applyCachedRetrieval(cfg, lastRetrievalCache, clear);
             console.log(matchedPrePlot
@@ -1291,6 +1447,7 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
                 : '[LoreCodex] Reused the previous retrieval (same user message)');
             return {
                 ok: true,
+                agentHandled: true,
                 reused: true,
                 skip: Boolean(lastRetrievalCache.skip),
                 promptText: lastRetrievalCache.promptText || '',
@@ -1298,30 +1455,38 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
             };
         }
         lastRetrievalCache = null;
-        startRetrievalProgress(cfg);
-        await runTreeRetrieval(cfg, ctx, msgs, {
+        if (!retrievalProgress.el) startRetrievalProgress(cfg);
+        const turns = memory ? collectRecentChat(msgs.slice(0, memory.state.through + 1), cfg.recentTurns, cfg.stripTags) : recentChat;
+        const treeRes = await runTreeRetrieval(cfg, ctx, turns, {
             query,
             onDemand,
             sessionRecall,
+            externalRecall,
             clear,
             cacheKey,
-            signal: ctrl?.signal || null,
+            signal,
             chatIdAtStart,
-            onProgress: onProgressWithKeepalive,
-            getTimeoutReason: () => timeoutReason,
+            wikiKey,
+            wiki,
+            memory,
+            fastRecallBundle,
+            forPrePlot,
+            onProgress,
+            getTimeoutReason,
         });
-        if (lastRetrievalCache) {
-            lastRetrievalCache.cleanQuery = query;
-            if (forPrePlot) lastRetrievalCache.pendingPlotReuse = true;
-        }
         return {
-            ok: !ctrl?.signal?.aborted,
+            ok: Boolean(treeRes?.ok && !signal?.aborted),
+            agentHandled: Boolean(treeRes?.agentHandled),
             reused: false,
-            skip: Boolean(lastRetrievalCache ? lastRetrievalCache.skip : true),
-            promptText: lastRetrievalCache?.promptText || '',
+            skip: Boolean(treeRes ? treeRes.skip : true),
+            promptText: treeRes?.promptText || '',
             snapshot: lastInjectionSnapshot,
         };
     } catch (err) {
+        const timeoutReason = typeof getTimeoutReason === 'function' ? getTimeoutReason() : '';
+        if (signal?.aborted && !timeoutReason) {
+            return { ok: false, agentHandled: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        }
         console.warn('[LoreCodex] retrieval failed:', err);
         lastRetrievalCache = null;
         clear();
@@ -1330,7 +1495,7 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
             corpus_id: cid,
             corpus_name: corporaMap.get(cid)?.name || cid,
             skip: true,
-            reason: `连接服务端失败: ${err?.message || err}`,
+            reason: timeoutReason || `连接服务端失败: ${err?.message || err}`,
             took_ms: 0,
             turns: 0,
             max_order: normalizeMaxOrder(cfg.maxOrder) || null,
@@ -1339,16 +1504,9 @@ async function runLoreRetrieval(chat, { externalSignal = null, forPrePlot = fals
             outlines: [],
         };
         renderLastPreview(cfg);
-        return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        return { ok: false, agentHandled: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
     } finally {
-        if (idleTimeoutId) clearTimeout(idleTimeoutId);
-        if (maxTimeoutId) clearTimeout(maxTimeoutId);
-        if (onExternalAbort && externalSignal && typeof externalSignal.removeEventListener === 'function') {
-            externalSignal.removeEventListener('abort', onExternalAbort);
-        }
-        if (activeRetrievalAbort === ctrl) activeRetrievalAbort = null;
-        stopRetrievalProgress();
-        loreRagRunning = false;
+        if (!signal?.aborted) stopRetrievalProgress();
     }
 }
 
@@ -1437,7 +1595,7 @@ function renderLoreSensePreview() {
     const box = $('#lorecodex_loresense_status');
     if (!box || !box.length) return;
     if (!lastLoreSenseSnapshot) {
-        box.html('<div class="lorecodex-prog-sub">优先纯 Decision 全量决策 · 自动跳过外部纪要 · @D3 注入</div>');
+        box.html('<div class="lorecodex-prog-sub">开启后，根据对话自动挑选世界书内容。</div>');
         return;
     }
     const snap = lastLoreSenseSnapshot;
@@ -1452,11 +1610,11 @@ function renderLoreSensePreview() {
     const statusPill = snap.skipped || selected.length === 0
         ? `<span class="lorecodex-pill skip">未触发</span>`
         : `<span class="lorecodex-pill ok">命中 ${selected.length} 条</span>${snap.reused ? '<span class="lorecodex-pill" title="同一对话轮次复用缓存">缓存</span>' : ''}`;
-    const metaRight = `${Number(snap.tookMs) || 0}ms · ${escHtml(snap.modeUsed || 'auto')}`;
+    const metaRight = `${Number(snap.tookMs) || 0}ms · ${({ decision: '决策语义', rerank: '重排精选', llm: '旁路模型', local: '纯本地' })[snap.modeUsed] || '自动'}`;
 
     const summaryBits = [];
-    if (Number.isFinite(snap.activeGreenEntries)) summaryBits.push(`扫描 ${snap.activeGreenEntries} 条绿灯`);
-    if (snap.skillMetaCount > 0) summaryBits.push(`Skill ${snap.skillMetaCount}/${snap.activeGreenEntries}`);
+    if (Number.isFinite(snap.activeGreenEntries)) summaryBits.push(`查看 ${snap.activeGreenEntries} 条`);
+    if (snap.skillMetaCount > 0) summaryBits.push(`摘要 ${snap.skillMetaCount}/${snap.activeGreenEntries}`);
     if (injectedCount > 0) summaryBits.push(`注入 ${injectedCount} 条 / ${Number(snap.totalChars) || 0} 字`);
     if (snap.excludedCount > 0) summaryBits.push(`词法排除 ${snap.excludedCount} 条`);
 
@@ -1487,7 +1645,7 @@ function renderLoreSensePreview() {
                     <span class="lorecodex-muted" style="flex-shrink:0;">世界书</span>
                     ${statusPill}
                 </span>
-                <span class="lorecodex-muted" style="flex-shrink:0;">${metaRight}</span>
+                <span class="lorecodex-muted" style="flex-shrink:0;">${metaRight}${snap.fallbackNote ? ' · 已回退' : ''}</span>
             </summary>
             <div class="lorecodex-last-body">
                 ${summaryBits.length ? `<div class="lorecodex-muted">${escHtml(summaryBits.join(' · '))}</div>` : ''}
@@ -1551,9 +1709,9 @@ async function loadActiveStWorldbookEntries(ctx) {
 
 function resolveRawMessagesForTurn(ctx, chat, type) {
     const rawCtx = Array.isArray(ctx?.chat) && ctx.chat.length
-        ? ctx.chat.filter((m) => m && !m.is_system)
+        ? filterEffectiveMessages(ctx.chat).filter((m) => !m.is_system)
         : [];
-    const rawChat = Array.isArray(chat) ? chat.filter((m) => m && !m.is_system) : [];
+    const rawChat = filterEffectiveMessages(chat).filter((m) => !m.is_system);
     const raw = rawCtx.length ? rawCtx : rawChat;
     if (!raw.length) return [];
 
@@ -1570,40 +1728,63 @@ function resolveRawMessagesForTurn(ctx, chat, type) {
     return raw;
 }
 
-async function runLoreSenseWorldbook(chat, type = 'normal') {
+async function runLoreSenseWorldbook(chat, type, signal, { wiki = null, maxOrder = null, aliases = {}, deferInjection = false, onProgress = updateRetrievalProgress } = {}) {
     const cfg = getSettings();
-    if (!cfg.loreSenseEnabled) {
+    const wikiOnlyLocal = !cfg.loreSenseEnabled && deferInjection && Boolean(wiki);
+    if (!cfg.loreSenseEnabled && !wikiOnlyLocal) {
         clearLoreSenseInjection();
-        return;
+        return null;
     }
-    if (typeof runSemanticWorldbookSearch !== 'function') return;
+    if (typeof runSemanticWorldbookSearch !== 'function') return null;
 
     const ctx = getContext();
     const chatId = String(ctx?.chatId || 'default');
+    const entityResolver = typeof createEntityResolver === 'function' ? createEntityResolver(aliases) : null;
+    const wikiEntries = (wiki && typeof wikiToLoreSenseEntries === 'function')
+        ? wikiToLoreSenseEntries(wiki, { maxOrder, entityResolver })
+        : [];
+
     try {
-        const entries = await loadActiveStWorldbookEntries(ctx);
+        const stEntries = cfg.loreSenseEnabled ? await loadActiveStWorldbookEntries(ctx) : [];
+        if (signal.aborted) return null;
+        const entries = [...stEntries, ...wikiEntries];
         if (!entries.length) {
-            clearLoreSenseInjection();
-            lastLoreSenseSnapshot = { messageOnly: '未检测到激活的 ST 世界书' };
-            renderLoreSensePreview();
-            return;
+            if (!wikiOnlyLocal) {
+                clearLoreSenseInjection();
+                lastLoreSenseSnapshot = { messageOnly: '未检测到激活的 ST 世界书' };
+                renderLoreSensePreview();
+            }
+            return null;
         }
 
         const stateKey = `loresense_state:${chatId}`;
-        const runtimeState = await idbGetMeta(stateKey, {});
+        const runtimeState = wikiOnlyLocal ? {} : await idbGetMeta(stateKey, {});
+        if (signal.aborted) return null;
         const msgs = resolveRawMessagesForTurn(ctx, chat, type);
 
+        const senseSteps = [];
+        if (deferInjection) startRetrievalProgress(cfg);
         const result = await runSemanticWorldbookSearch({
+            signal,
+            onProgress: deferInjection ? step => {
+                if (signal.aborted) return;
+                senseSteps.push(step);
+                onProgress(step);
+            } : null,
             entries,
             chatMessages: msgs,
             runtimeState,
             config: {
-                mode: cfg.loreSenseMode || 'auto',
+                mode: wikiOnlyLocal ? 'local' : (cfg.loreSenseMode || 'auto'),
+                aliases,
                 vibeFloor: LORESENSE_DEFAULT_VIBE_FLOOR,
                 bypassCache: cfg.reuseOnReroll === false,
                 decisionBase: cfg.decisionBase || '',
                 decisionKeys: cfg.decisionKeys || '',
                 decisionModel: cfg.decisionModel || '',
+                rerankBase: cfg.rerankBase || '',
+                rerankKey: cfg.rerankKey || '',
+                rerankModel: cfg.rerankModel || '',
                 llmBase: cfg.chatBase || '',
                 llmKey: cfg.chatKey || '',
                 llmModel: cfg.chatModel || '',
@@ -1620,20 +1801,38 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
                 charName: ctx?.name2 || '',
                 userName: ctx?.name1 || '',
                 sceneNote: ctx?.chatMetadata?.note_prompt || '',
+                aliases,
             },
         });
 
         // Guard against CHAT_CHANGED race: drop stale results if user switched chats while retrieval was in flight.
-        if (String(getContext()?.chatId || 'default') !== chatId) return;
+        if (signal.aborted || String(getContext()?.chatId || 'default') !== chatId) return null;
 
-        if (result.nextRuntimeState) {
+        if (!wikiOnlyLocal && result.nextRuntimeState) {
             await idbSetMeta(stateKey, result.nextRuntimeState).catch(() => {});
+            if (signal.aborted) return null;
         }
 
-        const bookNames = new Set(entries.map((e) => e.bookName).filter(Boolean));
+        const fastRecall = typeof summarizeFastRecallForAgent === 'function'
+            ? summarizeFastRecallForAgent(result)
+            : null;
+
+        const senseTrace = { senseSteps, senseMs: result.tookMs };
+        if (wikiOnlyLocal) {
+            return { ...senseTrace, worldbookEntries: [], fastRecall, formattedFallback: null, skipped: result.skipped };
+        }
+
+        const isStWorldbookItem = (item) => {
+            const src = item?.entry?._bookSource || item?._bookSource || 'st';
+            return src !== 'wiki' && src !== 'canon';
+        };
+        const stSelected = (result.selected || []).filter(isStWorldbookItem);
+        const stPinned = (result.pinned || []).filter(isStWorldbookItem);
+        const stDropped = (result.dropped || []).filter(isStWorldbookItem);
+        const bookNames = new Set(stEntries.map((e) => e.bookName).filter(Boolean));
         const multiBook = bookNames.size > 1;
 
-        if (result.skipped) {
+        if (result.skipped || (!stSelected.length && !stPinned.length)) {
             clearLoreSenseInjection();
             lastLoreSenseSnapshot = {
                 skipped: true,
@@ -1641,7 +1840,7 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
                 modeUsed: result.modeUsed,
                 tookMs: result.tookMs,
                 reused: Boolean(result.reused),
-                activeGreenEntries: result.trace?.activeGreenEntries ?? entries.length,
+                activeGreenEntries: stEntries.filter((e) => !e.disabled && !e.disable && !e.constant).length,
                 skillMetaCount: result.trace?.skillMetaCount ?? 0,
                 excludedCount: result.trace?.excludedCount ?? 0,
                 fallbackNote: result.trace?.fallbackNote || '',
@@ -1649,17 +1848,17 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
                 totalChars: 0,
                 selected: [],
                 overflowed: [],
-                dropped: (result.dropped || []).map((it) => summarizeLoreSenseItem(it, { multiBook })),
+                dropped: stDropped.map((it) => summarizeLoreSenseItem(it, { multiBook })),
             };
             renderLoreSensePreview();
-            return;
+            return { ...senseTrace, worldbookEntries: [], fastRecall, formattedFallback: null, skipped: true };
         }
 
         const maxTotalChars = normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS);
         const maxEntries = normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES);
         const packed = packWorldbookEntries({
-            pinned: result.pinned,
-            selected: result.selected,
+            pinned: stPinned,
+            selected: stSelected,
             maxTotalChars,
             maxEntries,
             includeConstantInInjection: 'local',
@@ -1668,11 +1867,13 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
             xmlTag: LORESENSE_PROMPT_TAG,
             defaultDepth: LORESENSE_DEFAULT_DEPTH,
         });
-        if (formatted.text) {
-            loreSenseHadInjection = true;
-            setExtensionPrompt(LORESENSE_PROMPT_TAG, formatted.text, extension_prompt_types.IN_CHAT, formatted.depth, false, extension_prompt_roles.SYSTEM);
-        } else {
-            clearLoreSenseInjection();
+        if (!deferInjection) {
+            if (formatted.text) {
+                loreSenseHadInjection = true;
+                setExtensionPrompt(LORESENSE_PROMPT_TAG, formatted.text, extension_prompt_types.IN_CHAT, formatted.depth, false, extension_prompt_roles.SYSTEM);
+            } else {
+                clearLoreSenseInjection();
+            }
         }
         lastLoreSenseSnapshot = {
             skipped: false,
@@ -1680,36 +1881,298 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
             modeUsed: result.modeUsed,
             tookMs: result.tookMs,
             reused: Boolean(result.reused),
-            activeGreenEntries: result.trace?.activeGreenEntries ?? entries.length,
+            activeGreenEntries: stEntries.filter((e) => !e.disabled && !e.disable && !e.constant).length,
             skillMetaCount: result.trace?.skillMetaCount ?? 0,
             excludedCount: result.trace?.excludedCount ?? 0,
             fallbackNote: result.trace?.fallbackNote || '',
             injectedCount: packed.injectedEntries.length,
             totalChars: packed.totalChars,
-            selected: (result.selected || []).map((it) => summarizeLoreSenseItem(it, { multiBook })),
+            selected: stSelected.map((it) => summarizeLoreSenseItem(it, { multiBook })),
             overflowed: (packed.overflowedEntries || []).map((it) => summarizeLoreSenseItem(it, { multiBook })),
-            dropped: (result.dropped || []).map((it) => summarizeLoreSenseItem(it, { multiBook })),
+            dropped: stDropped.map((it) => summarizeLoreSenseItem(it, { multiBook })),
         };
         renderLoreSensePreview();
         console.log(
-            `[LoreCodex/LoreSense] Selected ${lastLoreSenseSnapshot.selected.length}/${lastLoreSenseSnapshot.activeGreenEntries} entries (${result.tookMs}ms, mode=${result.modeUsed}${result.reused ? ', cached' : ''})`,
+            `[LoreCodex/LoreSense] Selected ${lastLoreSenseSnapshot.selected.length}/${lastLoreSenseSnapshot.activeGreenEntries} worldbook entries (${result.tookMs}ms, mode=${result.modeUsed}${result.reused ? ', cached' : ''}${deferInjection ? ', deferred->agent' : ''})`,
             lastLoreSenseSnapshot,
         );
+        return {
+            ...senseTrace, worldbookEntries: packed.injectedEntries,
+            fastRecall,
+            formattedFallback: formatted,
+            skipped: false,
+        };
     } catch (err) {
+        if (signal.aborted) return null;
         console.warn('[LoreCodex/LoreSense]', err);
-        clearLoreSenseInjection();
-        lastLoreSenseSnapshot = { messageOnly: `检索异常已清空: ${err?.message || '未知错误'}`, error: true };
-        renderLoreSensePreview();
+        if (!wikiOnlyLocal) {
+            clearLoreSenseInjection();
+            lastLoreSenseSnapshot = { messageOnly: `检索异常已清空: ${err?.message || '未知错误'}`, error: true };
+            renderLoreSensePreview();
+        }
+        return null;
     }
 }
 
 // ST generate_interceptor（见 manifest.json）：在用户消息写入之后、提示词组装之前执行，dry run 不会调用。
+const corpusResearch = new Map();
+const checkedCanonNames = new Map();
+
+async function openCorpusResearch(corpus, cfg, stored) {
+    const canonKey = canonStorageKey(corpus);
+    if (!canonKey) return {};
+    const archive = stored || await idbGetMeta(canonKey, { revision: 0, enabled: false, profiles: [] });
+    const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+    const local = isUsingLocalEngine(cfg);
+    const server = getServerBase(cfg);
+    const cached = corpusResearch.get(corpus);
+    if (cached && cached.archive.revision === archive.revision && cached.maxOrder === maxOrder &&
+        cached.local === local && cached.server === server) return cached.ready;
+
+    // Share idle queues and concurrent opens too, so editor and chat serialize their writes.
+    const ready = createCorpusResearch(corpus, canonKey, archive, maxOrder, local, server);
+    corpusResearch.set(corpus, { archive, maxOrder, local, server, ready });
+    try {
+        return await ready;
+    } catch (error) {
+        if (corpusResearch.get(corpus)?.ready === ready) corpusResearch.delete(corpus);
+        throw error;
+    }
+}
+
+async function createCorpusResearch(corpus, canonKey, archive, maxOrder, local, server) {
+    const { openResearchJob, openBatchResearchQueue } = await import('./canon_jobs.js');
+    let research = await openResearchJob({
+        key: 'research:' + canonKey, maxOrder, load: idbGetMeta, save: idbSetMeta,
+        request: async (state, signal) => {
+            const current = getSettings();
+            if (wikiCorpus(current) !== corpus || isUsingLocalEngine(current) !== local ||
+                (!local && getServerBase(current) !== server) || normalizeMaxOrder(current.maxOrder) !== state.maxOrder) {
+                throw new Error('书库、引擎或剧情进度已切换，研究已暂停。');
+            }
+            const result = await executeTreeSearchRequest(current, {
+                corpus, query: state.name, canonResearch: state, disableMemoryWrite: true,
+                maxOrder: state.maxOrder ?? undefined, apiConfig: buildApiConfig(current),
+            }, { signal });
+            return result?.canon_progress;
+        },
+    });
+    const batchQueue = await openBatchResearchQueue({
+        key: 'canon_queue:' + JSON.stringify(corpus), job: research, load: idbGetMeta, save: idbSetMeta,
+        getPrior: name => archive.profiles.find(p => p.name === name),
+        onComplete: async ({ name, facts, card, audit, lockedSections }) => {
+            const drafts = archive.drafts || [];
+            if (drafts.some(p => p.name === name)) throw new Error('已有同名待审阅档案，请先处理。');
+            const next = { ...archive, revision: archive.revision + 1,
+                drafts: [...drafts, { name, facts, card, audit, lockedSections }] };
+            if (!await idbSetMeta(canonKey, next, { expectedRevision: archive.revision })) {
+                throw new Error('待审阅档案保存失败，请重新打开。');
+            }
+            Object.assign(archive, next);
+        },
+    });
+    // Reopened dialogs share the active queue's draft identities and job between requests.
+    if (batchQueue) {
+        if (batchEditors.has(batchQueue)) ({ archive, research } = batchEditors.get(batchQueue));
+        else batchEditors.set(batchQueue, { archive, research });
+    }
+    return { archive, research, batchQueue };
+}
+
+async function queueMissingCanon(cfg, corpus, archive, query, fastRecall) {
+    const aliases = localAgentsCache.get(corpus)?.config?.aliases || getActiveCorpusAliases(cfg);
+    const entityResolver = createEntityResolver(aliases);
+    const mentioned = [...(fastRecall?.mentionedEntities || []), ...entityResolver.findMentionedEntityIds(query)];
+    if (!checkedCanonNames.has(corpus)) checkedCanonNames.set(corpus, new Set());
+    const checked = checkedCanonNames.get(corpus);
+    const fresh = mentioned.filter(name => !checked.has(entityResolver.resolveId(name)));
+    if (!fresh.length) return;
+
+    const { batchQueue } = await openCorpusResearch(corpus, cfg, archive);
+    const queued = archive.queue?.items || archive.queue || [];
+    const missing = detectMissingCanonEntities({
+        mentionedEntities: fresh, entityResolver, canonProfiles: archive.profiles,
+        queuedNames: [...queued, ...batchQueue.getState().items].map(item => item.name ?? item),
+    });
+    if (missing.length) await batchQueue.enqueue(missing);
+    for (const name of fresh) checked.add(entityResolver.resolveId(name));
+    if (missing.length && cfg.autoQueueMissingCanon === 'auto') {
+        let running;
+        const unsubscribe = batchQueue.subscribe((_, active) => { running = active; });
+        unsubscribe();
+        if (!running) await batchQueue.start(batchQueue.getState()?.options || { mode: 'create' });
+    }
+}
+
+async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = null, forPrePlot = false } = {}) {
+    // Unified pipeline owns the same generation. Late completions must not clear a newer prompt.
+    activeRetrievalAbort?.abort();
+    const ctrl = new AbortController();
+    activeRetrievalAbort = ctrl;
+    ctrl.signal.addEventListener('abort', stopRetrievalProgress, { once: true });
+
+    const cfg = getSettings();
+    let timeoutReason = '';
+    let idleTimeoutId = null;
+    const cidForMode = (cfg.corpus || serverDefaultCorpus || '').trim();
+    const usesLocalProgress = isUsingLocalEngine(cfg) || (cidForMode && localPacksMap.has(cidForMode) && !corporaCache.some(c => c.id === cidForMode));
+    const triggerTimeoutAbort = (reason) => {
+        if (ctrl.signal.aborted) return;
+        timeoutReason = reason;
+        try { ctrl.abort(new Error(reason)); } catch (_) { try { ctrl.abort(); } catch (__) {} }
+    };
+    const armIdleTimeout = () => {
+        if (!usesLocalProgress) return;
+        if (idleTimeoutId) clearTimeout(idleTimeoutId);
+        idleTimeoutId = setTimeout(
+            () => triggerTimeoutAbort(`检索超时中止（连续 ${Math.round(RETRIEVAL_IDLE_TIMEOUT_MS / 1000)} 秒无进展）`),
+            RETRIEVAL_IDLE_TIMEOUT_MS,
+        );
+    };
+    armIdleTimeout();
+    const maxTimeoutId = setTimeout(
+        () => triggerTimeoutAbort(`检索超时中止（总耗时超过 ${Math.round(RETRIEVAL_MAX_TIMEOUT_MS / 1000)} 秒）`),
+        RETRIEVAL_MAX_TIMEOUT_MS,
+    );
+    const onProgressWithKeepalive = (evt) => {
+        armIdleTimeout();
+        updateRetrievalProgress(evt);
+    };
+    let onExternalAbort = null;
+    if (externalSignal) {
+        if (externalSignal.aborted) ctrl.abort();
+        else if (typeof externalSignal.addEventListener === 'function') {
+            onExternalAbort = () => { try { ctrl.abort(); } catch (_) {} };
+            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+    }
+
+    try {
+        const clear = () => clearInjection(cfg);
+        if (!cfg.enabled) {
+            clear();
+            if (!forPrePlot) {
+                await runLoreSenseWorldbook(chat, type, ctrl.signal, {
+                    aliases: getActiveCorpusAliases(cfg),
+                    deferInjection: false,
+                    onProgress: onProgressWithKeepalive,
+                });
+            }
+            return { ok: true, skip: true, promptText: '', snapshot: null };
+        }
+
+        const ctx = getContext();
+        const chatIdAtStart = ctx?.chatId ?? '';
+
+        if (!forPrePlot && isAutoRewriteTurn(ctx, chat)) {
+            if (lastRetrievalCache && lastRetrievalCache.chatId === chatIdAtStart) {
+                lastRetrievalCache.pendingPlotReuse = false;
+                applyCachedRetrieval(cfg, lastRetrievalCache, clear);
+                console.log('[LoreCodex] Reused current turn retrieval during Auto-Rewrite');
+                return {
+                    ok: true,
+                    reused: true,
+                    skip: Boolean(lastRetrievalCache.skip),
+                    promptText: lastRetrievalCache.promptText || '',
+                    snapshot: lastInjectionSnapshot,
+                };
+            }
+            console.log('[LoreCodex] Skipped duplicate search during Auto-Rewrite');
+            return { ok: true, reused: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        }
+
+        const msgs = forPrePlot
+            ? (Array.isArray(chat) ? chat : [])
+            : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []));
+        const input = buildRetrievalInput(msgs, cfg.stripTags);
+
+        if (!forPrePlot && lastRetrievalCache?.pendingPlotReuse && lastRetrievalCache.chatId === chatIdAtStart) {
+            if (!input.query || (lastRetrievalCache.cleanQuery && input.query === lastRetrievalCache.cleanQuery)) {
+                lastRetrievalCache.pendingPlotReuse = false;
+                applyCachedRetrieval(cfg, lastRetrievalCache, clear);
+                console.log(input.query
+                    ? '[LoreCodex] Reused pre-plot retrieval for main generation'
+                    : '[LoreCodex] Reused pre-plot retrieval for injected generation');
+                return {
+                    ok: true,
+                    reused: true,
+                    skip: Boolean(lastRetrievalCache.skip),
+                    promptText: lastRetrievalCache.promptText || '',
+                    snapshot: lastInjectionSnapshot,
+                };
+            }
+        }
+
+        const wikiState = input.query
+            ? await loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, input.externalRecall)
+            : { wikiKey: '', wiki: null, memory: null, archive: null };
+        if (ctrl.signal.aborted && !timeoutReason) {
+            return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        }
+
+        // Stage 1: Unified LoreSense fast recall across ST worldbooks, card Wiki, and canon profiles.
+        const fastRecallBundle = ctrl.signal.aborted ? null : await runLoreSenseWorldbook(chat, type, ctrl.signal, {
+            wiki: wikiState.wiki,
+            maxOrder: normalizeMaxOrder(cfg.maxOrder),
+            aliases: getActiveCorpusAliases(cfg),
+            deferInjection: true,
+            onProgress: onProgressWithKeepalive,
+        });
+        if (ctrl.signal.aborted && !timeoutReason) {
+            return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        }
+
+        // Stage 2: Tree Agent unified decision + single prompt assembly.
+        const retrievalRes = await runLoreRetrieval(chat, ctrl.signal, {
+            fastRecallBundle,
+            preloaded: { msgs, input, wikiState },
+            forPrePlot,
+            onProgress: onProgressWithKeepalive,
+            getTimeoutReason: () => (activeRetrievalAbort === ctrl ? timeoutReason : ''),
+        }).catch((e) => {
+            console.warn('[LoreCodex]', e);
+            return { ok: false, agentHandled: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        });
+
+        // Graceful fallback: if Tree Agent failed/skipped due to empty query or network error while LoreSense succeeded, inject worldbook fallback.
+        if (!retrievalRes.agentHandled && !ctrl.signal.aborted && fastRecallBundle?.formattedFallback?.text) {
+            loreSenseHadInjection = true;
+            setExtensionPrompt(
+                LORESENSE_PROMPT_TAG,
+                fastRecallBundle.formattedFallback.text,
+                extension_prompt_types.IN_CHAT,
+                fastRecallBundle.formattedFallback.depth,
+                false,
+                extension_prompt_roles.SYSTEM,
+            );
+        }
+
+        if (!forPrePlot && !ctrl.signal.aborted && wikiState.archive?.enabled &&
+            (cfg.autoQueueMissingCanon === 'queue' || cfg.autoQueueMissingCanon === 'auto')) {
+            const corpus = wikiCorpus(cfg);
+            if (corpus) setTimeout(() => {
+                if (wikiCorpus(cfg) !== corpus || cfg.autoQueueMissingCanon === 'off') return;
+                void queueMissingCanon(cfg, corpus, wikiState.archive, input.query, fastRecallBundle?.fastRecall).catch(() => {});
+            }, 0);
+        }
+
+        return retrievalRes;
+    } finally {
+        if (idleTimeoutId) clearTimeout(idleTimeoutId);
+        if (maxTimeoutId) clearTimeout(maxTimeoutId);
+        if (onExternalAbort && externalSignal && typeof externalSignal.removeEventListener === 'function') {
+            externalSignal.removeEventListener('abort', onExternalAbort);
+        }
+        if (activeRetrievalAbort === ctrl) {
+            stopRetrievalProgress();
+            activeRetrievalAbort = null;
+        }
+    }
+}
+
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
     if (type === 'quiet') return;
-    await Promise.allSettled([
-        runLoreRetrieval(chat).catch((e) => console.warn('[LoreCodex]', e)),
-        runLoreSenseWorldbook(chat, type),
-    ]);
+    await runUnifiedTurnPipeline(chat, { type });
 };
 // 供数据库剧情推进等前置规划插件在改写用户输入前提前检索原作走向，并在紧随其后的正式生成中零重复复用。
 globalThis.LoreCodexAPI = {
@@ -1721,7 +2184,14 @@ globalThis.LoreCodexAPI = {
             }
             const ctx = getContext();
             const msgs = buildPrePlotMessages(ctx, userMessage, Boolean(hasExistingUserMessage));
-            return await runLoreRetrieval(msgs, { externalSignal: signal || null, forPrePlot: true });
+            const res = await runUnifiedTurnPipeline(msgs, { type: 'normal', externalSignal: signal || null, forPrePlot: true });
+            return {
+                ok: Boolean(res?.ok),
+                reused: Boolean(res?.reused),
+                skip: Boolean(res ? res.skip : true),
+                promptText: res?.promptText || '',
+                snapshot: lastInjectionSnapshot,
+            };
         } catch (e) {
             console.warn('[LoreCodex] pre-plot retrieval failed:', e);
             return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
@@ -1798,11 +2268,12 @@ jQuery(async () => {
         $('#lorecodex_preplot').prop('checked', cfg.retrieveBeforePlot !== false);
         $('#lorecodex_loresense_enabled').prop('checked', Boolean(cfg.loreSenseEnabled));
         const validLsModes = new Set(['auto', 'decision', 'local']);
+        $('#lorecodex_missing_canon').val(['queue', 'auto'].includes(cfg.autoQueueMissingCanon) ? cfg.autoQueueMissingCanon : 'off');
         $('#lorecodex_loresense_mode').val(validLsModes.has(cfg.loreSenseMode) ? cfg.loreSenseMode : 'auto');
         $('#lorecodex_loresense_max_chars').val(normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS));
         $('#lorecodex_loresense_max_entries').val(normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES));
         $('#lorecodex_corpus').val(cfg.corpus || '');
-        const needsApi = !String(cfg.chatBase || '').trim() || !String(cfg.chatModel || '').trim();
+        const needsApi = !String(cfg.chatBase || '').trim() || (isUsingLocalEngine(cfg) && !String(cfg.chatKey || '').trim());
         $('#lorecodex_api_banner').toggle(needsApi);
         const badges = [];
         if (cfg.retrievalMode === 'low-cost') badges.push('低成本单轮');
@@ -1982,6 +2453,7 @@ jQuery(async () => {
 
     let unboundBaseline = null;
     eventSource.on(event_types.CHAT_CHANGED, () => {
+        document.getElementById('lorecodex_wiki_dialog')?.close();
         if (activeRetrievalAbort) {
             try { activeRetrievalAbort.abort(); } catch (_) {}
         }
@@ -2201,38 +2673,83 @@ jQuery(async () => {
                 </div>
 
                 <div id="lorecodex_api_banner" class="lorecodex-api-banner" style="display:none;">
-                    <span>尚未配置旁路模型 API</span>
+                    <span>未配置旁路模型，将按配置使用决策、重排或纯本地检索</span>
                     <button type="button" id="lorecodex_go_api" class="lorecodex-ghost-btn sm">去配置</button>
                 </div>
 
-                <div id="lorecodex_loresense_box" class="lorecodex-sec">
+                <div class="lorecodex-sec lorecodex-resources">
                     <div class="lorecodex-conn-bar">
-                        <span class="lorecodex-prog-title">世界书语义接管 (LoreSense)</span>
-                        <label class="lorecodex-switch" title="并行对 ST 激活的世界书做全量语义感知与防出戏门控（复用上方 API 配置）">
-                            <input id="lorecodex_loresense_enabled" type="checkbox" ${cfg.loreSenseEnabled ? 'checked' : ''} />
-                            <span class="lorecodex-switch-track"></span>
-                            <span class="lorecodex-switch-label">启用</span>
-                        </label>
+                        <div><strong>原作人物图鉴</strong><div class="lorecodex-muted">同一书库的角色卡共享</div></div>
+                        <button type="button" id="lorecodex_canon_open" data-resource="canon" class="lorecodex-ghost-btn">打开图鉴</button>
                     </div>
-                    <div class="lorecodex-row" style="flex-wrap:nowrap;">
-                        <select id="lorecodex_loresense_mode" class="text_pole" style="flex:1;min-width:0;">
-                            <option value="auto">自动（优先 Decision）</option>
-                            <option value="decision">纯 Decision（推荐）</option>
-                            <option value="local">纯本地（零 API）</option>
-                        </select>
-                        <button type="button" id="lorecodex_loresense_build_skill" class="lorecodex-ghost-btn sm" title="用旁路 LLM 为当前激活的世界书批量生成并缓存 Skill 摘要与触发时机（增量跳过已有条目，不改写原世界书文件）">建 Skill</button>
-                    </div>
-                    <div class="lorecodex-ls-limits">
-                        <label class="lorecodex-ls-limit-field" title="单轮世界书注入总字数安全上限（绝不截断单条正文；0 = 不限）">
-                            <span>字数上限</span>
-                            <input id="lorecodex_loresense_max_chars" type="number" min="0" step="1000" class="text_pole" placeholder="0=不限" />
+                    <details class="lorecodex-adv">
+                        <summary>配置教程 · 如何检索原文？</summary>
+                        <div class="lorecodex-muted"><strong>不建议开启「本卡 Wiki」和「世界书智能感知」。</strong> 前者可能重复注入人设，后者可能漏掉作者设定的触发内容。保留酒馆原生世界书即可。</div>
+                        <div class="lorecodex-muted">同人改编可在「原作人物图鉴」打开已保存的人物，点「本卡适配」，按需勾选世界观和人物范例。审核保存后仅在当前卡与书库的单人深度多轮检索中使用。上述两项保持关闭即可。</div>
+                        <div class="lorecodex-muted">首次使用只需启用 LoreCodex，选好已建目录的原作书库，保留「深度多轮翻树」。无需导入角色卡或改动原世界书。</div>
+                        <div class="lorecodex-muted"><strong>以前开过本卡 Wiki？</strong> 在「高级选项 → 本卡 Wiki」打开 Wiki，展开「读取与改稿权限」，取消勾选「允许多轮 Agent 读取本卡 Wiki」，点击「保存本卡 Wiki」。已有页面会保留。</div>
+                        <div class="lorecodex-muted"><strong>也不需要其他资料？</strong> 按需关闭以下功能。</div>
+                        <ul class="lorecodex-muted">
+                            <li>打开图鉴，关闭「允许 Agent 读取图鉴」。同一书库的所有角色卡都会受影响。将下方「高级选项 → 聊天建档」设为「关闭」。</li>
+                            <li>如启用过本卡适配，在图鉴中逐个打开标有「本卡适配已启用」的人物，点击「本卡适配 → 停用并保留」。</li>
+                            <li>在「高级选项」中查看便签，点击「停用并保留摘录」。若显示「开启本局记忆」，保持原样。</li>
+                            <li>在「高级选项」中关闭「世界书智能感知」，保留顶部的「启用」。酒馆自身仍可加载世界书。</li>
+                        </ul>
+                        <div class="lorecodex-muted"><strong>验证</strong> 发一条新消息，询问已读剧情中的具体台词，展开「命中」查看场景。关闭 Wiki 后仍可能附带记忆导读或大纲，目前没有只发送逐字原文的开关。</div>
+                    </details>
+                    <details class="lorecodex-adv">
+                        <summary>高级选项</summary>
+                        <div class="lorecodex-muted"><strong>本卡 Wiki 和世界书智能感知目前效果不稳定，建议保持关闭。</strong> 这两项默认关闭，收起此栏不会停用已开启的功能。原著检索和人物图鉴都不需要开启这两项。</div>
+                        <div class="lorecodex-conn-bar">
+                            <div><strong>本卡 Wiki</strong><div class="lorecodex-muted">仅本卡和当前书库可用</div></div>
+                            <button type="button" id="lorecodex_wiki_open" data-resource="wiki" class="lorecodex-ghost-btn">打开 Wiki</button>
+                        </div>
+                        <div class="lorecodex-conn-bar">
+                            <div><strong>本局记忆便签</strong><div class="lorecodex-muted">仅当前聊天可用</div></div>
+                            <button type="button" id="lorecodex_memory_open" data-resource="memory" class="lorecodex-ghost-btn">查看便签</button>
+                        </div>
+                        <label class="lorecodex-conn-bar">聊天建档
+                            <select id="lorecodex_missing_canon" class="text_pole" style="flex:1;min-width:0;">
+                                <option value="off">关闭（默认）</option>
+                                <option value="queue">先记下名字</option>
+                                <option value="auto">自动在后台建档</option>
+                            </select>
                         </label>
-                        <label class="lorecodex-ls-limit-field" title="单轮最多选入的绿灯世界书条数（按相关性从高到低；0 = 不限）">
-                            <span>条数上限</span>
-                            <input id="lorecodex_loresense_max_entries" type="number" min="0" step="1" class="text_pole" placeholder="0=不限" />
-                        </label>
-                    </div>
-                    <div id="lorecodex_loresense_status"></div>
+                        <div class="lorecodex-muted">聊天中遇到没有档案的人物时，按这里的选择处理。</div>
+                        <div id="lorecodex_loresense_box" class="lorecodex-sec">
+                            <div class="lorecodex-conn-bar">
+                                <span class="lorecodex-prog-title">世界书智能感知</span>
+                                <label class="lorecodex-switch" title="根据对话挑选相关的世界书内容">
+                                    <input id="lorecodex_loresense_enabled" type="checkbox" ${cfg.loreSenseEnabled ? 'checked' : ''} />
+                                    <span class="lorecodex-switch-track"></span>
+                                    <span class="lorecodex-switch-label">启用</span>
+                                </label>
+                            </div>
+                            <div id="lorecodex_loresense_status"></div>
+                            <details class="lorecodex-adv">
+                                <summary>感知模式与上限</summary>
+                                <div class="lorecodex-row">
+                                    <select id="lorecodex_loresense_mode" aria-label="感知模式" class="text_pole" style="flex:1;min-width:0;">
+                                        <option value="auto">自动（决策 → 重排 → 旁路 → 本地）</option>
+                                        <option value="decision">智能语义精选</option>
+                                        <option value="local">纯本地（不调 API）</option>
+                                    </select>
+                                    <button type="button" id="lorecodex_loresense_build_skill" class="lorecodex-ghost-btn sm" title="调用 API 为已启用的世界书补充摘要，不修改原文件">建立世界书摘要</button>
+                                </div>
+                                <div class="lorecodex-ls-limits">
+                                    <label class="lorecodex-ls-limit-field" title="每轮最多使用多少字，不截断单条正文（0 = 不限）">
+                                        <span>字数上限</span>
+                                        <input id="lorecodex_loresense_max_chars" type="number" min="0" step="1000" class="text_pole" placeholder="0=不限" />
+                                    </label>
+                                    <label class="lorecodex-ls-limit-field" title="每轮最多使用多少条（0 = 不限）">
+                                        <span>条数上限</span>
+                                        <input id="lorecodex_loresense_max_entries" type="number" min="0" step="1" class="text_pole" placeholder="0=不限" />
+                                    </label>
+                                </div>
+                                <div class="lorecodex-muted">每轮上限填 0 表示不限。</div>
+                            </details>
+                        </div>
+                    </details>
                 </div>
 
                 <div id="lorecodex_last_preview" class="lorecodex-sec"></div>
@@ -2245,6 +2762,125 @@ jQuery(async () => {
     </div>`;
 
     $('#extensions_settings2').append(html);
+    $('.lorecodex-resources [data-resource]').on('click', async (event, initialName) => {
+        const initialTab = event.currentTarget.dataset.resource;
+        const ctx = getContext();
+        const key = currentWikiKey(ctx, cfg);
+        const corpus = wikiCorpus(cfg);
+        if (initialTab === 'canon' && !corpus) return toastr.warning('请先选择书库。');
+        if (initialTab !== 'canon' && !key) return toastr.warning('请先打开单个角色的聊天。');
+        try {
+            const { openWikiEditor } = await import('./wiki_editor.js');
+            const chatId = ctx?.chatId;
+            const sessionKey = sessionStorageKey(key, chatId);
+            const canonKey = canonStorageKey(corpus);
+            const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+            const local = isUsingLocalEngine(cfg);
+            const server = getServerBase(cfg);
+            const { archive, research, batchQueue } = await openCorpusResearch(corpus, cfg);
+            const session = sessionKey ? await idbGetMeta(sessionKey, { revision: 0, enabled: false, history: [] }) : null;
+            const wiki = key ? await idbGetMeta(key, null) : null;
+            const adaptations = key && corpus ? await idbGetMeta(cardRoleKey(key), { revision: 0, roles: [] }) : null;
+            let savedRevision = wiki?.revision ?? 0;
+            const isCurrent = () => corpus === wikiCorpus(cfg) && key === currentWikiKey(getContext(), cfg) && chatId === getContext()?.chatId;
+            if (!isCurrent()) return;
+            const invalidate = () => {
+                activeRetrievalAbort?.abort();
+                lastRetrievalCache = lastInjectionSnapshot = null;
+                clearInjection(cfg);
+                renderLastPreview(cfg);
+            };
+            const snap = key ? lastInjectionSnapshot : null;
+            const readScene = async (id, signal) => {
+                if (!isCurrent() || normalizeMaxOrder(cfg.maxOrder) !== maxOrder) throw new Error('聊天或进度已变化，请重新打开。');
+                if (!/^[\w.-]{1,80}$/.test(id)) return null;
+                if (local) return (await getLocalAgent(corpus))?.getSceneText(id, { maxOrder });
+                const params = new URLSearchParams({ corpus, id });
+                if (maxOrder !== null) params.set('maxOrder', maxOrder);
+                const response = await fetch(server + '/tree-scene?' + params, { signal });
+                return response.ok ? response.json() : null;
+            };
+            const loadCharacters = async (name, signal) => {
+                if (!isCurrent() || normalizeMaxOrder(cfg.maxOrder) !== maxOrder) throw new Error('聊天或进度已变化，请重新打开。');
+                if (local) return (await getLocalAgent(corpus))?.getCharacterIndex({ maxOrder, name });
+                const params = new URLSearchParams({ corpus });
+                if (name) params.set('name', name);
+                if (maxOrder !== null) params.set('maxOrder', maxOrder);
+                const response = await fetch(server + '/tree-characters?' + params, { signal });
+                if (!response.ok) throw new Error('人物索引不可用，请检查书库或更新服务端。');
+                return response.json();
+            };
+            openWikiEditor({
+                initialTab, initialName, loadCharacters,
+                recentPeople: snap?.wikiKey === key ? snap.characterLookups : [],
+                card: key ? ctx.characters[ctx.characterId] : null, wiki, worldInfoMod,
+                st: { worldInfoMod, headers: stGetRequestHeaders, saveSettings: scriptMod.saveSettings },
+                adaptations,
+                adaptationApi: () => {
+                    if (!isCurrent() || normalizeMaxOrder(cfg.maxOrder) !== maxOrder) throw new Error('聊天或进度已变化，请重新打开。');
+                    return buildApiConfig(cfg);
+                },
+                saveAdaptations: async roles => {
+                    if (!isCurrent() || normalizeMaxOrder(cfg.maxOrder) !== maxOrder) throw new Error('聊天或进度已变化，请重新打开。');
+                    const next = { revision: adaptations.revision + 1, roles };
+                    if (!await idbSetMeta(cardRoleKey(key), next, { expectedRevision: adaptations.revision })) {
+                        throw new Error('保存失败或本卡适配已变化，请重新打开。');
+                    }
+                    Object.assign(adaptations, next);
+                    if (isCurrent()) invalidate();
+                },
+                archive, corpus, research, batchQueue, maxOrder, readScene,
+                canonDraft: snap?.wikiKey === key && snap.canonRevision === archive?.revision ? snap.canonDraft : null,
+                saveArchive: async (enabled, profiles, resolvedDraft) => {
+                    if (!isCurrent()) throw new Error('聊天已切换，请重新打开。');
+                    const next = { enabled, profiles, revision: archive.revision + 1, contentRevision: archive.revision + 1,
+                        drafts: (archive.drafts || []).filter(p => p !== resolvedDraft) };
+                    if (profiles.length > 150 || new TextEncoder().encode(JSON.stringify(profiles)).length > 350000) throw new Error('原作档案容量已满。');
+                    if (!await idbSetMeta(canonKey, next, { expectedRevision: archive.revision })) throw new Error('原作档案已变化或保存失败，请重新打开。');
+                    Object.assign(archive, next);
+                    if (isCurrent()) invalidate();
+                },
+                importCanon: async (input, signal) => {
+                    if (!isCurrent() || input?.format !== 'lorecodex-canon-v1' || !Array.isArray(input.facts) ||
+                        !input.facts.length) throw new Error('请选择原作档案 .canon.json 文件。');
+                    const agent = local ? await getLocalAgent(corpus) : null;
+                    const scenes = new Map();
+                    for (const row of input.facts) {
+                        const id = String(row?.node_id || '');
+                        if (!scenes.has(id)) scenes.set(id, await readScene(id, signal));
+                    }
+                    let aliases = local ? (agent?.getAliases?.(input.name) || []) : [];
+                    let result = verifyCanonProfile(input, id => scenes.get(id), aliases);
+                    if (!local && (!result || result.facts.length !== input.facts.length) && input.name) {
+                        const cfgRes = await fetch(`${getServerBase(cfg)}/corpora/${encodeURIComponent(corpus)}/config`, { signal }).catch(() => null);
+                        if (cfgRes?.ok) {
+                            const cData = await cfgRes.json().catch(() => null);
+                            const low = String(input.name).trim().toLowerCase();
+                            aliases = (cData?.aliases || []).filter(g => Array.isArray(g) && g.some(x => String(x || '').trim().toLowerCase() === low)).flat();
+                            result = verifyCanonProfile(input, id => scenes.get(id), aliases);
+                        }
+                    }
+                    if (!isCurrent() || result?.facts.length !== input.facts.length) throw new Error('档案证据未全部匹配，请核对书库和防剧透进度。');
+                    return result;
+                },
+                session: session && { enabled: session.enabled, items: sessionState(ctx.chat || [], session).items, decisionMemory: decisionMemoryActive() },
+                saveSession: async (enabled, reset) => {
+                    if (!isCurrent()) throw new Error('聊天已切换，请重新打开。');
+                    const next = { enabled, revision: session.revision + 1, history: reset ? [] : session.history };
+                    if (!await idbSetMeta(sessionKey, next, { expectedRevision: session.revision })) throw new Error('本局记忆保存失败或已变化，请重新打开。');
+                    Object.assign(session, next);
+                    if (isCurrent()) invalidate();
+                },
+                draft: snap?.wikiKey === key && snap.wikiRevision === wiki?.revision ? snap.wikiDraft : null,
+                save: async next => {
+                    if (!isCurrent()) throw new Error('聊天已切换，请重新打开。');
+                    if (!await idbSetMeta(key, next, { expectedRevision: savedRevision })) throw new Error('保存失败或 Wiki 已变化，请重新打开。');
+                    savedRevision = next.revision;
+                    if (isCurrent()) invalidate();
+                },
+            });
+        } catch (e) { toastr.error(e.message); }
+    });
     renderConnStatus(initialOk);
     renderCorpusDropdown();
     syncUiFromCfg();
@@ -2388,6 +3024,11 @@ jQuery(async () => {
         if (!cfg.loreSenseEnabled) clearLoreSenseInjection();
     });
 
+    $('#lorecodex_missing_canon').on('change', function () {
+        cfg.autoQueueMissingCanon = this.value;
+        saveSettingsDebounced();
+    });
+
     $('#lorecodex_loresense_mode').on('change', function () {
         cfg.loreSenseMode = String($(this).val() || 'auto');
         saveSettingsDebounced();
@@ -2424,7 +3065,7 @@ jQuery(async () => {
         }
         const books = await loadActiveStWorldbookBooks(getContext());
         if (!books.length) {
-            lastLoreSenseSnapshot = { messageOnly: '未检测到激活的 ST 世界书，无法构建 Skill 元数据' };
+            lastLoreSenseSnapshot = { messageOnly: '请先启用一本世界书。' };
             renderLoreSensePreview();
             return;
         }
@@ -2456,7 +3097,7 @@ jQuery(async () => {
                     },
                     onProgress: (p) => {
                         lastLoreSenseSnapshot = {
-                            messageOnly: `正在构建「${book.name}」Skill 元数据 ${p.done}/${p.total}（成功 ${p.built}${p.failed ? ` · 失败 ${p.failed}` : ''}）`,
+                            messageOnly: `正在构建「${book.name}」摘要 ${p.done}/${p.total}（成功 ${p.built}${p.failed ? ` · 失败 ${p.failed}` : ''}）`,
                         };
                         renderLoreSensePreview();
                     },
@@ -2477,22 +3118,22 @@ jQuery(async () => {
             clearLoreSenseSwipeCache?.();
             const covered = totalNative + totalCached + totalBuilt;
             if (wasAborted) {
-                lastLoreSenseSnapshot = { messageOnly: `已停止 Skill 构建：本次新增 ${totalBuilt} 条，已自动缓存（覆盖 ${covered}/${totalGreen}）` };
+                lastLoreSenseSnapshot = { messageOnly: `已停止生成摘要：本次新增 ${totalBuilt} 条，已自动缓存（覆盖 ${covered}/${totalGreen}）` };
             } else if (totalBuilt === 0 && totalFailed === 0) {
-                lastLoreSenseSnapshot = { messageOnly: `当前世界书均已有 Skill 元数据（覆盖 ${covered}/${totalGreen}，无需重复构建）` };
+                lastLoreSenseSnapshot = { messageOnly: `当前世界书均已有摘要（覆盖 ${covered}/${totalGreen}，无需重复构建）` };
             } else {
                 lastLoreSenseSnapshot = {
-                    messageOnly: `Skill 构建完成：新增 ${totalBuilt} 条${totalFailed ? `，失败 ${totalFailed} 条` : ''}（总覆盖 ${covered}/${totalGreen}）`,
+                    messageOnly: `摘要生成完成：新增 ${totalBuilt} 条${totalFailed ? `，失败 ${totalFailed} 条` : ''}（总覆盖 ${covered}/${totalGreen}）`,
                     error: totalBuilt === 0 && totalFailed > 0,
                 };
             }
             renderLoreSensePreview();
         } catch (err) {
-            lastLoreSenseSnapshot = { messageOnly: `Skill 构建失败: ${err?.message || '未知错误'}`, error: true };
+            lastLoreSenseSnapshot = { messageOnly: `摘要生成失败: ${err?.message || '未知错误'}`, error: true };
             renderLoreSensePreview();
         } finally {
             loreSenseSkillAbort = null;
-            $btn.text('建 Skill');
+            $btn.text('建立世界书摘要');
         }
     });
 
@@ -2586,7 +3227,11 @@ jQuery(async () => {
         if (!msg || typeof msg !== 'object') return;
         const targetOrigin = ev.origin && ev.origin !== 'null' ? ev.origin : window.location.origin;
 
-        if (msg.type === 'lorecodex:st-get-settings') {
+        if (msg.type === 'lorecodex:open-canon') {
+            if (ev.origin !== new URL(iframe.src).origin || msg.corpusId !== wikiCorpus(cfg) ||
+                typeof msg.name !== 'string' || !msg.name.trim() || msg.name.length > 48) return;
+            $('#lorecodex_canon_open').trigger('click', [msg.name]);
+        } else if (msg.type === 'lorecodex:st-get-settings') {
             ev.source.postMessage({ type: 'lorecodex:st-settings', settings: getStSettingsPayload() }, targetOrigin);
         } else if (msg.type === 'lorecodex:st-save-settings' && msg.patch && typeof msg.patch === 'object') {
             const p = msg.patch;

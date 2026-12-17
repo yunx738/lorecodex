@@ -117,6 +117,9 @@ User query + alias expansion + millisecond full-text Grep / Librarian Notebook h
 
 ## Quick Start (SillyTavern & TauriTavern)
 
+> [!WARNING]
+> **Keep 本卡 Wiki (Card Wiki) and 世界书智能感知 (LoreSense) off for now.** Card Wiki can duplicate character details already supplied by the original worldbook. LoreSense may miss entries the author intended to trigger by keyword. Keep the original worldbook active. Source retrieval and character profiles work independently of both options.
+
 Runs purely in the browser by default—no backend process required on desktop or mobile TauriTavern.
 
 1. **Install the extension**: In SillyTavern or TauriTavern, open **Extensions → Install Extension** and paste:
@@ -131,14 +134,20 @@ Runs purely in the browser by default—no backend process required on desktop o
 
 ---
 
+## Card-specific character profiles (v4.1.0)
+
+In a solo chat, open a saved, fully unlocked character in the original character library and choose **本卡适配**. Preview and select a few saved Wiki pages, character card fields or bound worldbook entries. Generating a draft sends the name, original profile and selected material to your configured retrieval model. Review the proposed identity and relationships, then save to enable. You can also write the profile manually using two or more distinct Markdown level-two headings.
+
+The approved profile is available to multi-turn retrieval across chats with the same card and corpus. It stays separate from the shared original and the author's worldbook. Leave automatic Wiki reading and LoreSense off. Use **停用并保留** to disable an adaptation separately.
+
 ## Release Packages & Agent Integrations (DeepSeek Harness / MCP / Skill)
 
 [**GitHub Releases**](https://github.com/lena13144/lorecodex/releases) provides **4 standalone packages** so you only download what you need:
 
-1. **`lorecodex-sillytavern-tauritavern-extension-v4.0.0.zip`** — Frontend extension for SillyTavern & TauriTavern (mobile/desktop): sidebar card, IndexedDB / `st-files` dual-storage engine, pure Agentic Search & zero-vector Decision fast engine (scene-level `±1` `characters`/`arc_ids` hard-pruning, automatic multi-key sharding, character timeline), Workshop & `.loreindex.json` anchor stitching, custom retrieval prompt, embedded workbench UI, in-browser TXT/GB18030/EPUB/JSON builders, LLM directory upgrader, and `demo-chronicles.lorepack.json`.
-2. **`lorecodex-cloud-builder-kit-v4.0.0.zip`** — Zero-dependency Python scripts (`build_novel.py`, `build_lore.py`, `slice_batches.py`, `pack_lorepack.py`) plus `AGENT_INSTRUCTIONS.md`. Upload alongside your novel to a cloud AI task (Gemini / Claude / Grok / Qoder / WorkBuddy, etc.) to produce a `.lorepack.json` without an external API key.
-3. **`lorecodex-agent-dsh-mcp-plugin-v4.0.0.zip`** — Agent-only bundle containing the **DeepSeek Harness (`@deepseek-ai/dsh` / Cordis)** plugin (`src/dsh_plugin.js` + `cordis.patch.yml`), zero-dependency **MCP stdio server** (`src/mcp_server.js`), and **Agent Skill** (`skills/lorecodex/SKILL.md`), exposing 9 tools (`lorecodex_list_corpora`, `lorecodex_list_series`, `lorecodex_list_arcs`, `lorecodex_expand_arc`, `lorecodex_grep_scenes`, `lorecodex_read_scenes`, `lorecodex_build_corpus`, `lorecodex_update_index_meta`, and `lorecodex_ask_agent`).
-4. **`lorecodex-full-server-workbench-v4.0.0.zip`** — Full package with the optional Node HTTP server (`src/server.js`, also useful for bypassing browser CORS on custom API relays), Python CLI builders (`builders/`, with web/MediaWiki noise stripping and `--h1-is-volume` / `--strip-block` / `--allow-noisy`), standalone workbench UI, SillyTavern extension, and agent integrations.
+1. **`lorecodex-sillytavern-tauritavern-extension-v4.2.0.zip`** — Frontend extension for SillyTavern & TauriTavern (mobile/desktop): sidebar card, IndexedDB / `st-files` dual-storage engine, pure Agentic Search & zero-vector Decision fast engine (scene-level `±1` `characters`/`arc_ids` hard-pruning, automatic multi-key sharding, character timeline), Workshop & `.loreindex.json` anchor stitching, custom retrieval prompt, embedded workbench UI, in-browser TXT/GB18030/EPUB/JSON builders, LLM directory upgrader, and `demo-chronicles.lorepack.json`.
+2. **`lorecodex-cloud-builder-kit-v4.2.0.zip`** — Zero-dependency Python scripts (`build_novel.py`, `build_lore.py`, `slice_batches.py`, `pack_lorepack.py`) plus `AGENT_INSTRUCTIONS.md`. Upload alongside your novel to a cloud AI task (Gemini / Claude / Grok / Qoder / WorkBuddy, etc.) to produce a `.lorepack.json` without an external API key.
+3. **`lorecodex-agent-dsh-mcp-plugin-v4.2.0.zip`** — Agent-only bundle containing the **DeepSeek Harness (`@deepseek-ai/dsh` / Cordis)** plugin (`src/dsh_plugin.js` + `cordis.patch.yml`), zero-dependency **MCP stdio server** (`src/mcp_server.js`), and **Agent Skill** (`skills/lorecodex/SKILL.md`), exposing 9 tools (`lorecodex_list_corpora`, `lorecodex_list_series`, `lorecodex_list_arcs`, `lorecodex_expand_arc`, `lorecodex_grep_scenes`, `lorecodex_read_scenes`, `lorecodex_build_corpus`, `lorecodex_update_index_meta`, and `lorecodex_ask_agent`).
+4. **`lorecodex-full-server-workbench-v4.2.0.zip`** — Full package with the optional Node HTTP server (`src/server.js`, also useful for bypassing browser CORS on custom API relays), Python CLI builders (`builders/`, with web/MediaWiki noise stripping and `--h1-is-volume` / `--strip-block` / `--allow-noisy`), standalone workbench UI, SillyTavern extension, and agent integrations.
 
 ```bash
 # Install directly into DeepSeek Harness (dsh)
@@ -146,6 +155,28 @@ dsh plugin --profile web add "github:lena13144/lorecodex"
 ```
 
 ---
+
+## Character Wiki (source checkout)
+
+**We recommend leaving Card Wiki and LoreSense off.** The import instructions below are for users maintaining existing Wiki pages.
+
+Use the standalone WebUI to build and browse corpora. The in-chat workspace has searchable directories for shared profiles and card pages, plus four memory notes per chat. Review the rendered role card under 扮演卡, edit its Markdown and switch to 原著证据 without losing edits. 查看原幕 opens the source scene and highlights the quote. The latest cited scene gates the whole profile. Editing the card preserves its evidence.
+
+In a single-character Tavern chat, open **LoreCodex → 高级选项 → 本卡 Wiki → 打开 Wiki**, import a `.wiki.json` pack, card entry or Markdown page, enable reading and save. Packs add pages without replacing local edits. Conflicting IDs cancel the entire import. The multi-turn retrieval agent sees the visible page directory, calls `read_wiki` on demand, and selects previously read pages for the writing model. Explicit names also trigger the matching 扮演速记 section or, when absent, an approved visible role card, even when the agent skips retrieval. Optional edit suggestions require review. Pages are local to the character and corpus. Server mode sends the current Wiki to your configured LoreCodex server. Group chats and single-pass mode do not use this feature.
+
+The cast directory works before the first profile is saved. Search by name or alias and open a character to inspect up to 60 matching scenes within the current spoiler limit. In multi-turn mode, enable 允许 Agent 读取图鉴 to check explicitly named characters per turn. The agent receives available profile IDs, matching card-page IDs and normally up to 720 characters of visible source text per missing profile. For a short single-character entrance, the agent prioritizes approved sections or reads up to three 900-character source windows. It uses at most two model rounds and one output scene. This adds input tokens without an extra model request. Research starts only when requested. Server installations need the matching `/tree-characters` endpoint.
+
+**原作人物图鉴** stores original character profiles separately by corpus ID. Enter a name, pick a research mode (`首次建档`, `增量维护`, or `深度研究`) with turn/token/time/cost budgets, and run background checkpointed research without the current chat or card (continues when the dialog closes, with pause/stop/resume), or import a `.canon.json` file. Review each citation and approve to share the profile across cards using that corpus; long dossiers split automatically into multiple read-on-demand pages. When enabled, the agent can also propose a profile during regular retrieval. Verified proposals persist in the local review queue until accepted or dismissed. The agent cannot use pending drafts. Review speaker attribution and chronology before approving. Each profile needs evidence for both identity and personal memories. The agent rechecks quotations and progress limits before reuse. A matching quote alone cannot establish who spoke or knew something. Server mode sends the archive to your configured server.
+
+Use **人物模板** or unique Markdown `##` headings for section reads. A proposed change to a structured page must target a single section the agent has read. Locking prevents edit proposals and leaves the section readable. Use separate progress-gated pages for spoilers.
+
+If you already use a memory extension, leave **本局记忆** off (the default). The agent can use `AM1234(summary)` hints from a `# 记忆召回` block in the latest raw user message. That marker or a `<recall>` tag pauses built-in memory for the turn, even with bare IDs. A loaded and enabled Decision Memory plugin also takes precedence. Card imports skip common AM-coded and TavernDB entries. Other formats may go undetected. LoreCodex never writes back to the external plugin.
+
+For chats without another memory plugin, enable **本局记忆** per chat. The retrieval agent can store one exact quote per turn from the previous assistant reply or current user message. Four slots track state, commitments, facts and changes in knowledge. Quotes include the speaker and message position. Edits invalidate affected quotes. Up to 100 updates are retained for rollback. These turns skip corpus run history and librarian writes. Server mode sends prior excerpts to the configured server.
+
+### Optional external editing
+
+Use the MCP or dsh integration to maintain local Markdown drafts without building a corpus. Try the [sample card](examples/wiki/lan.json). Preview a JSON or PNG card or ST worldbook with `lorecodex_wiki_import`, then repeat with its `import_token`. Use a separate `source_id` per book. Read the index and individual sources with `lorecodex_wiki_read`. Save a page with `lorecodex_wiki_edit` using the latest Wiki revision and all source references. Reimport flags stale pages without rewriting them. Open `corpora/.wikis/<wiki_id>/index.md` to browse the drafts. The tools leave the original card and chat prompts unchanged.
 
 ## Verification
 
