@@ -1,5 +1,5 @@
 import { wikiStorageKey, canonStorageKey, canonPage, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles } from './engine/role_wiki.js';
-import { createStoryOracleBridge, normalizeWarmupTurns, normalizeIntervalTurns, normalizeLookaheadSteps } from './oracle_bridge.js';
+import { createStoryOracleBridge, normalizeLookaheadSteps } from './oracle_bridge.js';
 
 const stRootUrl = new URL(
     import.meta.url.includes('/scripts/extensions/')
@@ -115,10 +115,6 @@ const defaultSettings = {
     loreSenseMode: 'auto',
     loreSenseMaxChars: 16000,
     loreSenseMaxEntries: 0,
-    autoOutlineTakeover: false,
-    independentOutlineAudit: true,
-    autoOutlineWarmupTurns: 3,
-    autoOutlineIntervalTurns: 6,
     lookaheadSteps: 2,
 };
 
@@ -134,7 +130,6 @@ let lastInjectionSnapshot = null;
 // 重生成时只忽略最后一条用户消息之后的回复，前文编辑必须使缓存失效。
 let lastRetrievalCache = null;
 let lastOrchestrationSnapshot = null;
-let syncDrawerOracleUiHook = null;
 
 const batchEditors = new WeakMap();
 
@@ -2346,6 +2341,7 @@ function updateOrchestrationSnapshotFromSearchData({ cfg, ctx, chatId, corpusId,
         wiki,
         temporalGate?.currentMaxOrder ?? effectiveMaxOrder ?? normalizeMaxOrder(cfg.maxOrder),
     );
+    const unlockedContextText = [unlockedEvidenceDigest, canonCharacterDigest].filter(Boolean).join('\n\n');
 
     lastOrchestrationSnapshot = {
         schemaVersion: 1,
@@ -2360,15 +2356,18 @@ function updateOrchestrationSnapshotFromSearchData({ cfg, ctx, chatId, corpusId,
         activePlotGuides,
         unlockedEvidenceDigest,
         canonCharacterDigest,
+        unlockedContextText,
+        orchestrationBlockText: '',
         updatedAt: Date.now(),
     };
-    oracleBridge.updateCachedOracleProviderBlock(lastOrchestrationSnapshot);
+    lastOrchestrationSnapshot.orchestrationBlockText = oracleBridge.updateCachedOracleProviderBlock(lastOrchestrationSnapshot);
     return lastOrchestrationSnapshot;
 }
 
 async function prepareOraclePlanning({
     mode = 'outline',
     userText = '',
+    lookaheadSteps: requestedLookaheadSteps = null,
     arc = null,
     waypoint = null,
     ctx: overrideCtx = null,
@@ -2403,7 +2402,7 @@ async function prepareOraclePlanning({
     const authorStyleOverride = corpusId
         ? await idbGetMeta(`style_profile:${corpusId}`, null).catch(() => null)
         : null;
-    const lookaheadSteps = normalizeLookaheadSteps(cfg.lookaheadSteps, 2);
+    const lookaheadSteps = normalizeLookaheadSteps(requestedLookaheadSteps ?? cfg.lookaheadSteps, 2);
     const fateDirectorArc = arc || oracleBridge.readFateDirectorActiveArc(ctx);
     const maxOrder = normalizeMaxOrder(cfg.maxOrder);
 
@@ -2459,6 +2458,10 @@ async function prepareOraclePlanning({
         wikiState.wiki,
         fallback.temporalGate?.currentMaxOrder ?? maxOrder,
     );
+    const unlockedEvidenceDigest = lastInjectionSnapshot && !lastInjectionSnapshot.skip
+        ? buildUnlockedEvidenceDigest(lastInjectionSnapshot)
+        : '';
+    const unlockedContextText = [unlockedEvidenceDigest, canonCharacterDigest].filter(Boolean).join('\n\n');
     lastOrchestrationSnapshot = {
         schemaVersion: 1,
         enabled: Boolean(cfg.enabled),
@@ -2470,14 +2473,14 @@ async function prepareOraclePlanning({
         authorStyle: fallback.authorStyle,
         activePlotGuide,
         activePlotGuides,
-        unlockedEvidenceDigest: lastInjectionSnapshot && !lastInjectionSnapshot.skip
-            ? buildUnlockedEvidenceDigest(lastInjectionSnapshot)
-            : '',
+        unlockedEvidenceDigest,
         canonCharacterDigest,
+        unlockedContextText,
+        orchestrationBlockText: '',
         mode,
         updatedAt: Date.now(),
     };
-    oracleBridge.updateCachedOracleProviderBlock(lastOrchestrationSnapshot);
+    lastOrchestrationSnapshot.orchestrationBlockText = oracleBridge.updateCachedOracleProviderBlock(lastOrchestrationSnapshot);
     return lastOrchestrationSnapshot;
 }
 
@@ -2511,11 +2514,16 @@ function buildSyncRewriteContext() {
             activePlotGuides,
             unlockedEvidenceDigest: lastOrchestrationSnapshot.unlockedEvidenceDigest || '',
             canonCharacterDigest: lastOrchestrationSnapshot.canonCharacterDigest || '',
+            unlockedContextText: lastOrchestrationSnapshot.unlockedContextText || '',
+            orchestrationBlockText: lastOrchestrationSnapshot.orchestrationBlockText || oracleBridge.getCachedOracleProviderBlock(),
         };
     }
 
     const fallback = buildFallbackAuthorAndHorizon(cfg, ctx, corpusId);
     const corpusMeta = corporaMap.get(corpusId) || localPacksMap.get(corpusId)?.config || null;
+    const unlockedEvidenceDigest = lastInjectionSnapshot && !lastInjectionSnapshot.skip
+        ? buildUnlockedEvidenceDigest(lastInjectionSnapshot)
+        : '';
     return {
         schemaVersion: 1,
         enabled: Boolean(cfg.enabled),
@@ -2526,56 +2534,31 @@ function buildSyncRewriteContext() {
         authorStyle: fallback.authorStyle,
         activePlotGuide,
         activePlotGuides,
-        unlockedEvidenceDigest: lastInjectionSnapshot && !lastInjectionSnapshot.skip
-            ? buildUnlockedEvidenceDigest(lastInjectionSnapshot)
-            : '',
+        unlockedEvidenceDigest,
         canonCharacterDigest: '',
+        unlockedContextText: unlockedEvidenceDigest,
+        orchestrationBlockText: oracleBridge.getCachedOracleProviderBlock(),
     };
 }
 
 const oracleBridge = createStoryOracleBridge({
-    getSettings,
-    saveSettingsDebounced,
     getContext,
     worldInfoMod,
-    isIgnoredSyntheticMessage,
-    getRequestHeaders: stGetRequestHeaders,
-    extensionSettings: extension_settings,
-    prepareOraclePlanning,
-    onSettingsChanged: () => {
-        if (typeof syncDrawerOracleUiHook === 'function') syncDrawerOracleUiHook();
-    },
 });
 
-// Synchronously attach to StoryOracleAPI if already initialized, and listen for `story-oracle-ready`
-// BEFORE `story-oracle-outline` (loading_order 101) registers its `outline` mode asynchronously.
-if (globalThis.StoryOracleAPI) {
-    oracleBridge.attachStoryOracleBridge(globalThis.StoryOracleAPI);
-}
-if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-    document.addEventListener('story-oracle-ready', (ev) => {
-        oracleBridge.attachStoryOracleBridge(ev?.detail || globalThis.StoryOracleAPI);
+oracleBridge.registerContextProvider();
+if (eventSource && typeof eventSource.on === 'function' && event_types?.CHAT_CHANGED) {
+    eventSource.on(event_types.CHAT_CHANGED, () => {
+        lastOrchestrationSnapshot = null;
+        oracleBridge.onChatChanged();
     });
-}
-if (eventSource && typeof eventSource.on === 'function') {
-    if (event_types?.MESSAGE_RECEIVED) {
-        eventSource.on(event_types.MESSAGE_RECEIVED, (messageId, type) => (
-            oracleBridge.onMainMessageReceived(messageId, type).catch(() => {})
-        ));
-    }
-    if (event_types?.CHAT_CHANGED) {
-        eventSource.on(event_types.CHAT_CHANGED, () => {
-            lastOrchestrationSnapshot = null;
-            oracleBridge.onChatChanged();
-        });
-    }
 }
 
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
     if (type === 'quiet') return;
     await runUnifiedTurnPipeline(chat, { type });
 };
-// 供数据库剧情推进、Story Oracle 大纲编排及 SillyTavern-Auto-Rewrite 协同调用。
+// 供数据库剧情推进、故事神谕（Story Oracle）及 SillyTavern-Auto-Rewrite 协同调用（纯原著检索与写作风格参考提供方）。
 globalThis.LoreCodexAPI = {
     async retrieveBeforePlot({ userMessage = '', hasExistingUserMessage = false, signal = null } = {}) {
         try {
@@ -2614,10 +2597,6 @@ globalThis.LoreCodexAPI = {
     getRewriteContext: () => buildSyncRewriteContext(),
     getOracleProviderBlock: () => oracleBridge.getCachedOracleProviderBlock(),
     refreshActivePlotGuide: (overrideCtx = null) => oracleBridge.readActivePlotGuide(overrideCtx || getContext()),
-    setAutoOutlineTakeover: (enabled, opts) => oracleBridge.setAutoOutlineTakeover(enabled, opts),
-    setIndependentOutlineAudit: (enabled, opts) => oracleBridge.setIndependentOutlineAudit(enabled, opts),
-    runAutoOutlineNow: (opts) => oracleBridge.runAutoOutlineNow(opts),
-    syncBuiltinOutlineTemplates: (opts) => oracleBridge.syncBuiltinTemplates(opts),
 };
 // 仅供离线测试（scripts/verify_st_extension.mjs）在不挂载设置面板时加载书库。
 globalThis.__loreCodexTestHooks = {
@@ -2668,10 +2647,6 @@ jQuery(async () => {
             customHeader: cfg.customHeader || '',
             customPriorityRule: cfg.customPriorityRule || '',
             stripTags: cfg.stripTags || '',
-            autoOutlineTakeover: Boolean(cfg.autoOutlineTakeover),
-            independentOutlineAudit: cfg.independentOutlineAudit !== false,
-            autoOutlineWarmupTurns: normalizeWarmupTurns(cfg.autoOutlineWarmupTurns, 3),
-            autoOutlineIntervalTurns: normalizeIntervalTurns(cfg.autoOutlineIntervalTurns, 6),
             lookaheadSteps: normalizeLookaheadSteps(cfg.lookaheadSteps, 2),
             charKey,
             charBinding: charKey ? (cfg.charBindings?.[charKey] || null) : null,
@@ -2688,15 +2663,6 @@ jQuery(async () => {
         $('#lorecodex_loresense_max_chars').val(normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS));
         $('#lorecodex_loresense_max_entries').val(normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES));
         $('#lorecodex_corpus').val(cfg.corpus || '');
-        const autoOn = Boolean(cfg.autoOutlineTakeover);
-        const auditOn = cfg.independentOutlineAudit !== false;
-        $('#lorecodex_auto_outline_btn')
-            .toggleClass('active', autoOn)
-            .attr('aria-pressed', String(autoOn))
-            .text(autoOn ? '自动更新大纲：已开启' : '自动更新大纲：已关闭');
-        $('#lorecodex_independent_audit').prop('checked', auditOn);
-        $('#lorecodex_warmup_turns').val(normalizeWarmupTurns(cfg.autoOutlineWarmupTurns, 3));
-        $('#lorecodex_interval_turns').val(normalizeIntervalTurns(cfg.autoOutlineIntervalTurns, 6));
         $('#lorecodex_lookahead_steps').val(normalizeLookaheadSteps(cfg.lookaheadSteps, 2));
         const needsApi = !String(cfg.chatBase || '').trim() || (isUsingLocalEngine(cfg) && !String(cfg.chatKey || '').trim());
         $('#lorecodex_api_banner').toggle(needsApi);
@@ -2704,7 +2670,6 @@ jQuery(async () => {
         if (cfg.retrievalMode === 'low-cost') badges.push('低成本单轮');
         if (Number(cfg.maxOrder) > 0) badges.push(`防剧透≤${cfg.maxOrder}`);
         if (String(cfg.pov || '').trim()) badges.push(`视角:${String(cfg.pov).trim()}`);
-        if (autoOn) badges.push('自动更新大纲');
         const badgeWrap = $('#lorecodex_active_badges');
         if (badges.length) {
             badgeWrap.html(
@@ -3106,41 +3071,16 @@ jQuery(async () => {
                 </div>
 
                 <div id="lorecodex_oracle_box" class="lorecodex-sec">
-                    <div class="lorecodex-conn-bar" style="flex-wrap:wrap;gap:6px;">
-                        <div>
-                            <strong>剧情大纲联动 · Story Oracle</strong>
-                            <div class="lorecodex-muted">原著进度衔接 · 原作写作风格 · 生成后独立复核</div>
+                    <div class="lorecodex-conn-bar" style="gap:8px;align-items:center;">
+                        <div style="min-width:0;">
+                            <strong>故事神谕联动</strong>
+                            <div class="lorecodex-muted">LoreCodex 仅提供原著章节、人物设定与写作风格检索；大纲编写模型与自动更新请在「故事神谕 → 大纲」面板内设置。</div>
                         </div>
-                        <button type="button" id="lorecodex_auto_outline_btn" class="lorecodex-ghost-btn sm${cfg.autoOutlineTakeover ? ' active' : ''}" aria-pressed="${Boolean(cfg.autoOutlineTakeover)}">${cfg.autoOutlineTakeover ? '自动更新大纲：已开启' : '自动更新大纲：已关闭'}</button>
-                    </div>
-                    <div class="lorecodex-row" style="justify-content:space-between;align-items:center;margin-top:4px;gap:6px;flex-wrap:wrap;">
-                        <label class="lorecodex-switch" title="开启后每次生成大纲都会额外复核一次，检查人物言行是否贴合原有性格、事件规模是否符合原作风格，以及是否把后续章节的重要情节提前写出">
-                            <input id="lorecodex_independent_audit" type="checkbox" ${cfg.independentOutlineAudit !== false ? 'checked' : ''} />
-                            <span class="lorecodex-switch-track"></span>
-                            <span class="lorecodex-switch-label">生成后独立复核大纲</span>
+                        <label class="lorecodex-ls-limit-field" style="flex-shrink:0;min-width:110px;" title="向后参考多少个章节序的目录摘要以避免前后矛盾（只读目录摘要，绝不读取后续原文）">
+                            <span>后续剧情参考范围</span>
+                            <input id="lorecodex_lookahead_steps" type="number" min="1" max="5" step="1" class="text_pole" value="${normalizeLookaheadSteps(cfg.lookaheadSteps, 2)}" />
                         </label>
-                        <div class="lorecodex-row" style="gap:5px;">
-                            <button type="button" id="lorecodex_outline_run_now" class="lorecodex-ghost-btn sm" title="立即结合当前对话与原著进度生成一次本章大纲并写入剧情指导世界书">立即生成大纲</button>
-                            <button type="button" id="lorecodex_sync_outline_tpls" class="lorecodex-ghost-btn sm" title="将内置的沙盒导演、分卷和分篇大纲模板与预设同步到 Story Oracle">同步内置大纲模板</button>
-                        </div>
                     </div>
-                    <details class="lorecodex-adv" style="margin-top:4px;">
-                        <summary>开局延后轮数 · 每章间隔轮数 · 后续剧情参考范围</summary>
-                        <div class="lorecodex-ls-limits" style="margin-top:6px;">
-                            <label class="lorecodex-ls-limit-field" title="新开局尚未有本章剧情指导时，至少完成多少轮正式对话后才自动生成首章（0 = 首章仅手动生成）">
-                                <span>开局延后轮数</span>
-                                <input id="lorecodex_warmup_turns" type="number" min="0" max="20" step="1" class="text_pole" value="${normalizeWarmupTurns(cfg.autoOutlineWarmupTurns, 3)}" />
-                            </label>
-                            <label class="lorecodex-ls-limit-field" title="已有当前章剧情指导后，每满多少轮正式对话自动生成下一章大纲">
-                                <span>每章间隔轮数</span>
-                                <input id="lorecodex_interval_turns" type="number" min="1" max="30" step="1" class="text_pole" value="${normalizeIntervalTurns(cfg.autoOutlineIntervalTurns, 6)}" />
-                            </label>
-                            <label class="lorecodex-ls-limit-field" title="向后参考多少个章节序的目录摘要以避免前后矛盾（只读目录摘要，绝不读取后续原文）">
-                                <span>后续剧情参考范围</span>
-                                <input id="lorecodex_lookahead_steps" type="number" min="1" max="5" step="1" class="text_pole" value="${normalizeLookaheadSteps(cfg.lookaheadSteps, 2)}" />
-                            </label>
-                        </div>
-                    </details>
                 </div>
 
                 <div class="lorecodex-sec lorecodex-resources">
@@ -3470,57 +3410,9 @@ jQuery(async () => {
         }
     };
 
-    syncDrawerOracleUiHook = syncUiFromCfg;
-
     $('#lorecodex_enabled').on('change', function () {
         cfg.enabled = $(this).prop('checked');
         saveSettingsDebounced();
-    });
-
-    $('#lorecodex_auto_outline_btn').on('click', function () {
-        oracleBridge.setAutoOutlineTakeover(!cfg.autoOutlineTakeover);
-        syncUiFromCfg();
-    });
-
-    $('#lorecodex_independent_audit').on('change', function () {
-        oracleBridge.setIndependentOutlineAudit($(this).prop('checked'), { silentToast: true });
-        syncUiFromCfg();
-    });
-
-    $('#lorecodex_outline_run_now').on('click', async function () {
-        const $btn = $(this);
-        $btn.prop('disabled', true);
-        try {
-            await oracleBridge.runAutoOutlineNow({ reason: 'drawer_manual' });
-        } finally {
-            $btn.prop('disabled', false);
-        }
-    });
-
-    $('#lorecodex_sync_outline_tpls').on('click', async function () {
-        const $btn = $(this);
-        $btn.prop('disabled', true);
-        try {
-            await oracleBridge.syncBuiltinTemplates({ silentToast: false });
-        } finally {
-            $btn.prop('disabled', false);
-        }
-    });
-
-    $('#lorecodex_warmup_turns').on('change', function () {
-        const next = normalizeWarmupTurns($(this).val(), 3);
-        cfg.autoOutlineWarmupTurns = next;
-        $(this).val(next);
-        saveSettingsDebounced();
-        oracleBridge.syncAllControlUis();
-    });
-
-    $('#lorecodex_interval_turns').on('change', function () {
-        const next = normalizeIntervalTurns($(this).val(), 6);
-        cfg.autoOutlineIntervalTurns = next;
-        $(this).val(next);
-        saveSettingsDebounced();
-        oracleBridge.syncAllControlUis();
     });
 
     $('#lorecodex_lookahead_steps').on('change', function () {
@@ -3529,7 +3421,6 @@ jQuery(async () => {
         $(this).val(next);
         lastOrchestrationSnapshot = null;
         saveSettingsDebounced();
-        oracleBridge.syncAllControlUis();
     });
 
     $('#lorecodex_preplot').on('change', function () {
@@ -3785,16 +3676,11 @@ jQuery(async () => {
                 cfg.stripTags = String(p.stripTags || '').trim();
                 lastRetrievalCache = null;
             }
-            if (p.autoOutlineTakeover !== undefined) cfg.autoOutlineTakeover = Boolean(p.autoOutlineTakeover);
-            if (p.independentOutlineAudit !== undefined) cfg.independentOutlineAudit = Boolean(p.independentOutlineAudit);
-            if (p.autoOutlineWarmupTurns !== undefined) cfg.autoOutlineWarmupTurns = normalizeWarmupTurns(p.autoOutlineWarmupTurns, 3);
-            if (p.autoOutlineIntervalTurns !== undefined) cfg.autoOutlineIntervalTurns = normalizeIntervalTurns(p.autoOutlineIntervalTurns, 6);
             if (p.lookaheadSteps !== undefined) {
                 cfg.lookaheadSteps = normalizeLookaheadSteps(p.lookaheadSteps, 2);
                 lastOrchestrationSnapshot = null;
             }
             saveSettingsDebounced();
-            oracleBridge.syncAllControlUis();
             clearLoreSenseSwipeCache?.();
             if (prevLocalMode !== cfg.localMode || prevStorageMode !== cfg.storageMode || prevServer !== cfg.ragServer) {
                 resolvedServerBase = '';

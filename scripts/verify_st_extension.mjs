@@ -125,7 +125,6 @@ function buildFakeSt() {
   for (const file of [
     'canon_jobs.js',
     'oracle_bridge.js',
-    'builtin_outline_templates.js',
     'engine/core_utils.js',
     'engine/author_style.js',
     'engine/canon_research.js',
@@ -1472,14 +1471,14 @@ export async function testStExtension() {
     console.log('  PASS: cross-card canon profiles, progress gating and disable');
     console.log('  PASS: section edits, chat isolation, swipe rollback and external memory coexistence');
     console.log('  PASS: interceptor, reroll, pre-plot, Auto-Rewrite, LoreSense and card-scoped Wiki injection verified');
-    console.log('  PASS: Story Oracle two-zone horizon, style-plot coupling, 2-call anti-OOC auditor & auto-outline grace guard verified');
+    console.log('  PASS: Story Oracle pure canon/timeline/author-style provider, beat-aware retrieval & Auto-Rewrite sync context verified');
   } finally {
     fs.rmSync(stRoot, { recursive: true, force: true });
     delete globalThis.__lc;
     delete globalThis.__loreCodexTestHooks;
     delete globalThis.LoreCodexAPI;
-    delete globalThis.StoryOracleAPI;
-    delete globalThis.AutoRewriteAPI;
+    delete globalThis.StoryOracleOutlineAPI;
+    delete globalThis.__ST_CONTEXT_PROVIDERS__;
     delete globalThis.loreCodexGenerateInterceptor;
   }
 }
@@ -1489,13 +1488,6 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
     pathToFileURL(path.join(EXT_SRC, 'engine', 'author_style.js')).href
   );
   const {
-    BUILTIN_OUTLINE_TEMPLATES,
-    BUILTIN_DIRECTOR_PRESET_NAME,
-    seedBuiltinOutlineTemplatesAndPresets,
-  } = await import(pathToFileURL(path.join(EXT_SRC, 'builtin_outline_templates.js')).href);
-  const {
-    extractTagContentFromEnd,
-    sanitizePreAndOutlineOutput,
     parsePlotGuideContent,
     mergeStackedPlotGuides,
   } = await import(pathToFileURL(path.join(EXT_SRC, 'oracle_bridge.js')).href);
@@ -1595,19 +1587,24 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
   assert(derivedStyle.outlineMandateText.includes('事件规模') && derivedStyle.proseDigestText.includes('第一人称'), 'outlineMandateText and proseDigestText must lock event scale & 1st-person monologue');
   assert(!JSON.stringify(derivedStyle).includes('绝密未来正文_ORDER_'), 'deriveCorpusAuthorStyle must never read exemplars from order > maxOrder');
 
-  // Zero-jargon audit across author_style.js, builtin_outline_templates.js, oracle_bridge.js, and new UI blocks
+  // Zero-jargon & no-UI-duplication audit across author_style.js, oracle_bridge.js, index.js drawer, and modal_config.js
   const FORBIDDEN_SLANG_RE = /防\s*OOC|\bOOC\b|同构|耦合|叙事语法|时序门控|门控|Zone A|Zone B|前瞻锚点|压舱石|剥洋葱|织招|呼吸轮|分流阀|柔性引力|颗粒度|心流|铁律|死命令|节拍保真|节拍器|读空气|直球|狗血|降智|倒贴|白给|抢跑|水字数|水高潮|大和谐|修罗场|猎物|终极Boss|工具人|名场面|吐槽|爽文|拉踩|脸谱化|破防|秒解|按头|媚主|媚玩家|无脑发情|反思怪/i;
-  for (const rel of ['engine/author_style.js', 'builtin_outline_templates.js', 'oracle_bridge.js']) {
+  for (const rel of ['engine/author_style.js', 'oracle_bridge.js']) {
     const src = fs.readFileSync(path.join(EXT_SRC, rel), 'utf8');
     const hit = src.match(FORBIDDEN_SLANG_RE);
     assert(!hit, `Zero-jargon directive (#20) violated in ${rel}: found "${hit?.[0]}"`);
   }
+  const bridgeSrc = fs.readFileSync(path.join(EXT_SRC, 'oracle_bridge.js'), 'utf8');
+  assert(!bridgeSrc.includes('so-lc-takeover-panel') && !bridgeSrc.includes('unsafe.eval') && !bridgeSrc.includes('addMenuItem'),
+    'oracle_bridge.js must stay a pure read-only canon/style provider without DOM injection or unsafe.eval monkey-patching');
   const idxSrc = fs.readFileSync(path.join(EXT_SRC, 'index.js'), 'utf8');
   const oracleDrawerBlock = idxSrc.slice(idxSrc.indexOf('id="lorecodex_oracle_box"'), idxSrc.indexOf('class="lorecodex-sec lorecodex-resources"'));
   assert(!FORBIDDEN_SLANG_RE.test(oracleDrawerBlock), `Zero-jargon directive (#20) violated in index.js drawer UI: ${oracleDrawerBlock.match(FORBIDDEN_SLANG_RE)?.[0]}`);
+  assert(!oracleDrawerBlock.includes('lorecodex_auto_outline_btn'), 'index.js drawer must not duplicate Story Oracle outline-writing controls');
   const modalSrc = fs.readFileSync(path.join(ROOT, 'ui', 'js', 'modal_config.js'), 'utf8');
-  const modalOracleBlock = modalSrc.slice(modalSrc.indexOf('id="stAutoOutlineTakeover"') - 200, modalSrc.indexOf('id="stLookaheadSteps"') + 200);
+  const modalOracleBlock = modalSrc.slice(modalSrc.indexOf('故事神谕与自动重写联动'), modalSrc.indexOf('id="stLookaheadSteps"') + 200);
   assert(!FORBIDDEN_SLANG_RE.test(modalOracleBlock), `Zero-jargon directive (#20) violated in modal_config.js UI: ${modalOracleBlock.match(FORBIDDEN_SLANG_RE)?.[0]}`);
+  assert(!modalSrc.includes('stAutoOutlineTakeover'), 'modal_config.js must not duplicate Story Oracle auto-outline controls');
 
   // 2) Two-Zone Horizon Temporal Gate: Zone A unlocked vs Zone B index-only lookahead, ZERO future textsData leakage
   const futureCanon = [
@@ -1646,157 +1643,38 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
   assert.strictEqual(autoFrontierSearch.temporal_gate?.currentMaxOrder, 1);
   assert(!JSON.stringify(autoFrontierSearch).includes('绝密未来正文_ORDER_2'), 'orchestration search must never leak order > M textsData');
 
-  // 3) Built-in Adapted Outline Templates + Director Curated Preset + Multi-Tag Stacking & Same-Tier Rotation
-  const memStorage = new Map();
-  const prevLocalStorage = globalThis.localStorage;
-  globalThis.localStorage = {
-    getItem: (k) => (memStorage.has(k) ? memStorage.get(k) : null),
-    setItem: (k, v) => { memStorage.set(k, String(v)); },
-  };
-  try {
-    assert.strictEqual(BUILTIN_OUTLINE_TEMPLATES.length, 3, '3 adapted builtin templates must be exported');
-    const seedTargetExt = {};
-    const seeded1 = await seedBuiltinOutlineTemplatesAndPresets({
-      extensionSettings: seedTargetExt,
-      allowServerUpload: false,
-    });
-    assert.strictEqual(seeded1.ok, true);
-    assert.strictEqual(seeded1.addedIds.length, 3);
-    const curated = seedTargetExt.storyOracle?.curatedPresets?.[BUILTIN_DIRECTOR_PRESET_NAME];
-    assert(curated && Array.isArray(curated.prompts), 'curated Sandbox Director preset must be seeded');
-    assert(!/\{\{\s*(?:setvar|addvar|incvar|decvar|setglobalvar)\b/i.test(JSON.stringify(curated)), 'curated preset must have zero write-variable macros');
-
-    // Non-destructive re-seed: user customization to an existing ID must be preserved unless forceReset=true
-    const storedArr = JSON.parse(globalThis.localStorage.getItem('so_outline_templates'));
-    storedArr[0].content += '\n<!-- user_custom_note -->';
-    globalThis.localStorage.setItem('so_outline_templates', JSON.stringify(storedArr));
-    await seedBuiltinOutlineTemplatesAndPresets({ extensionSettings: seedTargetExt, allowServerUpload: false, forceReset: false });
-    const afterSafeSeed = JSON.parse(globalThis.localStorage.getItem('so_outline_templates'));
-    assert(afterSafeSeed[0].content.includes('user_custom_note'), 'non-destructive seed must preserve user template edits');
-  } finally {
-    if (prevLocalStorage === undefined) delete globalThis.localStorage;
-    else globalThis.localStorage = prevLocalStorage;
-  }
-
+  // 3) Multi-tier active plot guide parsing & stacking (<arc_outline> + <volume_outline> + <plot_outline>)
   const arcGuide = parsePlotGuideContent(
-    '<arc_outline>\n[本篇核心矛盾与主题基调]：侍奉部在虚假日常与真物渴求间的慢热拉锯\n### 第一卷（第1-10章）：错位试探\n- 禁止提前爆发真物摊牌\n</arc_outline>',
+    '<arc_outline>\n[本篇长期主线目标]：侍奉部在日常相处与真实心意间的慢热推进\n### 第一卷（第1-10章）：错位试探\n- 不要提前写出后期摊牌场面\n</arc_outline>',
   );
   const volGuide = parsePlotGuideContent(
-    '<volume_outline>\n[本卷终极悬念/高潮锚点]：文化祭筹备委员会的无声博弈\n### 第一阶段：日常与暗涌（第 1 - 2 章）\n- 保持社团委托微事件尺度\n</volume_outline>',
+    '<volume_outline>\n[本卷核心事务]：文化祭筹备委员会的微妙博弈\n### 第一阶段：日常往来与初露端倪（第 1 - 2 章）\n- 保持日常社团小事规模\n</volume_outline>',
   );
   const chapGuide = parsePlotGuideContent(
-    '<plot_outline>\n【世界自转推进表 (World-Clock Timeline)】\n- [T1·日常基准]：放学后的侍奉部活动室茶歇与邮件委托。\n- [T2·暗流初现]：材木座带着中二小说稿推门求助。\n【GM 知识库 (GM Knowledge Base)】\n- [表象遮蔽]：雪之下冷淡毒舌实则认真批改原稿。\n【破局与分支矩阵 (Ending Matrix)】\n- [平稳收束]：完成审稿委托，三人各自嘴硬收场（严禁告白或大事件）。\n</plot_outline>',
+    '<plot_outline>\n## 🌊 世界自转推进表（WORLD CLOCK TABLE）\n- [T1·日常小事]：放学后的侍奉部活动室红茶与委托邮件。\n- [T2·细微波澜]：材木座带着小说稿推门求助。\n## 🔒 GM 知识库（FORBIDDEN LAYER）\n- [隐秘内情]：雪之下嘴上冷淡，实则认真批改原稿。\n## ⚡ 阶段收尾与分支结果（ENDING MATRIX）\n- [平稳收尾]：完成审稿委托，三人维持现状各自离开。\n</plot_outline>',
   );
   assert.strictEqual(arcGuide.tagName, 'arc_outline');
   assert.strictEqual(volGuide.tagName, 'volume_outline');
   assert.strictEqual(chapGuide.tagName, 'plot_outline');
-  assert(chapGuide.summary.includes('放学后的侍奉部') && chapGuide.forbidden.length >= 0);
+  assert(chapGuide.summary.includes('放学后的侍奉部'));
   const stacked = mergeStackedPlotGuides([arcGuide, volGuide, chapGuide]);
   assert.strictEqual(stacked.activeGuides.length, 3, 'macro arc + mid volume + micro chapter guides stack cleanly');
   assert(stacked.compactRetrievalHint.includes('篇章总纲') && stacked.compactRetrievalHint.includes('本章安排'));
 
-  // 4) <pre> Angle-Bracket Sanitization & Edge Case A/B Tag Extraction Safety
-  const dirtyLlmAuditOut = [
-    '<pre>',
-    '1. [防抢跑核查]：初稿误触了 <plot_outline> 与 a < b > c 及 <真物告白>，已全部降级！',
-    '2. [文风同构]：改为买MAX咖啡与读空气停顿。',
-    '</pre>',
-    '<plot_outline>',
-    '【世界自转推进表 (World-Clock Timeline)】',
-    '- [T1]：八幡去自动贩卖机买MAX咖啡，借故避开尴尬沉默。',
-    '【破局与分支矩阵 (Ending Matrix)】',
-    '- [收束]：维持日常窗户纸不捅破。',
-    '</plot_outline>',
-  ].join('\n');
-  const sanitizedOut = sanitizePreAndOutlineOutput(dirtyLlmAuditOut, 'plot_outline');
-  const preMatch = sanitizedOut.match(/<pre>([\s\S]*?)<\/pre>/);
-  assert(preMatch, 'sanitized output must contain <pre>...</pre>');
-  assert(!/[<>]/.test(preMatch[1]), 'STRICT: <pre> body must contain ZERO < or > characters');
-  const extractedPlot = extractTagContentFromEnd(sanitizedOut, 'plot_outline');
-  assert(extractedPlot.startsWith('<plot_outline>') && extractedPlot.endsWith('</plot_outline>'), 'extractTagContentFromEnd extracts clean final outline block');
-
-  // 5) Full-Auto Outline Takeover, 2-Call Independent Anti-OOC Auditor, STRICT Opening Grace Guard (#13),
-  //    AutoRewriteAPI Deferral, Same-Tier Worldbook Rotation, and Sync LoreCodexAPI.getRewriteContext()
+  // 4) Pure LoreCodexAPI provider: prepareOraclePlanning(), __ST_CONTEXT_PROVIDERS__,
+  //    beat-aware plotGuidance retrieval, StoryOracleOutlineAPI sync consumption, and getRewriteContext()
   lc.packs = [oregairuCorpus];
   settings.enabled = true;
   settings.localMode = true;
   settings.corpus = 'oregairu-mock';
   settings.maxOrder = 1;
   settings.lookaheadSteps = 2;
-  settings.autoOutlineTakeover = false;
-  settings.independentOutlineAudit = true;
-  settings.autoOutlineWarmupTurns = 3;
-  settings.autoOutlineIntervalTurns = 2;
   await globalThis.__loreCodexTestHooks.refreshCorpora();
 
-  const oracleRunCalls = [];
-  const registeredModes = new Map();
-  const oracleMenuItems = [];
-  const soSettings = { curatedPresets: {}, activePresetName: '', worldbookEnabled: false };
-  let autoRewriteBusy = false;
-  const rewriteSubscribers = new Set();
+  assert(!lc.listeners.MESSAGE_RECEIVED, 'pure provider LoreCodex must not register MESSAGE_RECEIVED auto-outline triggers');
+  assert(!('setAutoOutlineTakeover' in globalThis.LoreCodexAPI), 'outline takeover controls live in story-oracle-outline, not LoreCodexAPI');
 
-  globalThis.AutoRewriteAPI = {
-    isRewriting: () => autoRewriteBusy,
-    isPendingForMessage: () => autoRewriteBusy,
-    shouldDeferPostReply: () => autoRewriteBusy,
-    subscribe: (fn) => { rewriteSubscribers.add(fn); return () => rewriteSubscribers.delete(fn); },
-  };
-
-  globalThis.StoryOracleAPI = {
-    version: '2.5.2',
-    modes: {
-      register: (def) => { registeredModes.set(def.id, def); },
-      get: (id) => registeredModes.get(id) || null,
-    },
-    registerMode: (def) => { registeredModes.set(def.id, def); },
-    providers: { register: () => {} },
-    context: {
-      getSettings: () => soSettings,
-      registerProvider: () => {},
-    },
-    guidance: { getActive: () => null },
-    events: { on: () => () => {} },
-    ui: {
-      addMenuItem: (item) => {
-        assert(['tools', 'footer', 'footer-end'].includes(item.where), 'StoryOracleAPI.ui.addMenuItem requires valid where');
-        oracleMenuItems.push(item);
-        return () => {};
-      },
-    },
-    run: async (messagesOrOpts) => {
-      oracleRunCalls.push(messagesOrOpts);
-      const callIdx = oracleRunCalls.length;
-      if (callIdx % 2 === 1) {
-        // Call 1: Draft Planner (intentionally includes a premature late scene to verify Call 2 Reviewer catches & rewrites it!)
-        return '<plot_outline>\n## 🌊 世界自转推进表（WORLD CLOCK TABLE）\n- [T1]：初稿企图提前触发第九卷真物告白（待独立复核修正）。\n</plot_outline>';
-      }
-      // Call 2: Independent Reviewer & Reviser (even includes stray < > inside <pre> to test sanitizer!)
-      const serialized = JSON.stringify(messagesOrOpts);
-      assert(serialized.includes('独立复核') || serialized.includes('独立大纲复核'), 'Call 2 must run independent reviewer & reviser');
-      assert(!serialized.includes('绝密未来正文_ORDER_'), 'Neither Call 1 nor Call 2 may ever receive future raw textsData');
-      const chapterNo = Math.floor(callIdx / 2);
-      return `<pre>独立复核完成：已移除提前出现的 <真物告白> 情节 (order 3 > 1)，调整为侍奉部第${chapterNo}章买MAX咖啡与红茶停顿试探。</pre>\n<plot_outline>\n## 🌊 世界自转推进表（WORLD CLOCK TABLE）\n- [T1·日常小事${chapterNo}]：放学后活动室泡红茶、看委托邮件，保持心照不宣的微妙气氛不挑明窗户纸。\n## ⚡ 阶段收尾与分支结果（ENDING MATRIX）\n- [日常收尾]：各自说几句玩笑话后收拾书包离开活动室。\n</plot_outline>`;
-    },
-  };
-
-  const bridge = globalThis.__loreCodexTestHooks.getOracleBridge();
-  bridge.attachStoryOracleBridge(globalThis.StoryOracleAPI);
-
-  // Simulate story-oracle-outline registering its `outline` mode AFTER LoreCodex installed its registerMode hook
-  globalThis.StoryOracleAPI.registerMode({
-    id: 'outline',
-    label: '剧情大纲',
-    buildDirective: () => '请生成本章 <plot_outline>...</plot_outline> 大纲。',
-    onSend: async () => ({ ok: true }),
-  });
-  assert(registeredModes.has('outline'), 'wrapped outline mode must be registered');
-  assert(oracleMenuItems.length >= 2, 'Story Oracle tools menu items must be registered with valid where="tools"');
-
-  // Seed a macro <arc_outline> in `${name2}-剧情指导` first to verify:
-  // (a) macro <arc_outline> alone does NOT count as an active chapter-level <plot_outline> to bypass warmup, AND
-  // (b) when chapter <plot_outline> rotates, <arc_outline> stays enabled!
-  lc.context.chatId = 'chat-oregairu-1';
+  lc.context.chatId = 'chat-oregairu-pure-1';
   lc.context.name1 = '比企谷八幡';
   lc.context.name2 = '雪之下雪乃';
   const guideBookName = '雪之下雪乃-剧情指导';
@@ -1805,95 +1683,73 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
       0: {
         uid: 0,
         comment: '剧情指导',
-        content: '<arc_outline>\n[本篇核心矛盾与主题基调]：侍奉部慢热日常\n</arc_outline>',
+        content: '<arc_outline>\n## 🎯 本篇长期主线目标\n侍奉部慢热日常\n</arc_outline>',
+        constant: true,
+        disable: false,
+      },
+      1: {
+        uid: 1,
+        comment: '剧情指导2',
+        content: '<plot_outline>\n## 🌊 世界自转推进表（WORLD CLOCK TABLE）\n- [T1·日常小事2]：放学后活动室泡红茶、看委托邮件，保持心照不宣的微妙气氛。\n</plot_outline>',
         constant: true,
         disable: false,
       },
     },
   };
+  lc.context.chat = [
+    aiMsg('放学后的活动室很安静，窗外飘着微风。'),
+    userMsg('我拉开推拉门，把MAX咖啡放在桌角。'),
+    aiMsg('雪之下合上书页，淡淡看了一眼易拉罐。'),
+  ];
 
-  const emitMessageReceived = async (idx, type = 'normal') => {
-    for (const fn of lc.listeners.MESSAGE_RECEIVED || []) {
-      await fn(idx, type);
-    }
+  // 4a) prepareOraclePlanning returns full pure provider packet & updates __ST_CONTEXT_PROVIDERS__
+  const planPacket = await globalThis.LoreCodexAPI.prepareOraclePlanning({
+    mode: 'outline',
+    userText: '侍奉部放学后喝红茶与社团委托',
+    lookaheadSteps: 2,
+  });
+  assert.strictEqual(planPacket.schemaVersion, 1);
+  assert.strictEqual(planPacket.enabled, true);
+  assert.strictEqual(planPacket.temporalGate?.currentMaxOrder, 1);
+  assert.strictEqual(planPacket.authorStyle?.stylePlotCoupling?.couplingMode, 'micro_subtext_interiority');
+  assert(typeof planPacket.unlockedContextText === 'string');
+  assert(planPacket.orchestrationBlockText.includes('<lorecodex_oracle_orchestration') && !planPacket.orchestrationBlockText.includes('绝密未来正文_ORDER_'));
+  assert.strictEqual(globalThis.LoreCodexAPI.getOracleProviderBlock(), planPacket.orchestrationBlockText);
+  const providerEntry = (globalThis.__ST_CONTEXT_PROVIDERS__ || []).find((p) => p.id === 'lorecodex_oracle_provider');
+  assert(providerEntry && providerEntry.getContext() === planPacket.orchestrationBlockText, '__ST_CONTEXT_PROVIDERS__ must expose lorecodex_oracle_provider');
+
+  // 4b) Beat-aware plotGuidance passed into tree-search on short main-chat user input ("继续")
+  await run([...lc.context.chat, userMsg('继续')]);
+  assert.strictEqual(lc.payloads.length, 1);
+  assert(lc.payloads[0].plotGuidance && lc.payloads[0].plotGuidance.includes('日常小事2'), 'short user turn must carry active plotGuidance hint');
+
+  // 4c) Synchronous LoreCodexAPI.getRewriteContext() falls back to worldbook cache AND prefers StoryOracleOutlineAPI when present
+  const rwCtxWb = globalThis.LoreCodexAPI.getRewriteContext();
+  assert(rwCtxWb && rwCtxWb.schemaVersion === 1 && rwCtxWb.enabled === true);
+  assert.strictEqual(rwCtxWb.temporalGate?.currentMaxOrder, 1);
+  assert.strictEqual(rwCtxWb.authorStyle?.stylePlotCoupling?.couplingMode, 'micro_subtext_interiority');
+  assert(rwCtxWb.authorStyle?.stylePlotCouplingText?.includes('不轻易捅破窗户纸'));
+  assert(rwCtxWb.activePlotGuide && rwCtxWb.activePlotGuide.summary.includes('日常小事2'));
+  assert.strictEqual(rwCtxWb.activePlotGuides.length, 2);
+  assert(!JSON.stringify(rwCtxWb).includes('绝密未来正文_ORDER_'));
+
+  globalThis.StoryOracleOutlineAPI = {
+    version: 1,
+    getActivePlotGuides: () => [
+      {
+        bookName: guideBookName,
+        comment: '剧情指导3',
+        tagName: 'plot_outline',
+        content: '<plot_outline>\n## 🌊 世界自转推进表\n- [T1·来自独立大纲扩展]：侍奉部收到户塚彩加的网球社委托。\n</plot_outline>',
+      },
+    ],
   };
-  const emitChatChanged = async () => {
-    for (const fn of lc.listeners.CHAT_CHANGED || []) {
-      await fn();
-    }
-  };
+  const rwCtxOutlineApi = globalThis.LoreCodexAPI.getRewriteContext();
+  assert(rwCtxOutlineApi.activePlotGuide?.summary?.includes('户塚彩加的网球社委托'), 'getRewriteContext() must prefer StoryOracleOutlineAPI.getActivePlotGuides() when present');
+  delete globalThis.StoryOracleOutlineAPI;
 
-  // STRICT OPENING GRACE GUARD (#13):
-  // (a) Opening greeting at floor 0 + CHAT_CHANGED + swipe on floor 0 + toggling autoOutlineTakeover ON -> 0 calls!
-  lc.context.chat = [aiMsg('开场白：放学后的第一教学楼走廊很安静，活动室的门半掩着。')];
-  await emitChatChanged();
-  await emitMessageReceived(0, 'first_message');
-  await emitMessageReceived(0, 'swipe');
-  globalThis.LoreCodexAPI.setAutoOutlineTakeover(true, { silentToast: true });
-  assert.strictEqual(settings.autoOutlineTakeover, true);
-  assert.strictEqual(oracleRunCalls.length, 0, 'STRICT #13: CHAT_CHANGED, first_message, floor-0 swipe, and toggling button ON must trigger ZERO outline calls');
-
-  // (b) autoOutlineWarmupTurns = 0 ("首章仅手动") -> even after 1 real exchange, auto-outline must NOT fire when no chapter <plot_outline> exists
-  settings.autoOutlineWarmupTurns = 0;
-  lc.context.chat.push(userMsg('我推开侍奉部活动室的门，把MAX咖啡放在桌上。'), aiMsg('雪之下合上书页，冷淡地瞥了一眼易拉罐。'));
-  await emitMessageReceived(lc.context.chat.length - 1, 'normal');
-  assert.strictEqual(oracleRunCalls.length, 0, 'autoOutlineWarmupTurns=0 must keep initial chapter outline strictly manual');
-
-  // (c) Restore autoOutlineWarmupTurns = 3: Turn 1 and Turn 2 (< 3 real exchanges) must trigger ZERO outline calls
-  settings.autoOutlineWarmupTurns = 3;
-  await emitMessageReceived(lc.context.chat.length - 1, 'normal'); // 1 completed exchange
-  lc.context.chat.push(userMsg('“今天也没有委托吗？”我拉开椅子坐下。'), aiMsg('“托某人眼神的福，连迷路的一年级生都不敢靠近。”她淡淡回应。'));
-  await emitMessageReceived(lc.context.chat.length - 1, 'normal'); // 2 completed exchanges
-  assert.strictEqual(oracleRunCalls.length, 0, 'STRICT #13: turns 1 & 2 (< warmupTurns=3) must trigger ZERO auto-outline calls');
-
-  // (d) Turn 3 (>= warmupTurns=3), WITH AutoRewriteAPI busy -> must DEFER until Auto-Rewrite settles!
-  autoRewriteBusy = true;
-  lc.context.chat.push(userMsg('由比滨推门进来，手里拎着点心袋。'), aiMsg('“呀哈喽——咦，气氛好像有点微妙？”由比滨眨了眨眼。'));
-  await emitMessageReceived(lc.context.chat.length - 1, 'normal'); // 3 completed exchanges, but Auto-Rewrite is busy!
-  assert.strictEqual(oracleRunCalls.length, 0, 'Auto-outline must defer while AutoRewriteAPI.shouldDeferPostReply is true');
-
-  // Now Auto-Rewrite finishes Rewrite B and notifies subscribers:
-  autoRewriteBusy = false;
-  for (const sub of rewriteSubscribers) {
-    await sub({ phase: 'idle', running: false });
-  }
-  await new Promise((r) => setTimeout(r, 30));
-  assert.strictEqual(oracleRunCalls.length, 2, 'Once warmupTurns=3 is reached and Auto-Rewrite settles, 2-call (Planner + Anti-OOC Auditor) pipeline runs once');
-
-  // Verify worldbook rotation: macro <arc_outline> (uid 0) stayed enabled AND new chapter <plot_outline> (剧情指导2) is written & enabled!
-  const wbEntriesAfterCh1 = Object.values(lc.worldbooks[guideBookName].entries);
-  assert.strictEqual(wbEntriesAfterCh1.length, 2);
-  assert.strictEqual(wbEntriesAfterCh1[0].disable, false, 'macro <arc_outline> must stay enabled when chapter <plot_outline> is written');
-  assert.strictEqual(wbEntriesAfterCh1[1].comment, '剧情指导2');
-  assert.strictEqual(wbEntriesAfterCh1[1].disable, false);
-  assert(wbEntriesAfterCh1[1].content.includes('日常小事1'));
-
-  // (e) Interval rotation: autoOutlineIntervalTurns = 2 -> Turn 4 (only +1 exchange since Ch1) does NOT rotate; Turn 5 (+2 exchanges) rotates to 剧情指导3 and disables 剧情指导2 while STILL keeping <arc_outline> enabled!
-  lc.context.chat.push(userMsg('我接过红茶道了声谢。'), aiMsg('由比滨松了口气，偷偷瞄了雪之下一眼。'));
-  await emitMessageReceived(lc.context.chat.length - 1, 'normal'); // +1 exchange
-  assert.strictEqual(oracleRunCalls.length, 2, '+1 exchange (< intervalTurns=2) must not rotate yet');
-
-  lc.context.chat.push(userMsg('雪之下打开了社团邮箱里的匿名信。'), aiMsg('“看来终于有正经工作了。”雪之下把信纸推到桌子中央。'));
-  await emitMessageReceived(lc.context.chat.length - 1, 'normal'); // +2 exchanges -> triggers rotation!
-  assert.strictEqual(oracleRunCalls.length, 4, '+2 exchanges (== intervalTurns=2) triggers next 2-call chapter outline rotation');
-  const wbEntriesAfterCh2 = Object.values(lc.worldbooks[guideBookName].entries);
-  assert.strictEqual(wbEntriesAfterCh2.length, 3);
-  assert.strictEqual(wbEntriesAfterCh2[0].disable, false, 'macro <arc_outline> remains enabled across chapter rotations');
-  assert.strictEqual(wbEntriesAfterCh2[1].disable, true, 'previous chapter <plot_outline> (剧情指导2) is auto-disabled');
-  assert.strictEqual(wbEntriesAfterCh2[2].comment, '剧情指导3');
-  assert.strictEqual(wbEntriesAfterCh2[2].disable, false);
-
-  // (f) Synchronous LoreCodexAPI.getRewriteContext() contract for SillyTavern-Auto-Rewrite (`@rewrite-compat`)
-  const rwCtx = globalThis.LoreCodexAPI.getRewriteContext();
-  assert(rwCtx && rwCtx.schemaVersion === 1, 'getRewriteContext() must return schemaVersion: 1 synchronously');
-  assert.strictEqual(rwCtx.temporalGate?.currentMaxOrder, 1);
-  assert.strictEqual(rwCtx.authorStyle?.stylePlotCoupling?.couplingMode, 'micro_subtext_interiority');
-  assert(rwCtx.authorStyle?.stylePlotCouplingText?.includes('不轻易捅破窗户纸'));
-  assert(rwCtx.activePlotGuide && rwCtx.activePlotGuide.summary.includes('日常小事2'));
-  assert.strictEqual(rwCtx.activePlotGuides.length, 2, 'activePlotGuides exposes both active <arc_outline> and active <plot_outline>');
-  assert(!JSON.stringify(rwCtx).includes('绝密未来正文_ORDER_'), 'getRewriteContext() must never leak future raw textsData');
-
-  // (g) Verify Fate-Director v1.3.1 `activeArc.stageIndex` lookup (with fallback to `currentBeatIdx`)
+  // 4d) Fate-Director v1.3.1 `activeArc.stageIndex` lookup
+  const bridge = globalThis.__loreCodexTestHooks.getOracleBridge();
   const fdArc = bridge.readFateDirectorActiveArc({
     chatMetadata: {
       fate_director: {

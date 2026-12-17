@@ -1396,28 +1396,13 @@ export async function openStSettingsModal() {
         </div>
 
         <div class="fld-group" style="padding:10px;border:1px solid var(--rule);border-radius:8px;">
-          <label class="fld" style="margin-bottom:6px;">剧情大纲联动 · Story Oracle 与自动重写</label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;margin-bottom:6px;">
-            <input id="stAutoOutlineTakeover" type="checkbox" ${st.autoOutlineTakeover ? 'checked' : ''} style="width:auto;" />
-            <span><b>开启自动更新大纲</b>（刚进入聊天或开场白阶段不会触发；达到设定轮数后自动生成并更新剧情指导世界书）</span>
-          </label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer;margin-bottom:8px;">
-            <input id="stIndependentOutlineAudit" type="checkbox" ${st.independentOutlineAudit !== false ? 'checked' : ''} style="width:auto;" />
-            <span><b>生成后独立复核大纲</b>（先起草初稿，再独立复核一次人物性格连贯性、玩家能力保护、事件规模与原著进度边界）</span>
-          </label>
-          <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;">
-            <div class="fld-group" style="margin:0;">
-              <label class="fld">开局延后轮数 (0=首章仅手动)</label>
-              <input id="stAutoOutlineWarmupTurns" type="number" min="0" max="20" value="${Number.isFinite(Number(st.autoOutlineWarmupTurns)) ? Math.max(0, Math.min(20, Math.floor(Number(st.autoOutlineWarmupTurns)))) : 3}" />
-            </div>
-            <div class="fld-group" style="margin:0;">
-              <label class="fld">每章间隔轮数 (1–30)</label>
-              <input id="stAutoOutlineIntervalTurns" type="number" min="1" max="30" value="${Number.isFinite(Number(st.autoOutlineIntervalTurns)) && Number(st.autoOutlineIntervalTurns) >= 1 ? Math.min(30, Math.floor(Number(st.autoOutlineIntervalTurns))) : 6}" />
-            </div>
-            <div class="fld-group" style="margin:0;">
-              <label class="fld">后续剧情参考范围 (1–5)</label>
-              <input id="stLookaheadSteps" type="number" min="1" max="5" value="${Number.isFinite(Number(st.lookaheadSteps)) && Number(st.lookaheadSteps) >= 1 ? Math.min(5, Math.floor(Number(st.lookaheadSteps))) : 2}" />
-            </div>
+          <label class="fld" style="margin-bottom:4px;">故事神谕与自动重写联动</label>
+          <div style="font-size:11.5px;color:var(--ink-muted);margin-bottom:8px;line-height:1.5;">
+            LoreCodex 仅提供原著章节、人物设定与写作风格检索；大纲编写模型、独立复核与自动更新请在「故事神谕 → 大纲」面板内设置。
+          </div>
+          <div class="fld-group" style="margin:0;">
+            <label class="fld">后续剧情参考范围 (1–5，仅读取后续目录摘要用于避免前后矛盾，绝不读取后续原文)</label>
+            <input id="stLookaheadSteps" type="number" min="1" max="5" value="${Number.isFinite(Number(st.lookaheadSteps)) && Number(st.lookaheadSteps) >= 1 ? Math.min(5, Math.floor(Number(st.lookaheadSteps))) : 2}" />
           </div>
         </div>
 
@@ -1516,10 +1501,6 @@ export async function openStSettingsModal() {
           customHeader: $('#stHeader').value,
           customPriorityRule: $('#stPriorityRule').value,
           stripTags: $('#stStripTags').value.trim(),
-          autoOutlineTakeover: Boolean($('#stAutoOutlineTakeover')?.checked),
-          independentOutlineAudit: $('#stIndependentOutlineAudit') ? $('#stIndependentOutlineAudit').checked : true,
-          autoOutlineWarmupTurns: Math.max(0, Math.min(20, Math.floor(Number($('#stAutoOutlineWarmupTurns')?.value ?? 3) || 0))),
-          autoOutlineIntervalTurns: Math.max(1, Math.min(30, Math.floor(Number($('#stAutoOutlineIntervalTurns')?.value) || 6))),
           lookaheadSteps: Math.max(1, Math.min(5, Math.floor(Number($('#stLookaheadSteps')?.value) || 2))),
         };
         await requestStParent('lorecodex:st-save-settings', { patch }, 'lorecodex:st-settings-saved', 12000);
