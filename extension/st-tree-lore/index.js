@@ -125,6 +125,10 @@ const localPacksMap = new Map();
 const localAgentsCache = new Map();
 const localFullPacksCache = new Map();
 let corporaLoadInflight = null;
+const LIBRARIAN_CACHE_TTL_MS = 90_000;
+const LIBRARIAN_CACHE_MAX = 24;
+const librarianResultCache = new Map();
+const librarianInflightMap = new Map();
 let serverDefaultCorpus = '';
 let lastHealthInfo = null;
 let lastLocalStorageError = '';
@@ -2495,6 +2499,7 @@ function setBindingStateForApi({ corpusId, maxOrder, lookaheadSteps, pov, bindTo
     }
     lastOrchestrationSnapshot = null;
     lastRetrievalCache = null;
+    librarianResultCache.clear();
     saveSettingsDebounced();
     try {
         $('#lorecodex_corpus').val(cfg.corpus || '');
@@ -2550,12 +2555,104 @@ async function executeBookToolForApi(toolName, args = {}, {
     return res;
 }
 
+async function getPlanningMetadataForApi({
+    corpusId: requestedCorpusId = '',
+    currentOrder: requestedCurrentOrder = undefined,
+    maxOrder: requestedMaxOrder = undefined,
+    lookaheadSteps: requestedLookaheadSteps = null,
+    arc = null,
+    ctx: overrideCtx = null,
+} = {}) {
+    const cfg = getSettings();
+    const ctx = overrideCtx || getContext();
+    await ensureCorporaLoaded(cfg);
+    const chatId = String(ctx?.chatId || '');
+    const corpusId = resolveActiveCorpusIdForApi(cfg, ctx, requestedCorpusId);
+    const activePlotGuide = oracleBridge.getCachedActivePlotGuide(ctx) || await oracleBridge.readActivePlotGuide(ctx).catch(() => null);
+    const activePlotGuides = oracleBridge.getCachedActivePlotGuides(ctx);
+    const rawOrd = requestedCurrentOrder !== undefined ? requestedCurrentOrder : requestedMaxOrder;
+    const maxOrder = rawOrd !== undefined && rawOrd !== '' ? normalizeMaxOrder(rawOrd) : normalizeMaxOrder(cfg.maxOrder);
+    const lookaheadSteps = normalizeLookaheadSteps(requestedLookaheadSteps ?? cfg.lookaheadSteps, 2);
+    const fateDirectorArc = arc || oracleBridge.readFateDirectorActiveArc(ctx);
+
+    if (!corpusId) {
+        return {
+            schemaVersion: 1,
+            enabled: false,
+            chatId,
+            corpusId: '',
+            corpusName: '',
+            temporalGate: null,
+            authorStyle: null,
+            bookOverviewText: '',
+            activePlotGuide,
+            activePlotGuides,
+        };
+    }
+
+    const pack = await loadFullPackForBookTools(cfg, corpusId);
+    const corpusMeta = corporaMap.get(corpusId) || null;
+    const msgs = filterEffectiveMessages(ctx?.chat || []);
+    const wikiState = await loadTurnWikiState(cfg, ctx, msgs, chatId, true).catch(() => ({ wiki: null }));
+    const authorStyleOverride = await idbGetMeta(`style_profile:${corpusId}`, null).catch(() => null);
+
+    const overviewRes = pack
+        ? executeLocalBookTool('lore_get_overview', {}, {
+            pack,
+            maxOrder,
+            lookaheadSteps,
+            wiki: wikiState.wiki,
+            fateDirectorArc,
+            authorStyleOverride,
+        })
+        : null;
+    const fallback = overviewRes?.ok
+        ? { authorStyle: overviewRes.authorStyle, temporalGate: overviewRes.temporalGate }
+        : buildFallbackAuthorAndHorizon(cfg, ctx, corpusId, { wiki: wikiState.wiki, authorStyleOverride });
+
+    return {
+        schemaVersion: 1,
+        enabled: true,
+        chatId,
+        corpusId,
+        corpusName: String(corpusMeta?.name || pack?.config?.name || corpusId || ''),
+        temporalGate: fallback.temporalGate || null,
+        authorStyle: fallback.authorStyle || null,
+        bookOverviewText: overviewRes?.ok ? overviewRes.text : '',
+        activePlotGuide,
+        activePlotGuides,
+    };
+}
+
+function getCachedLibrarianResult(cacheKey) {
+    const entry = librarianResultCache.get(cacheKey);
+    if (!entry) return null;
+    if (Date.now() - entry.ts > LIBRARIAN_CACHE_TTL_MS) {
+        librarianResultCache.delete(cacheKey);
+        return null;
+    }
+    // Refresh LRU order
+    librarianResultCache.delete(cacheKey);
+    librarianResultCache.set(cacheKey, entry);
+    return { ...entry.value, cached: true };
+}
+
+function putCachedLibrarianResult(cacheKey, value) {
+    if (librarianResultCache.has(cacheKey)) librarianResultCache.delete(cacheKey);
+    librarianResultCache.set(cacheKey, { ts: Date.now(), value });
+    while (librarianResultCache.size > LIBRARIAN_CACHE_MAX) {
+        const oldestKey = librarianResultCache.keys().next().value;
+        librarianResultCache.delete(oldestKey);
+    }
+}
+
 async function askLibrarianForApi({
     queries = [],
     purpose = 'outline',
     corpusId: requestedCorpusId = '',
     currentOrder: requestedCurrentOrder = undefined,
     recentChatOverride = null,
+    bypassCache = false,
     onProgress = null,
     signal = null,
     ctx: overrideCtx = null,
@@ -2578,51 +2675,75 @@ async function askLibrarianForApi({
     }
 
     const rawList = Array.isArray(queries) ? queries : [queries];
-    const queryList = [...new Set(rawList.map((q) => String(q || '').trim()).filter(Boolean))].slice(0, 4);
+    const queryList = [...new Set(rawList.map((q) => String(q || '').trim()).filter(Boolean))].slice(0, 6);
     if (!queryList.length) {
         queryList.push(String(purpose || ctx?.name2 || '当前阶段原著剧情与人物信息').trim());
     }
+    const combinedQuery = queryList.length === 1
+        ? queryList[0]
+        : queryList.map((q, i) => `${i + 1}. ${q}`).join('\n');
 
-    const corpusMeta = corporaMap.get(corpusId) || null;
-    const pack = await loadFullPackForBookTools(cfg, corpusId);
-    const orderLabel = String(corpusMeta?.orderLabel || pack?.config?.spoiler_gate?.order_label || '章节进度').trim();
     const currentOrder = (requestedCurrentOrder !== undefined && requestedCurrentOrder !== '' && requestedCurrentOrder !== null)
         ? normalizeMaxOrder(requestedCurrentOrder)
         : normalizeMaxOrder(cfg.maxOrder);
     const effectiveCurrentOrder = currentOrder === 0 ? null : currentOrder;
 
-    const msgs = filterEffectiveMessages(ctx?.chat || []);
-    const recentChat = Array.isArray(recentChatOverride)
-        ? recentChatOverride
-        : collectRecentChat(msgs, cfg.recentTurns, cfg.stripTags);
-    const wikiState = await loadTurnWikiState(cfg, ctx, msgs, String(ctx?.chatId || ''), true)
-        .catch(() => ({ wikiKey: '', wiki: null, memory: null, archive: null }));
-    const authorStyleOverride = await idbGetMeta(`style_profile:${corpusId}`, null).catch(() => null);
-    const apiConfig = buildApiConfig(cfg);
+    const cacheKey = JSON.stringify([corpusId, combinedQuery, effectiveCurrentOrder ?? 'open']);
+    if (!bypassCache) {
+        const cached = getCachedLibrarianResult(cacheKey);
+        if (cached) return cached;
+        if (librarianInflightMap.has(cacheKey)) {
+            const shared = await librarianInflightMap.get(cacheKey);
+            return shared ? { ...shared, cached: true } : shared;
+        }
+    }
 
-    const runSingleQuery = async (q, idx) => {
-        onProgress?.({ stage: 'librarian_query', index: idx, total: queryList.length, query: q, summary: `司书检索中（${idx + 1}/${queryList.length}）：${q.slice(0, 40)}` });
+    const executeCombinedSearch = async () => {
+        const corpusMeta = corporaMap.get(corpusId) || null;
+        const pack = await loadFullPackForBookTools(cfg, corpusId);
+        const orderLabel = String(corpusMeta?.orderLabel || pack?.config?.spoiler_gate?.order_label || '章节进度').trim();
+
+        const msgs = filterEffectiveMessages(ctx?.chat || []);
+        const recentChat = Array.isArray(recentChatOverride)
+            ? recentChatOverride
+            : collectRecentChat(msgs, cfg.recentTurns, cfg.stripTags);
+        const wikiState = await loadTurnWikiState(cfg, ctx, msgs, String(ctx?.chatId || ''), true)
+            .catch(() => ({ wikiKey: '', wiki: null, memory: null, archive: null }));
+        const authorStyleOverride = await idbGetMeta(`style_profile:${corpusId}`, null).catch(() => null);
+        const apiConfig = buildApiConfig(cfg);
+
+        onProgress?.({ stage: 'librarian_query', index: 0, total: 1, query: combinedQuery, summary: `司书检索中：${combinedQuery.slice(0, 48)}` });
+
+        // Strictly AT MOST 1 executeTreeSearchRequest call in single-shot low-cost mode
+        // with fastEngine='legacy' (local BM25F+Grep top-22 prefilter -> optional 1 Rerank -> 1 Chat call),
+        // guaranteeing strictly 1-2 HTTP requests total and NEVER sharding dozens of full-book batches (#46, #47)!
+        const librarianApiConfig = {
+            ...apiConfig,
+            retrievalMode: 'low-cost',
+            fastEngine: 'legacy',
+        };
         let data = null;
         try {
             data = await executeTreeSearchRequest(cfg, {
                 corpus: corpusId,
-                query: q,
+                query: combinedQuery,
                 recentChat,
                 sceneAnchor: {
                     charName: ctx?.name2 || '',
                     userName: ctx?.name1 || '旅人',
                     pov: '',
                 },
-                maxScenes: Math.min(5, Math.max(3, normalizeMaxScenes(cfg.maxScenes) || 4)),
-                maxTurns: Math.min(5, normalizeMaxTurns(cfg.maxTurns)),
+                retrievalMode: 'low-cost',
+                maxScenes: Math.min(6, Math.max(4, normalizeMaxScenes(cfg.maxScenes) || 5)),
+                maxTurns: 2,
                 maxOrder: 0, // FULL UNCENSORED BOOK for off-stage Director / Author verification (#39, #41)
                 pov: '',
                 orchestrationMode: true,
                 disableMemoryWrite: true,
                 ...(wikiState.wiki ? { roleWiki: { pages: wikiState.wiki.pages, allowDraft: false, canon: wikiState.wiki.canon } } : {}),
-                apiConfig,
+                apiConfig: librarianApiConfig,
             }, {
-                onProgress: (ev) => onProgress?.({ ...ev, query: q, index: idx, total: queryList.length }),
+                onProgress: (ev) => onProgress?.({ ...ev, query: combinedQuery, index: 0, total: 1 }),
                 signal,
             });
         } catch (err) {
@@ -2648,18 +2769,18 @@ async function askLibrarianForApi({
 
         let scenes = Array.isArray(data?.scenes) ? data.scenes.map(annotateScene).filter((s) => s.text) : [];
         const outlines = Array.isArray(data?.outlines) ? data.outlines : [];
-        let guide = String(data?.guide || '').trim();
+        const guide = String(data?.guide || '').trim();
         let rawEngine = String(data?.engine || '').trim();
 
         // Fallback to local full-book grep + verbatim read if retrieval returned no scenes
         if (!scenes.length && pack) {
-            const grepRes = executeLocalBookTool('lore_grep', { query: q, limit: 3 }, {
+            const grepRes = executeLocalBookTool('lore_grep', { query: combinedQuery, limit: 4 }, {
                 pack,
                 maxOrder: effectiveCurrentOrder,
                 wiki: wikiState.wiki,
             });
             if (grepRes?.ok && Array.isArray(grepRes.hits) && grepRes.hits.length) {
-                for (const h of grepRes.hits.slice(0, 3)) {
+                for (const h of grepRes.hits.slice(0, 4)) {
                     const rd = executeLocalBookTool('lore_read_scene', { node_id: h.node_id, maxChars: 2400 }, {
                         pack,
                         maxOrder: effectiveCurrentOrder,
@@ -2681,10 +2802,9 @@ async function askLibrarianForApi({
             }
         }
 
-        // Collect full canon character profiles mentioned in query or matched scenes
         const characters = [];
         if (wikiState.wiki?.canon?.length) {
-            const hay = `${q} ${scenes.map((s) => `${s.title} ${s.text.slice(0, 200)}`).join(' ')}`.toLowerCase();
+            const hay = `${combinedQuery} ${scenes.map((s) => `${s.title} ${s.text.slice(0, 200)}`).join(' ')}`.toLowerCase();
             for (const prof of wikiState.wiki.canon) {
                 if (!prof?.name) continue;
                 if (!hay.includes(String(prof.name).toLowerCase())) continue;
@@ -2695,72 +2815,76 @@ async function askLibrarianForApi({
             }
         }
 
-        return {
-            query: q,
+        const singleResult = {
+            query: combinedQuery,
             engine: rawEngine || 'local-direct',
             guide,
             scenes,
             outlines,
             characters,
         };
-    };
+        const engineUsed = singleResult.engine === 'local-direct'
+            ? '本地检索 (local-direct)'
+            : `司书模型检索 (${singleResult.engine})`;
 
-    const results = await Promise.all(queryList.map((q, idx) => runSingleQuery(q, idx)));
-    const primaryEngine = results.find((r) => r.engine && r.engine !== 'local-direct')?.engine
-        || results[0]?.engine
-        || 'local-direct';
-    const engineUsed = primaryEngine === 'local-direct'
-        ? '本地检索 (local-direct)'
-        : `司书模型检索 (${primaryEngine})`;
+        const authorStyle = pack
+            ? deriveCorpusAuthorStyle({
+                corpusConfig: pack.config || corpusMeta || { name: corpusId },
+                indexData: pack.indexData || { arcs: [] },
+                textsData: pack.textsData || {},
+                maxOrder: effectiveCurrentOrder,
+                overrideProfile: authorStyleOverride,
+            })
+            : buildFallbackAuthorAndHorizon(cfg, ctx, corpusId, { wiki: wikiState.wiki, authorStyleOverride }).authorStyle;
 
-    const authorStyle = pack
-        ? deriveCorpusAuthorStyle({
-            corpusConfig: pack.config || corpusMeta || { name: corpusId },
-            indexData: pack.indexData || { arcs: [] },
-            textsData: pack.textsData || {},
-            maxOrder: effectiveCurrentOrder,
-            overrideProfile: authorStyleOverride,
-        })
-        : buildFallbackAuthorAndHorizon(cfg, ctx, corpusId, { wiki: wikiState.wiki, authorStyleOverride }).authorStyle;
-
-    const corpusName = String(corpusMeta?.name || pack?.config?.name || corpusId).trim();
-    const formattedParts = [
-        `【LoreCodex 司书全本检索结果 · 《${corpusName}》（检索方式：${engineUsed} · 当前故事进度参考：${effectiveCurrentOrder !== null ? `${orderLabel} <= ${effectiveCurrentOrder}` : '全书开放'}）】`,
-    ];
-    for (const r of results) {
-        formattedParts.push(`\n### 检索问题：${r.query}`);
-        if (r.guide) formattedParts.push(`司书导读：${r.guide}`);
-        if (r.scenes.length) {
-            for (const sc of r.scenes) {
+        const corpusName = String(corpusMeta?.name || pack?.config?.name || corpusId).trim();
+        const formattedParts = [
+            `【LoreCodex 司书全本检索结果 · 《${corpusName}》（检索方式：${engineUsed} · 当前故事进度参考：${effectiveCurrentOrder !== null ? `${orderLabel} <= ${effectiveCurrentOrder}` : '全书开放'}）】`,
+            `\n### 检索问题：\n${combinedQuery}`,
+        ];
+        if (guide) formattedParts.push(`司书导读：${guide}`);
+        if (scenes.length) {
+            for (const sc of scenes) {
                 const snippet = sc.text.length > 2600 ? `${sc.text.slice(0, 2600)}\n…（后文略）` : sc.text;
                 formattedParts.push(`- [${sc.node_id}] ${sc.timelineTag} ${sc.arc_title ? sc.arc_title + ' · ' : ''}${sc.title}\n${snippet}`);
             }
         } else {
             formattedParts.push('- （本问题在原著中未命中直接对应原文）');
         }
-        for (const ol of (r.outlines || []).slice(0, 2)) {
+        for (const ol of outlines.slice(0, 3)) {
             if (ol?.outline_text || ol?.description) {
                 formattedParts.push(`- [章节梗概] ${ol.title || ol.arc_id}：${String(ol.outline_text || ol.description).slice(0, 300)}`);
             }
         }
-        for (const ch of r.characters) {
+        for (const ch of characters) {
             formattedParts.push(`- [原著人物档案 · ${ch.name}] ${ch.body}`);
         }
-    }
-    if (authorStyle?.proseDigestText) {
-        formattedParts.push(`\n### 原作者写作风格与事件规模参考\n${authorStyle.proseDigestText}`);
-    }
+        if (authorStyle?.proseDigestText) {
+            formattedParts.push(`\n### 原作者写作风格与事件规模参考\n${authorStyle.proseDigestText}`);
+        }
 
-    return {
-        ok: true,
-        corpusId,
-        corpusName,
-        engineUsed,
-        currentOrder: effectiveCurrentOrder,
-        results,
-        formattedEvidenceText: formattedParts.join('\n'),
-        authorStyle,
+        const out = {
+            ok: true,
+            corpusId,
+            corpusName,
+            engineUsed,
+            currentOrder: effectiveCurrentOrder,
+            cached: false,
+            results: [singleResult],
+            formattedEvidenceText: formattedParts.join('\n'),
+            authorStyle,
+        };
+        if (!signal?.aborted) putCachedLibrarianResult(cacheKey, out);
+        return out;
     };
+
+    const inflight = executeCombinedSearch().finally(() => {
+        if (librarianInflightMap.get(cacheKey) === inflight) {
+            librarianInflightMap.delete(cacheKey);
+        }
+    });
+    if (!bypassCache) librarianInflightMap.set(cacheKey, inflight);
+    return await inflight;
 }
 
 async function prepareOraclePlanning({
@@ -2947,6 +3071,7 @@ oracleBridge.registerContextProvider();
 if (eventSource && typeof eventSource.on === 'function' && event_types?.CHAT_CHANGED) {
     eventSource.on(event_types.CHAT_CHANGED, () => {
         lastOrchestrationSnapshot = null;
+        librarianResultCache.clear();
         oracleBridge.onChatChanged();
     });
 }
@@ -2994,6 +3119,7 @@ const loreCodexApi = {
     getBindingState: () => getBindingStateForApi(),
     setBindingState: (patch) => setBindingStateForApi(patch),
     askLibrarian: (opts) => askLibrarianForApi(opts),
+    getPlanningMetadata: (opts) => getPlanningMetadataForApi(opts),
     executeBookTool: (toolName, args, opts) => executeBookToolForApi(toolName, args, opts),
     getBookOverview: (opts) => executeBookToolForApi('lore_get_overview', {}, opts),
     prepareOraclePlanning,

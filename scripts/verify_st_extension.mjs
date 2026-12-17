@@ -1744,39 +1744,67 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
   const charTool = await globalThis.LoreCodexAPI.executeBookTool('lore_get_character', { name: '雪乃' });
   assert(charTool.ok && charTool.unlockedAppearances.some((a) => a.node_id === 'o_001') && charTool.futureAppearances.some((a) => a.node_id === 'o_002'));
 
-  // 4a-2) LoreCodexAPI.askLibrarian(): delegates multi-query search to LoreCodex's retrieval model across FULL UNCENSORED BOOK (maxOrder: 0)
+  // 4a-2) LoreCodexAPI.askLibrarian(): merges N queries into STRICTLY 1 executeTreeSearchRequest (maxTurns=2, maxOrder=0) + 90s LRU cache & in-flight dedupe + 0-LLM getPlanningMetadata
   lc.payloads.length = 0;
   const prevSr = lc.searchResult;
   lc.searchResult = (pl) => {
     assert.strictEqual(pl.maxOrder, 0, 'askLibrarian must pass maxOrder=0 (full uncensored book) to LoreCodex retrieval model');
+    assert.strictEqual(pl.maxTurns, 2, 'askLibrarian must cap maxTurns at 2 to prevent call explosions (#46)');
+    assert.strictEqual(pl.retrievalMode, 'low-cost', 'askLibrarian must force single-shot low-cost mode (#47)');
+    assert.strictEqual(pl.apiConfig?.fastEngine, 'legacy', 'askLibrarian must disable multi-shard full-book batch fanout (#47)');
     assert.strictEqual(pl.disableMemoryWrite, true, 'askLibrarian must never mutate @session memory');
-    const isFutureQuery = String(pl.query || '').includes('伏笔') || String(pl.query || '').includes('京都');
     return {
       corpus_id: 'oregairu-mock',
       engine: 'agent',
-      guide: isFutureQuery ? '司书导读：京都夜谈（第2阶段）存在重要伏笔。' : '司书导读：侍奉部日常（第1阶段）。',
-      scenes: isFutureQuery
-        ? [{ node_id: 'o_002', arc_title: '第二卷 修学旅行前的微妙空气', title: '京都夜谈前的试探', order: 2, text: oregairuCorpus.textsData.o_002.text }]
-        : [{ node_id: 'o_001', arc_title: '第一卷 第一章 侍奉部的日常委托', title: '活动室的红茶与沉默', order: 1, text: oregairuCorpus.textsData.o_001.text }],
+      guide: '司书导读：侍奉部日常（第1阶段）与京都夜谈伏笔（第2阶段）。',
+      scenes: [
+        { node_id: 'o_001', arc_title: '第一卷 第一章 侍奉部的日常委托', title: '活动室的红茶与沉默', order: 1, text: oregairuCorpus.textsData.o_001.text },
+        { node_id: 'o_002', arc_title: '第二卷 修学旅行前的微妙空气', title: '京都夜谈前的试探', order: 2, text: oregairuCorpus.textsData.o_002.text },
+      ],
       outlines: [],
       took_ms: 2,
       turns: 2,
     };
   };
   try {
-    const libRes = await globalThis.LoreCodexAPI.askLibrarian({
-      queries: ['侍奉部日常喝MAX咖啡', '京都修学旅行伏笔细节'],
+    // 3 queries -> MUST make strictly 1 executeTreeSearchRequest call!
+    const [libRes, dedupRes] = await Promise.all([
+      globalThis.LoreCodexAPI.askLibrarian({
+        queries: ['侍奉部日常喝MAX咖啡', '京都修学旅行伏笔细节', '雪之下雪乃性格'],
+        purpose: 'outline',
+        currentOrder: 1,
+      }),
+      globalThis.LoreCodexAPI.askLibrarian({
+        queries: ['侍奉部日常喝MAX咖啡', '京都修学旅行伏笔细节', '雪之下雪乃性格'],
+        purpose: 'outline',
+        currentOrder: 1,
+      }),
+    ]);
+    assert.strictEqual(lc.payloads.length, 1, 'STRICT #46: 3 queries + concurrent duplicate must make EXACTLY 1 executeTreeSearchRequest call');
+    assert.strictEqual(libRes.ok, true);
+    assert.strictEqual(dedupRes.cached, true, 'concurrent duplicate must reuse in-flight promise');
+    assert(libRes.engineUsed.includes('司书模型检索'));
+    assert.strictEqual(libRes.results[0].scenes[0].isFuture, false);
+    assert.strictEqual(libRes.results[0].scenes[1].isFuture, true);
+    assert(libRes.results[0].scenes[1].text.includes('绝密未来正文_ORDER_2') && libRes.results[0].scenes[1].timelineTag.includes('后续原著章节原文'));
+    assert(libRes.formattedEvidenceText.includes('司书导读：侍奉部日常') && libRes.formattedEvidenceText.includes('原作者写作风格与事件规模参考'));
+
+    // Subsequent identical lookup within 90s -> 0 extra calls!
+    const cachedAgain = await globalThis.LoreCodexAPI.askLibrarian({
+      queries: ['侍奉部日常喝MAX咖啡', '京都修学旅行伏笔细节', '雪之下雪乃性格'],
       purpose: 'outline',
       currentOrder: 1,
     });
-    assert.strictEqual(libRes.ok, true);
-    assert.strictEqual(libRes.results.length, 2, 'askLibrarian executes all targeted queries');
-    assert(libRes.engineUsed.includes('司书模型检索'), 'askLibrarian reports LoreCodex retrieval model engine');
-    assert.strictEqual(libRes.results[0].scenes[0].isFuture, false);
-    assert.strictEqual(libRes.results[1].scenes[0].isFuture, true);
-    assert(libRes.results[1].scenes[0].text.includes('绝密未来正文_ORDER_2') && libRes.results[1].scenes[0].timelineTag.includes('后续原著章节原文'),
-      'askLibrarian returns full verbatim future text tagged with timeline status');
-    assert(libRes.formattedEvidenceText.includes('司书导读：京都夜谈') && libRes.formattedEvidenceText.includes('原作者写作风格与事件规模参考'));
+    assert.strictEqual(cachedAgain.cached, true);
+    assert.strictEqual(lc.payloads.length, 1, 'STRICT #46: 90s LRU cache hit must trigger 0 extra executeTreeSearchRequest calls');
+
+    // 0-LLM getPlanningMetadata must trigger 0 executeTreeSearchRequest calls!
+    const metaOnly = await globalThis.LoreCodexAPI.getPlanningMetadata({ currentOrder: 1, lookaheadSteps: 2 });
+    assert.strictEqual(lc.payloads.length, 1, 'STRICT #46: getPlanningMetadata must trigger 0 LLM/search calls');
+    assert.strictEqual(metaOnly.enabled, true);
+    assert.strictEqual(metaOnly.corpusId, 'oregairu-mock');
+    assert.strictEqual(metaOnly.authorStyle?.stylePlotCoupling?.couplingMode, 'micro_subtext_interiority');
+    assert(metaOnly.bookOverviewText.includes('我的青春恋爱喜剧果然有问题'));
   } finally {
     lc.searchResult = prevSr;
   }
