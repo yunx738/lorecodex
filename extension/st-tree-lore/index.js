@@ -2555,6 +2555,77 @@ async function executeBookToolForApi(toolName, args = {}, {
     return res;
 }
 
+const INSPIRATION_FRAMING_TITLE = '情节构造与节奏参考范本（严禁照搬原书人名、世界观设定或具体桥段）';
+const INSPIRATION_MAX_BOOKS = 5;
+
+function normalizeIdList(list) {
+    const arr = Array.isArray(list) ? list : (list ? [list] : []);
+    return [...new Set(arr.map((x) => String(x ?? '').trim()).filter(Boolean))];
+}
+
+// 读取 故事神谕·大纲 里的「检索原作 / 参考灵感小说」开关（同步读取；未安装时按默认：只查原作）。
+function getLoreModesForApi() {
+    const defaults = { enableCanonLookup: true, enableInspirationLookup: false, inspirationCorpusIds: [] };
+    const hosts = [globalThis];
+    try { if (typeof window !== 'undefined') { hosts.push(window); if (window.parent && window.parent !== window) hosts.push(window.parent); } } catch (_) {}
+    for (const host of hosts) {
+        try {
+            const raw = host?.StoryOracleOutlineAPI?.getLoreModes?.();
+            if (raw && typeof raw === 'object' && typeof raw.then !== 'function') {
+                return {
+                    enableCanonLookup: raw.enableCanonLookup !== false,
+                    enableInspirationLookup: raw.enableInspirationLookup === true,
+                    inspirationCorpusIds: normalizeIdList(raw.inspirationCorpusIds),
+                };
+            }
+        } catch (_) {}
+    }
+    return defaults;
+}
+
+function buildInspirationOverviewText(pack, corpusName) {
+    const arcs = Array.isArray(pack?.indexData?.arcs) ? pack.indexData.arcs : [];
+    const lines = [`《${corpusName}》卷章结构（共 ${arcs.length} 章）：`];
+    for (const arc of arcs.slice(0, 40)) {
+        if (!arc) continue;
+        const n = Array.isArray(arc.scenes) ? arc.scenes.length : 0;
+        const desc = String(arc.description || arc.scenes?.[0]?.summary || '').trim().slice(0, 90);
+        lines.push(`- ${arc.series ? `${arc.series} · ` : ''}${arc.title || arc.arc_id || ''}（${n}幕）${desc ? `：${desc}` : ''}`);
+    }
+    if (arcs.length > 40) lines.push(`……（另有 ${arcs.length - 40} 章未列出）`);
+    return lines.join('\n');
+}
+
+async function buildInspirationEntries(cfg, ids) {
+    const out = [];
+    for (const cid of normalizeIdList(ids).slice(0, INSPIRATION_MAX_BOOKS)) {
+        const pack = await loadFullPackForBookTools(cfg, cid).catch(() => null);
+        if (!pack) continue;
+        const meta = corporaMap.get(cid) || null;
+        const corpusName = String(meta?.name || pack.config?.name || cid);
+        const styleOverride = await idbGetMeta(`style_profile:${cid}`, null).catch(() => null);
+        let style = null;
+        try {
+            style = deriveCorpusAuthorStyle({
+                corpusConfig: pack.config || meta || { name: cid },
+                indexData: pack.indexData || { arcs: [] },
+                textsData: pack.textsData || {},
+                maxOrder: null,
+                overrideProfile: styleOverride,
+            });
+        } catch (_) {}
+        const digest = String(style?.proseDigestText || '').trim();
+        out.push({
+            corpusId: cid,
+            corpusName,
+            overviewText: buildInspirationOverviewText(pack, corpusName),
+            craftNotes: `【${INSPIRATION_FRAMING_TITLE}】\n${digest || '（这本书暂时没有可提炼的写法特点，可用 askLibrarian 的灵感参考检索查看具体章节。）'}`,
+            authorStyle: style || null,
+        });
+    }
+    return out;
+}
+
 async function getPlanningMetadataForApi({
     corpusId: requestedCorpusId = '',
     currentOrder: requestedCurrentOrder = undefined,
@@ -2562,12 +2633,20 @@ async function getPlanningMetadataForApi({
     lookaheadSteps: requestedLookaheadSteps = null,
     arc = null,
     ctx: overrideCtx = null,
+    enableCanon = true,
+    enableInspiration = false,
+    inspirationCorpusIds = [],
 } = {}) {
     const cfg = getSettings();
     const ctx = overrideCtx || getContext();
     await ensureCorporaLoaded(cfg);
     const chatId = String(ctx?.chatId || '');
-    const corpusId = resolveActiveCorpusIdForApi(cfg, ctx, requestedCorpusId);
+    const canonEnabled = enableCanon !== false;
+    const inspirationEnabled = enableInspiration === true;
+    const inspirations = inspirationEnabled
+        ? await buildInspirationEntries(cfg, inspirationCorpusIds)
+        : [];
+    const corpusId = canonEnabled ? resolveActiveCorpusIdForApi(cfg, ctx, requestedCorpusId) : '';
     const activePlotGuide = oracleBridge.getCachedActivePlotGuide(ctx) || await oracleBridge.readActivePlotGuide(ctx).catch(() => null);
     const activePlotGuides = oracleBridge.getCachedActivePlotGuides(ctx);
     const rawOrd = requestedCurrentOrder !== undefined ? requestedCurrentOrder : requestedMaxOrder;
@@ -2580,6 +2659,7 @@ async function getPlanningMetadataForApi({
             schemaVersion: 1,
             enabled: false,
             chatId,
+            canonEnabled,
             corpusId: '',
             corpusName: '',
             temporalGate: null,
@@ -2587,6 +2667,8 @@ async function getPlanningMetadataForApi({
             bookOverviewText: '',
             activePlotGuide,
             activePlotGuides,
+            inspirationEnabled,
+            inspirations,
         };
     }
 
@@ -2614,6 +2696,7 @@ async function getPlanningMetadataForApi({
         schemaVersion: 1,
         enabled: true,
         chatId,
+        canonEnabled: true,
         corpusId,
         corpusName: String(corpusMeta?.name || pack?.config?.name || corpusId || ''),
         temporalGate: fallback.temporalGate || null,
@@ -2621,6 +2704,8 @@ async function getPlanningMetadataForApi({
         bookOverviewText: overviewRes?.ok ? overviewRes.text : '',
         activePlotGuide,
         activePlotGuides,
+        inspirationEnabled,
+        inspirations,
     };
 }
 
@@ -2649,7 +2734,9 @@ function putCachedLibrarianResult(cacheKey, value) {
 async function askLibrarianForApi({
     queries = [],
     purpose = 'outline',
+    role = 'canon',
     corpusId: requestedCorpusId = '',
+    inspirationCorpusIds = [],
     currentOrder: requestedCurrentOrder = undefined,
     recentChatOverride = null,
     bypassCache = false,
@@ -2660,11 +2747,30 @@ async function askLibrarianForApi({
     const cfg = getSettings();
     const ctx = overrideCtx || getContext();
     await ensureCorporaLoaded(cfg);
-    const corpusId = resolveActiveCorpusIdForApi(cfg, ctx, requestedCorpusId);
+    const isInspiration = String(role || '').trim().toLowerCase() === 'inspiration';
+    const roleKey = isInspiration ? 'inspiration' : 'canon';
+    let corpusId = '';
+    if (isInspiration) {
+        const ids = normalizeIdList(inspirationCorpusIds);
+        const modeIds = ids.length ? ids : getLoreModesForApi().inspirationCorpusIds;
+        corpusId = String(requestedCorpusId || '').trim() || modeIds[0] || '';
+    } else {
+        corpusId = resolveActiveCorpusIdForApi(cfg, ctx, requestedCorpusId);
+    }
+    const emitProgress = (ev) => {
+        try {
+            const base = typeof ev === 'string' ? { summary: ev } : (ev && typeof ev === 'object' ? ev : {});
+            const summary = String(base.summary || base.message || base.text || '').trim();
+            onProgress?.({ ...base, summary: summary || (isInspiration ? '灵感参考小说检索中' : '司书检索中'), role: roleKey });
+        } catch (_) { /* 界面回调出错不应中断检索 */ }
+    };
     if (!corpusId) {
         return {
             ok: false,
-            error: '当前尚未选择或导入原著书库，请先在 LoreCodex 导入或选择书库。',
+            error: isInspiration
+                ? '当前尚未选择灵感参考小说，请先在故事神谕·大纲里勾选要参考的小说。'
+                : '当前尚未选择或导入原著书库，请先在 LoreCodex 导入或选择书库。',
+            role: roleKey,
             corpusId: '',
             corpusName: '',
             engineUsed: 'none',
@@ -2683,18 +2789,30 @@ async function askLibrarianForApi({
         ? queryList[0]
         : queryList.map((q, i) => `${i + 1}. ${q}`).join('\n');
 
-    const currentOrder = (requestedCurrentOrder !== undefined && requestedCurrentOrder !== '' && requestedCurrentOrder !== null)
-        ? normalizeMaxOrder(requestedCurrentOrder)
-        : normalizeMaxOrder(cfg.maxOrder);
+    // 灵感参考小说没有「当前进度」，整本开放；原作按当前故事进度打时间标签。
+    const currentOrder = isInspiration
+        ? 0
+        : ((requestedCurrentOrder !== undefined && requestedCurrentOrder !== '' && requestedCurrentOrder !== null)
+            ? normalizeMaxOrder(requestedCurrentOrder)
+            : normalizeMaxOrder(cfg.maxOrder));
     const effectiveCurrentOrder = currentOrder === 0 ? null : currentOrder;
 
-    const cacheKey = JSON.stringify([corpusId, combinedQuery, effectiveCurrentOrder ?? 'open']);
+    const cacheKey = JSON.stringify([
+        roleKey, corpusId, combinedQuery, effectiveCurrentOrder ?? 'open',
+        cfg.retrievalMode || '', cfg.fastEngine || '', cfg.maxTurns ?? '', cfg.maxScenes ?? '',
+    ]);
     if (!bypassCache) {
         const cached = getCachedLibrarianResult(cacheKey);
         if (cached) return cached;
-        if (librarianInflightMap.has(cacheKey)) {
-            const shared = await librarianInflightMap.get(cacheKey);
-            return shared ? { ...shared, cached: true } : shared;
+        const pending = librarianInflightMap.get(cacheKey);
+        if (pending) {
+            try {
+                const shared = await pending;
+                return shared ? { ...shared, cached: true } : shared;
+            } catch (err) {
+                // 发起方点了停止不应连累其他调用方：自己没被中止就重新查一次。
+                if (signal?.aborted || (err?.name !== 'AbortError' && !String(err?.message || '').includes('abort'))) throw err;
+            }
         }
     }
 
@@ -2707,12 +2825,15 @@ async function askLibrarianForApi({
         const recentChat = Array.isArray(recentChatOverride)
             ? recentChatOverride
             : collectRecentChat(msgs, cfg.recentTurns, cfg.stripTags);
-        const wikiState = await loadTurnWikiState(cfg, ctx, msgs, String(ctx?.chatId || ''), true)
-            .catch(() => ({ wikiKey: '', wiki: null, memory: null, archive: null }));
+        // 当前角色卡的角色 Wiki 只属于原作；灵感参考小说不带入。
+        const wikiState = isInspiration
+            ? { wikiKey: '', wiki: null, memory: null, archive: null }
+            : await loadTurnWikiState(cfg, ctx, msgs, String(ctx?.chatId || ''), true)
+                .catch(() => ({ wikiKey: '', wiki: null, memory: null, archive: null }));
         const authorStyleOverride = await idbGetMeta(`style_profile:${corpusId}`, null).catch(() => null);
         const apiConfig = buildApiConfig(cfg);
 
-        onProgress?.({ stage: 'librarian_query', index: 0, total: 1, query: combinedQuery, summary: `司书检索中：${combinedQuery.slice(0, 48)}` });
+        emitProgress({ stage: 'librarian_query', index: 0, total: 1, query: combinedQuery, summary: `${isInspiration ? '灵感参考小说检索中' : '司书检索中'}：${combinedQuery.slice(0, 48)}` });
 
         // Strictly AT MOST 1 executeTreeSearchRequest call per combined query, using 100% native
         // LoreCodex retrieval configuration (cfg.retrievalMode / cfg.fastEngine / cfg.maxTurns / cfg.maxScenes) (#51).
@@ -2736,10 +2857,11 @@ async function askLibrarianForApi({
                 ...(wikiState.wiki ? { roleWiki: { pages: wikiState.wiki.pages, allowDraft: false, canon: wikiState.wiki.canon } } : {}),
                 apiConfig,
             }, {
-                onProgress: (ev) => onProgress?.({ ...ev, query: combinedQuery, index: 0, total: 1 }),
+                onProgress: (ev) => emitProgress({ ...(typeof ev === 'string' ? { summary: ev } : (ev || {})), query: combinedQuery, index: 0, total: 1 }),
                 signal,
             });
         } catch (err) {
+            if (signal?.aborted || err?.name === 'AbortError') throw err;
             console.warn('[LoreCodex/askLibrarian] executeTreeSearchRequest fallback to local grep:', err?.message || err);
         }
 
@@ -2755,7 +2877,7 @@ async function askLibrarianForApi({
                 title: String(sc?.title || sc?.node_id || ''),
                 order: ord,
                 isFuture,
-                timelineTag: formatTimelineTag(ord, effectiveCurrentOrder, orderLabel),
+                timelineTag: isInspiration ? '' : formatTimelineTag(ord, effectiveCurrentOrder, orderLabel),
                 text: String(sc?.text || '').trim(),
             };
         };
@@ -2786,7 +2908,7 @@ async function askLibrarianForApi({
                             title: rd.title,
                             order: rd.order,
                             isFuture: rd.isFuture,
-                            timelineTag: rd.timelineTag,
+                            timelineTag: isInspiration ? '' : rd.timelineTag,
                             text: rd.prose,
                         });
                     }
@@ -2818,7 +2940,7 @@ async function askLibrarianForApi({
         };
         const engineUsed = singleResult.engine === 'local-direct'
             ? '本地检索 (local-direct)'
-            : `司书模型检索 (${singleResult.engine})`;
+            : `${isInspiration ? '检索模型' : '司书模型检索'} (${singleResult.engine})`;
 
         const authorStyle = pack
             ? deriveCorpusAuthorStyle({
@@ -2831,15 +2953,20 @@ async function askLibrarianForApi({
             : buildFallbackAuthorAndHorizon(cfg, ctx, corpusId, { wiki: wikiState.wiki, authorStyleOverride }).authorStyle;
 
         const corpusName = String(corpusMeta?.name || pack?.config?.name || corpusId).trim();
-        const formattedParts = [
-            `【LoreCodex 司书全本检索结果 · 《${corpusName}》（检索方式：${engineUsed} · 当前故事进度参考：${effectiveCurrentOrder !== null ? `${orderLabel} <= ${effectiveCurrentOrder}` : '全书开放'}）】`,
-            `\n### 检索问题：\n${combinedQuery}`,
-        ];
+        const formattedParts = isInspiration
+            ? [
+                `【灵感参考小说检索片段（仅供学习名作如何铺垫、推进矛盾与组织情节，严禁照抄桥段、人名或违背当前角色性格人设）· 《${corpusName}》 · 检索方式：${engineUsed}】`,
+                `\n### 检索问题：\n${combinedQuery}`,
+            ]
+            : [
+                `【LoreCodex 司书全本检索结果 · 《${corpusName}》（检索方式：${engineUsed} · 当前故事进度参考：${effectiveCurrentOrder !== null ? `${orderLabel} <= ${effectiveCurrentOrder}` : '全书开放'}）】`,
+                `\n### 检索问题：\n${combinedQuery}`,
+            ];
         if (guide) formattedParts.push(`司书导读：${guide}`);
         if (scenes.length) {
             for (const sc of scenes) {
                 const snippet = sc.text.length > 2600 ? `${sc.text.slice(0, 2600)}\n…（后文略）` : sc.text;
-                formattedParts.push(`- [${sc.node_id}] ${sc.timelineTag} ${sc.arc_title ? sc.arc_title + ' · ' : ''}${sc.title}\n${snippet}`);
+                formattedParts.push(`- [${sc.node_id}] ${sc.timelineTag ? `${sc.timelineTag} ` : ''}${sc.arc_title ? sc.arc_title + ' · ' : ''}${sc.title}\n${snippet}`);
             }
         } else {
             formattedParts.push('- （本问题在原著中未命中直接对应原文）');
@@ -2853,11 +2980,12 @@ async function askLibrarianForApi({
             formattedParts.push(`- [原著人物档案 · ${ch.name}] ${ch.body}`);
         }
         if (authorStyle?.proseDigestText) {
-            formattedParts.push(`\n### 原作者写作风格与事件规模参考\n${authorStyle.proseDigestText}`);
+            formattedParts.push(`\n### ${isInspiration ? '这本书的写法与节奏特点（只学手法，不搬内容）' : '原作者写作风格与事件规模参考'}\n${authorStyle.proseDigestText}`);
         }
 
         const out = {
             ok: true,
+            role: roleKey,
             corpusId,
             corpusName,
             engineUsed,
@@ -2939,7 +3067,8 @@ async function prepareOraclePlanning({
         : null;
 
     // Delegate actual book search to LoreCodex's Librarian (`askLibrarianForApi`) across full uncensored book
-    const librarianRes = corpusId
+    const canonLookupOn = getLoreModesForApi().enableCanonLookup;
+    const librarianRes = corpusId && canonLookupOn
         ? await askLibrarianForApi({
             queries: [compositeQuery],
             purpose: mode,
@@ -3002,9 +3131,29 @@ function buildSyncRewriteContext() {
     const cfg = getSettings();
     const ctx = getContext();
     const chatId = String(ctx?.chatId || '');
-    const corpusId = String(wikiCorpus(cfg) || '').trim();
     const activePlotGuide = oracleBridge.getCachedActivePlotGuide(ctx);
     const activePlotGuides = oracleBridge.getCachedActivePlotGuides(ctx);
+    // 「检索原作」关闭时（只用灵感参考小说或全部关闭），不再把原作时间线、作者文风规则交给自动重写。
+    if (!getLoreModesForApi().enableCanonLookup) {
+        if (!activePlotGuide && !activePlotGuides.length) return null;
+        return {
+            schemaVersion: 1,
+            enabled: false,
+            canonEnabled: false,
+            chatId,
+            corpusId: '',
+            corpusName: '',
+            temporalGate: null,
+            authorStyle: null,
+            activePlotGuide,
+            activePlotGuides,
+            unlockedEvidenceDigest: '',
+            canonCharacterDigest: '',
+            unlockedContextText: '',
+            orchestrationBlockText: '',
+        };
+    }
+    const corpusId = String(resolveActiveCorpusIdForApi(cfg, ctx) || '').trim();
     if (!cfg.enabled && !activePlotGuide && !activePlotGuides.length) {
         return null;
     }
@@ -3019,6 +3168,7 @@ function buildSyncRewriteContext() {
         return {
             schemaVersion: 1,
             enabled: Boolean(cfg.enabled),
+            canonEnabled: true,
             chatId,
             corpusId,
             corpusName: lastOrchestrationSnapshot.corpusName,
@@ -3041,6 +3191,7 @@ function buildSyncRewriteContext() {
     return {
         schemaVersion: 1,
         enabled: Boolean(cfg.enabled),
+        canonEnabled: true,
         chatId,
         corpusId,
         corpusName: String(corpusMeta?.name || corpusId || ''),
@@ -3058,6 +3209,7 @@ function buildSyncRewriteContext() {
 const oracleBridge = createStoryOracleBridge({
     getContext,
     worldInfoMod,
+    isCanonActive: () => getLoreModesForApi().enableCanonLookup,
 });
 
 oracleBridge.registerContextProvider();

@@ -861,6 +861,7 @@ export function createStoryOracleBridge({
     getStContext = null,
     worldInfoMod: rawWorldInfoMod = null,
     getWorldInfoModule = null,
+    isCanonActive = null,
 } = {}) {
     const getContext = typeof rawGetContext === 'function'
         ? rawGetContext
@@ -1029,7 +1030,7 @@ export function createStoryOracleBridge({
     }
 
     function updateCachedOracleProviderBlock(planCtx) {
-        if (!planCtx || planCtx.enabled === false) {
+        if (!planCtx || planCtx.enabled === false || (typeof isCanonActive === 'function' && !isCanonActive())) {
             cachedOracleProviderBlock = '';
             return '';
         }
@@ -1048,7 +1049,7 @@ export function createStoryOracleBridge({
         const provider = {
             id: 'lorecodex_oracle_provider',
             name: 'LoreCodex 原著进度与作者风格参考',
-            getContext: () => cachedOracleProviderBlock || '',
+            getContext: () => (typeof isCanonActive === 'function' && !isCanonActive() ? '' : (cachedOracleProviderBlock || '')),
         };
         if (existingIdx >= 0) list[existingIdx] = provider;
         else list.push(provider);
@@ -1069,7 +1070,7 @@ export function createStoryOracleBridge({
         getCachedActivePlotGuides,
         readFateDirectorActiveArc,
         updateCachedOracleProviderBlock,
-        getCachedOracleProviderBlock: () => cachedOracleProviderBlock || '',
+        getCachedOracleProviderBlock: () => (typeof isCanonActive === 'function' && !isCanonActive() ? '' : (cachedOracleProviderBlock || '')),
         onChatChanged,
     };
 }

@@ -1663,7 +1663,21 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
 
   // 4) Pure LoreCodexAPI provider: prepareOraclePlanning(), __ST_CONTEXT_PROVIDERS__,
   //    beat-aware plotGuidance retrieval, StoryOracleOutlineAPI sync consumption, and getRewriteContext()
-  lc.packs = [oregairuCorpus];
+  const inspireCorpus = {
+    id: 'inspire-mock',
+    config: { name: '名作样本' },
+    indexData: {
+      arcs: [
+        { arc_id: 'ia1', order: 1, title: '第一卷 悬念铺设', description: '靠一封迟到的来信制造悬念。', scenes: [{ node_id: 'i_001', order: 1, title: '迟到的来信', summary: '来信迟到三天，没人说破原因。', characters: ['甲'] }] },
+        { arc_id: 'ia2', order: 2, title: '第二卷 立场碰撞', description: '两个人在小事上第一次正面分歧。', scenes: [{ node_id: 'i_002', order: 2, title: '雨天的分歧', summary: '为一把伞争执，实际是在争信任。', characters: ['甲', '乙'] }] },
+      ],
+    },
+    textsData: {
+      i_001: { text: '信纸被雨水洇开了一角。甲没有拆，只是把它放在桌角，直到入夜。' },
+      i_002: { text: '乙把伞推了回去，说不用。甲看着那把伞，什么也没说。' },
+    },
+  };
+  lc.packs = [oregairuCorpus, inspireCorpus];
   settings.enabled = true;
   settings.localMode = true;
   settings.corpus = 'oregairu-mock';
@@ -1805,6 +1819,73 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
     assert.strictEqual(metaOnly.corpusId, 'oregairu-mock');
     assert.strictEqual(metaOnly.authorStyle?.stylePlotCoupling?.couplingMode, 'micro_subtext_interiority');
     assert(metaOnly.bookOverviewText.includes('我的青春恋爱喜剧果然有问题'));
+    assert.strictEqual(metaOnly.canonEnabled, true);
+    assert.deepStrictEqual(metaOnly.inspirations, [], 'inspiration entries must stay empty unless enableInspiration === true');
+
+    // 双模式（原作 + 灵感参考小说）：getPlanningMetadata 仍是 0 次检索调用
+    const before = lc.payloads.length;
+    const canonOff = await globalThis.LoreCodexAPI.getPlanningMetadata({
+      enableCanon: false, enableInspiration: true, inspirationCorpusIds: ['inspire-mock', 'inspire-mock', 'no-such-book'],
+    });
+    assert.strictEqual(canonOff.canonEnabled, false);
+    assert.strictEqual(canonOff.corpusId, '');
+    assert.strictEqual(canonOff.bookOverviewText, '');
+    assert.strictEqual(canonOff.authorStyle, null);
+    assert.strictEqual(canonOff.temporalGate, null);
+    assert(Array.isArray(canonOff.activePlotGuides), 'activePlotGuides must still be returned when canon is OFF');
+    assert.strictEqual(canonOff.inspirations.length, 1, 'duplicate and unknown inspiration ids must be dropped');
+    assert.strictEqual(canonOff.inspirations[0].corpusId, 'inspire-mock');
+    assert(canonOff.inspirations[0].overviewText.includes('名作样本') && canonOff.inspirations[0].overviewText.includes('迟到'));
+    assert(canonOff.inspirations[0].craftNotes.includes('情节构造与节奏参考范本（严禁照搬原书人名、世界观设定或具体桥段）'));
+    assert(!canonOff.inspirations[0].overviewText.includes('伏笔') && !canonOff.inspirations[0].craftNotes.includes('后续原著'), 'inspiration text must not use canon timeline wording');
+    const bothOn = await globalThis.LoreCodexAPI.getPlanningMetadata({ currentOrder: 1, enableInspiration: true, inspirationCorpusIds: ['inspire-mock'] });
+    assert(bothOn.canonEnabled === true && bothOn.corpusId === 'oregairu-mock' && bothOn.bookOverviewText.length > 0 && bothOn.inspirations.length === 1);
+    assert.strictEqual(lc.payloads.length, before, 'getPlanningMetadata dual-mode must stay 0-LLM');
+
+    // askLibrarian({ role: 'inspiration' })：单独缓存、不带角色 Wiki、不覆盖原作快照
+    const providerBefore = globalThis.LoreCodexAPI.getOracleProviderBlock();
+    const progressSeen = [];
+    lc.searchResult = (pl) => {
+      assert.strictEqual(pl.corpus, 'inspire-mock', 'inspiration retrieval must target the inspiration corpus');
+      assert.strictEqual(pl.maxOrder, 0);
+      assert.strictEqual(pl.disableMemoryWrite, true);
+      assert(!pl.roleWiki, 'inspiration retrieval must not carry the current card role wiki');
+      return {
+        corpus_id: 'inspire-mock', engine: 'agent', guide: '名作如何用迟到的来信制造悬念。',
+        scenes: [{ node_id: 'i_001', arc_title: '第一卷 悬念铺设', title: '迟到的来信', order: 1, text: inspireCorpus.textsData.i_001.text }],
+        outlines: [], took_ms: 1, turns: 1,
+      };
+    };
+    const insRes = await globalThis.LoreCodexAPI.askLibrarian({
+      role: 'inspiration', queries: ['如何铺设悬念'], inspirationCorpusIds: ['inspire-mock'], currentOrder: 1,
+      onProgress: (ev) => progressSeen.push(ev),
+    });
+    assert.strictEqual(insRes.ok, true);
+    assert.strictEqual(insRes.role, 'inspiration');
+    assert.strictEqual(insRes.corpusId, 'inspire-mock');
+    assert.strictEqual(insRes.results[0].scenes[0].isFuture, false);
+    assert.strictEqual(insRes.results[0].scenes[0].timelineTag, '');
+    assert(insRes.formattedEvidenceText.includes('灵感参考小说检索片段（仅供学习名作如何铺垫、推进矛盾与组织情节，严禁照抄桥段、人名或违背当前角色性格人设）'));
+    assert(!insRes.formattedEvidenceText.includes('后续原著章节'), 'inspiration evidence must not carry canon timeline tags');
+    assert(progressSeen.length >= 1 && typeof progressSeen[0].summary === 'string' && progressSeen[0].summary.length > 0 && progressSeen[0].role === 'inspiration');
+    assert.strictEqual(globalThis.LoreCodexAPI.getOracleProviderBlock(), providerBefore, 'inspiration retrieval must not overwrite the canon orchestration snapshot');
+    const insCached = await globalThis.LoreCodexAPI.askLibrarian({ role: 'inspiration', queries: ['如何铺设悬念'], inspirationCorpusIds: ['inspire-mock'] });
+    assert.strictEqual(insCached.cached, true, 'inspiration role must reuse its own cache');
+    // 没有显式 corpusId 也没有勾选灵感小说 -> 明确报错，不会误查原作
+    const insNone = await globalThis.LoreCodexAPI.askLibrarian({ role: 'inspiration', queries: ['x'] });
+    assert.strictEqual(insNone.ok, false);
+    assert(insNone.error.includes('灵感参考小说'));
+
+    // 通过「大纲」开关读取到的灵感小说编号也能用；同一问题的原作检索不会命中灵感缓存
+    const lcCallsBeforeCanon = lc.payloads.length;
+    lc.searchResult = (pl) => ({ corpus_id: pl.corpus, engine: 'agent', guide: '', scenes: [], outlines: [], took_ms: 1, turns: 1 });
+    globalThis.StoryOracleOutlineAPI = { getLoreModes: () => ({ enableCanonLookup: true, enableInspirationLookup: true, inspirationCorpusIds: ['inspire-mock'] }) };
+    const canonSame = await globalThis.LoreCodexAPI.askLibrarian({ role: 'canon', queries: ['如何铺设悬念'], currentOrder: 1 });
+    assert.strictEqual(canonSame.cached, false, 'canon and inspiration caches must not collide');
+    assert.strictEqual(lc.payloads.length, lcCallsBeforeCanon + 1);
+    const insFromModes = await globalThis.LoreCodexAPI.askLibrarian({ role: 'inspiration', queries: ['另一个问题'] });
+    assert.strictEqual(insFromModes.corpusId, 'inspire-mock', 'inspiration corpus falls back to the 大纲 panel selection');
+    delete globalThis.StoryOracleOutlineAPI;
   } finally {
     lc.searchResult = prevSr;
   }
@@ -1856,6 +1937,22 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
   };
   const rwCtxOutlineApi = globalThis.LoreCodexAPI.getRewriteContext();
   assert(rwCtxOutlineApi.activePlotGuide?.summary?.includes('户塚彩加的网球社委托'), 'getRewriteContext() must prefer StoryOracleOutlineAPI.getActivePlotGuides() when present');
+
+  // 「检索原作」关闭时：自动重写不得拿到原作时间线 / 作者文风规则，但仍可拿到剧情指导
+  globalThis.StoryOracleOutlineAPI.getLoreModes = () => ({ enableCanonLookup: false, enableInspirationLookup: true, inspirationCorpusIds: ['inspire-mock'] });
+  const rwCtxCanonOff = globalThis.LoreCodexAPI.getRewriteContext();
+  assert(rwCtxCanonOff, 'plot guides must still be delivered when canon lookup is OFF');
+  assert.strictEqual(rwCtxCanonOff.canonEnabled, false);
+  assert.strictEqual(rwCtxCanonOff.corpusId, '');
+  assert.strictEqual(rwCtxCanonOff.temporalGate, null);
+  assert.strictEqual(rwCtxCanonOff.authorStyle, null);
+  assert.strictEqual(rwCtxCanonOff.orchestrationBlockText, '');
+  assert(rwCtxCanonOff.activePlotGuide?.summary?.includes('户塚彩加的网球社委托'));
+  assert.strictEqual(globalThis.LoreCodexAPI.getOracleProviderBlock(), '', 'canon OFF must hide the oracle provider block');
+  const providerOff = (globalThis.__ST_CONTEXT_PROVIDERS__ || []).find((p) => p.id === 'lorecodex_oracle_provider');
+  assert.strictEqual(providerOff.getContext(), '', 'canon OFF must hide the registered context provider block');
+  globalThis.StoryOracleOutlineAPI.getLoreModes = () => ({ enableCanonLookup: true, enableInspirationLookup: false, inspirationCorpusIds: [] });
+  assert.strictEqual(globalThis.LoreCodexAPI.getRewriteContext().canonEnabled, true);
   delete globalThis.StoryOracleOutlineAPI;
 
   // 4d) Fate-Director v1.3.1 `activeArc.stageIndex` lookup
