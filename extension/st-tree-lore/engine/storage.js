@@ -1158,6 +1158,8 @@ export async function idbSetMeta(key, value, { expectedRevision } = {}) {
     }
 }
 
+let recordRunChain = Promise.resolve();
+
 export async function idbRecordRun(inputPayload, outputData) {
     const { apiConfig: _omit, roleWiki: _privateWiki, ...safeInput } = inputPayload || {};
     const run = {
@@ -1168,11 +1170,15 @@ export async function idbRecordRun(inputPayload, outputData) {
         input: safeInput,
         output: outputData,
     };
-    const runs = (await idbGetMeta('recent_runs', [])) || [];
-    runs.unshift(run);
-    if (runs.length > 40) runs.length = 40;
-    await idbSetMeta('recent_runs', runs);
-    return run;
+    const next = recordRunChain.then(async () => {
+        const runs = (await idbGetMeta('recent_runs', [])) || [];
+        runs.unshift(run);
+        if (runs.length > 40) runs.length = 40;
+        await idbSetMeta('recent_runs', runs);
+        return run;
+    });
+    recordRunChain = next.catch(() => {});
+    return await next;
 }
 
 export async function idbListRuns(corpusId = '') {

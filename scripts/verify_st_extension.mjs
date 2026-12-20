@@ -1885,6 +1885,178 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
     assert.strictEqual(lc.payloads.length, lcCallsBeforeCanon + 1);
     const insFromModes = await globalThis.LoreCodexAPI.askLibrarian({ role: 'inspiration', queries: ['另一个问题'] });
     assert.strictEqual(insFromModes.corpusId, 'inspire-mock', 'inspiration corpus falls back to the 大纲 panel selection');
+    // 4a-3) LoreCodexAPI v2 contract, directory-only priority framing, 2 calls per turn (concurrent & sequential:
+    //       canon+canon, canon+inspiration, inspiration+inspiration), abort isolation, and binding sync.
+    {
+      assert.strictEqual(globalThis.LoreCodexAPI.apiVersion, 2, 'LoreCodexAPI must advertise apiVersion=2');
+      assert.strictEqual(globalThis.LoreCodexAPI.capabilities?.maxCallsPerTurn, 2, 'capabilities must advertise maxCallsPerTurn=2');
+      assert.strictEqual(globalThis.LoreCodexAPI.capabilities?.supportsParallelCalls, true);
+      assert.strictEqual(globalThis.LoreCodexAPI.capabilities?.supportsDualRole, true);
+      assert.strictEqual(globalThis.LoreCodexAPI.capabilities?.supportsInspiration, true);
+      assert.strictEqual(globalThis.LoreCodexAPI.capabilities?.supportsCallIndex, true);
+
+      // Directory-only framing (canon + inspiration) must warn that TOC is only an index, NOT full prose
+      const framingMeta = await globalThis.LoreCodexAPI.getPlanningMetadata({
+        currentOrder: 1, enableCanon: true, enableInspiration: true, inspirationCorpusIds: ['inspire-mock'],
+      });
+      assert(framingMeta.bookOverviewText.includes('仅列出章节标题与简短索引') && framingMeta.bookOverviewText.includes('优先调用 LoreCodex'),
+        'canon bookOverviewText must warn TOC is index-only and instruct prioritizing LoreCodex');
+      assert(framingMeta.bookOverviewText.includes('紧邻后续连续章节提醒') && framingMeta.bookOverviewText.includes('严禁跨章节盲目跳时间') && framingMeta.bookOverviewText.includes('修学旅行前的微妙空气'),
+        'bounded canon bookOverviewText must list contiguous next scenes and warn against blind time-skips');
+      const openMeta = await globalThis.LoreCodexAPI.getPlanningMetadata({ currentOrder: 0, enableCanon: true });
+      assert(openMeta.bookOverviewText.includes('必须先用 <lore_call> 核对当前节点与目标节点之间的连续章节') && openMeta.bookOverviewText.includes('严禁盲目跳时间'),
+        'unbounded canon bookOverviewText (maxOrder=0) must include anti-blind-timeskip reminder');
+      const ovBounded = await globalThis.LoreCodexAPI.executeBookTool('lore_get_overview', { }, { maxOrder: 1, lookaheadSteps: 2 });
+      assert.strictEqual(ovBounded.contiguousWindow?.currentMaxOrder, 1);
+      assert(Array.isArray(ovBounded.contiguousWindow?.anchors) && ovBounded.contiguousWindow.anchors.some((a) => a.order === 2),
+        'lore_get_overview must expose structured contiguousWindow anchors');
+      assert(framingMeta.inspirations[0].overviewText.includes('仅为标题与简短梗概') && framingMeta.inspirations[0].overviewText.includes('优先调用 LoreCodex'),
+        'inspiration overviewText must warn TOC is index-only and instruct prioritizing LoreCodex');
+
+      const inspireCorpus2 = {
+        id: 'inspire-mock-2',
+        config: { name: '名作样本二' },
+        indexData: {
+          arcs: [
+            { arc_id: 'ib1', order: 1, title: '第一卷 逆转契机', description: '看似平常的证物在章末改变局面。', scenes: [{ node_id: 'i2_001', order: 1, title: '遗失的钥匙', summary: '一把旧钥匙牵出旧案。', characters: ['丙'] }] },
+          ],
+        },
+        textsData: {
+          i2_001: { text: '丙把生锈的钥匙推过桌面，灯光照出齿痕上的刻字。' },
+        },
+      };
+      lc.packs = [oregairuCorpus, inspireCorpus, inspireCorpus2];
+      await globalThis.__loreCodexTestHooks.refreshCorpora();
+
+      const providerSnapshotBefore = globalThis.LoreCodexAPI.getOracleProviderBlock();
+      const progEvents = [];
+
+      // (a) Concurrent canon + canon (2 distinct queries in one turn)
+      lc.payloads.length = 0;
+      lc.searchResult = (pl) => {
+        if (pl.query.includes('当前活动室')) {
+          return { corpus_id: pl.corpus, engine: 'agent', guide: '当前导读', scenes: [{ node_id: 'o_001', arc_title: '一卷', title: '活动室', order: 1, text: 'MAX咖啡细节' }], outlines: [], took_ms: 1, turns: 1 };
+        }
+        return { corpus_id: pl.corpus, engine: 'agent', guide: '后续导读', scenes: [{ node_id: 'o_002', arc_title: '二卷', title: '修学旅行', order: 2, text: '京都竹林伏笔' }], outlines: [], took_ms: 1, turns: 1 };
+      };
+      const [c1, c2] = await Promise.all([
+        globalThis.LoreCodexAPI.askLibrarian({
+          role: 'canon', queries: ['当前活动室红茶细节'], currentOrder: 1, bypassCache: true,
+          callIndex: 1, callTotal: 2, onProgress: (ev) => progEvents.push(ev),
+        }),
+        globalThis.LoreCodexAPI.askLibrarian({
+          role: 'canon', queries: ['后续京都修学旅行伏笔'], currentOrder: 1, bypassCache: true,
+          callIndex: 2, callTotal: 2, onProgress: (ev) => progEvents.push(ev),
+        }),
+      ]);
+      assert.strictEqual(lc.payloads.length, 2, '2 distinct concurrent canon calls must execute 2 searches');
+      assert(c1.formattedEvidenceText.includes('MAX咖啡细节') && !c1.formattedEvidenceText.includes('京都竹林伏笔'));
+      assert(c2.formattedEvidenceText.includes('京都竹林伏笔') && !c2.formattedEvidenceText.includes('MAX咖啡细节'));
+      assert(progEvents.some((e) => e.callIndex === 1 && e.callTotal === 2 && e.role === 'canon'));
+      assert(progEvents.some((e) => e.callIndex === 2 && e.callTotal === 2 && e.role === 'canon'));
+      assert.strictEqual(globalThis.LoreCodexAPI.getOracleProviderBlock(), providerSnapshotBefore,
+        '2 concurrent canon askLibrarian calls must not wipe or overwrite oracleBridge snapshot');
+
+      // Sequential reuse of both distinct cache entries -> 0 extra searches
+      lc.payloads.length = 0;
+      const [c1Cached, c2Cached] = [
+        await globalThis.LoreCodexAPI.askLibrarian({ role: 'canon', queries: ['当前活动室红茶细节'], currentOrder: 1 }),
+        await globalThis.LoreCodexAPI.askLibrarian({ role: 'canon', queries: ['后续京都修学旅行伏笔'], currentOrder: 1 }),
+      ];
+      assert.strictEqual(lc.payloads.length, 0, 'both distinct canon queries must cache independently');
+      assert.strictEqual(c1Cached.cached, true);
+      assert.strictEqual(c2Cached.cached, true);
+
+      // (b) Sequential canon + canon (fresh bypass)
+      lc.payloads.length = 0;
+      const s1 = await globalThis.LoreCodexAPI.askLibrarian({ role: 'canon', queries: ['当前活动室红茶细节'], currentOrder: 1, bypassCache: true });
+      const s2 = await globalThis.LoreCodexAPI.askLibrarian({ role: 'canon', queries: ['后续京都修学旅行伏笔'], currentOrder: 1, bypassCache: true });
+      assert.strictEqual(lc.payloads.length, 2);
+      assert(s1.ok && s2.ok);
+      assert.strictEqual(globalThis.LoreCodexAPI.getOracleProviderBlock(), providerSnapshotBefore);
+
+      // (c) Concurrent canon + inspiration
+      lc.payloads.length = 0;
+      lc.searchResult = (pl) => ({
+        corpus_id: pl.corpus, engine: 'agent', guide: pl.corpus === 'inspire-mock' ? '灵感写法导读' : '原作导读',
+        scenes: [{ node_id: pl.corpus === 'inspire-mock' ? 'i_001' : 'o_001', title: '测试幕', order: 1, text: pl.corpus === 'inspire-mock' ? '雨洇信纸' : '罐装咖啡' }],
+        outlines: [], took_ms: 1, turns: 1,
+      });
+      const [mixCanon, mixIns] = await Promise.all([
+        globalThis.LoreCodexAPI.askLibrarian({ role: 'canon', queries: ['混合查询-原作'], currentOrder: 1, bypassCache: true, callIndex: 1, callTotal: 2 }),
+        globalThis.LoreCodexAPI.askLibrarian({ role: 'inspiration', queries: ['混合查询-灵感'], inspirationCorpusIds: ['inspire-mock'], bypassCache: true, callIndex: 2, callTotal: 2 }),
+      ]);
+      assert.strictEqual(lc.payloads.length, 2);
+      assert(mixCanon.role === 'canon' && mixCanon.corpusId === 'oregairu-mock');
+      assert(mixIns.role === 'inspiration' && mixIns.corpusId === 'inspire-mock' && !mixIns.formattedEvidenceText.includes('后续原著章节'));
+      assert(lc.payloads.find((x) => x.corpus === 'inspire-mock') && !lc.payloads.find((x) => x.corpus === 'inspire-mock').roleWiki,
+        'inspiration call must never receive card roleWiki');
+      assert.strictEqual(globalThis.LoreCodexAPI.getOracleProviderBlock(), providerSnapshotBefore);
+
+      // (d) Concurrent inspiration + inspiration (2 distinct inspiration corpora)
+      lc.payloads.length = 0;
+      const [insA, insB] = await Promise.all([
+        globalThis.LoreCodexAPI.askLibrarian({ role: 'inspiration', queries: ['悬念铺设技巧'], corpusId: 'inspire-mock', bypassCache: true, callIndex: 1, callTotal: 2 }),
+        globalThis.LoreCodexAPI.askLibrarian({ role: 'inspiration', queries: ['证物反转技巧'], corpusId: 'inspire-mock-2', bypassCache: true, callIndex: 2, callTotal: 2 }),
+      ]);
+      assert.strictEqual(lc.payloads.length, 2);
+      assert.strictEqual(insA.corpusId, 'inspire-mock');
+      assert.strictEqual(insB.corpusId, 'inspire-mock-2');
+
+      // (e) Abort isolation on shared inflight promise (Caller 1 aborts via Chinese message / undefined return; Caller 2 succeeds)
+      lc.payloads.length = 0;
+      const ctrl1 = new AbortController();
+      const ctrl2 = new AbortController();
+      let releaseFirst;
+      let attemptCount = 0;
+      lc.searchGate = new Promise((r) => { releaseFirst = r; });
+      lc.searchResult = (pl) => {
+        attemptCount += 1;
+        if (attemptCount === 1) throw new Error('检索请求已中止');
+        return { corpus_id: pl.corpus, engine: 'agent', guide: '重试成功', scenes: [{ node_id: 'o_001', title: '活动室', order: 1, text: '重试原文' }], outlines: [], took_ms: 1, turns: 1 };
+      };
+      const pAbort1 = globalThis.LoreCodexAPI.askLibrarian({ role: 'canon', queries: ['中止隔离测试'], currentOrder: 1, signal: ctrl1.signal });
+      const pRetry2 = globalThis.LoreCodexAPI.askLibrarian({ role: 'canon', queries: ['中止隔离测试'], currentOrder: 1, signal: ctrl2.signal });
+      await new Promise((r) => setImmediate(r));
+      ctrl1.abort();
+      lc.searchGate = null;
+      releaseFirst();
+      await assert.rejects(pAbort1, (e) => e?.name === 'AbortError' || /中止|abort/i.test(String(e?.message || '')),
+        'aborted Caller 1 must reject cleanly instead of falling back to local grep');
+      const retryRes = await pRetry2;
+      assert.strictEqual(retryRes.ok, true, 'un-aborted Caller 2 must retry and succeed after Caller 1 aborts with Chinese error');
+      assert(retryRes.formattedEvidenceText.includes('重试原文'));
+
+      // (f) Caller 2 aborts while sharing Caller 1's still-running inflight promise -> Caller 2 rejects immediately, Caller 1 succeeds
+      lc.payloads.length = 0;
+      const ctrlA = new AbortController();
+      const ctrlB = new AbortController();
+      let releaseSlow;
+      lc.searchGate = new Promise((r) => { releaseSlow = r; });
+      lc.searchResult = (pl) => ({ corpus_id: pl.corpus, engine: 'agent', guide: '主调用完成', scenes: [{ node_id: 'o_001', title: '活动室', order: 1, text: '主调用原文' }], outlines: [], took_ms: 1, turns: 1 });
+      const pA = globalThis.LoreCodexAPI.askLibrarian({ role: 'canon', queries: ['共享中止测试'], currentOrder: 1, signal: ctrlA.signal });
+      const pB = globalThis.LoreCodexAPI.askLibrarian({ role: 'canon', queries: ['共享中止测试'], currentOrder: 1, signal: ctrlB.signal });
+      await new Promise((r) => setImmediate(r));
+      ctrlB.abort();
+      await assert.rejects(pB, { name: 'AbortError' }, 'aborted waiter Caller 2 must reject immediately without waiting for Caller 1');
+      lc.searchGate = null;
+      releaseSlow();
+      const resA = await pA;
+      assert.strictEqual(resA.ok, true, 'Caller 1 must finish cleanly even after waiter Caller 2 aborts');
+      assert(resA.formattedEvidenceText.includes('主调用原文'));
+
+      // (g) setBindingState syncs charBindings[charKey] when character is already bound and bindToCurrentChar is omitted
+      globalThis.LoreCodexAPI.setBindingState({ corpusId: 'oregairu-mock', maxOrder: 1, bindToCurrentChar: true });
+      globalThis.LoreCodexAPI.setBindingState({ maxOrder: 3, corpusId: 'inspire-mock' });
+      assert.strictEqual(settings.charBindings[lc.context.name2]?.maxOrder, 3, 'setBindingState must sync maxOrder to existing charBindings entry');
+      assert.strictEqual(settings.charBindings[lc.context.name2]?.corpus, 'inspire-mock', 'setBindingState must sync corpusId to existing charBindings entry');
+      assert.strictEqual(globalThis.LoreCodexAPI.getBindingState().activeCorpusId, 'inspire-mock');
+      // Restore binding for subsequent tests
+      globalThis.LoreCodexAPI.setBindingState({ corpusId: 'oregairu-mock', maxOrder: 1, bindToCurrentChar: true });
+      lc.packs = [oregairuCorpus, inspireCorpus];
+      await globalThis.__loreCodexTestHooks.refreshCorpora();
+    }
+
     delete globalThis.StoryOracleOutlineAPI;
   } finally {
     lc.searchResult = prevSr;
@@ -1905,6 +2077,7 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
   assert(planPacket.matchedScenesText.includes('o_001'), 'prepareOraclePlanning must include fast local matchedScenesText with 0 LLM');
   assert(typeof planPacket.unlockedContextText === 'string' && planPacket.unlockedContextText.length > 0);
   assert(planPacket.orchestrationBlockText.includes('<lorecodex_oracle_orchestration'));
+  assert(planPacket.orchestrationBlockText.includes('仅作章节导航，不含正文细节'), 'orchestration XML must label directory as index-only');
   assert.strictEqual(globalThis.LoreCodexAPI.getOracleProviderBlock(), planPacket.orchestrationBlockText);
   const providerEntry = (globalThis.__ST_CONTEXT_PROVIDERS__ || []).find((p) => p.id === 'lorecodex_oracle_provider');
   assert(providerEntry && providerEntry.getContext() === planPacket.orchestrationBlockText, '__ST_CONTEXT_PROVIDERS__ must expose lorecodex_oracle_provider');
@@ -1973,6 +2146,81 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
   });
   assert.strictEqual(fdArc?.beatTitle, '第二幕：匿名来信', 'readFateDirectorActiveArc must read Fate-Director v1.3.1 activeArc.stageIndex');
   assert.strictEqual(fdArc?.onionLockMode, 'half');
+
+  // 4e) Safe-name plot guide fallback in oracle_bridge.js (matching story-oracle-outline 32f7643)
+  const prevName2 = lc.context.name2;
+  lc.context.name2 = '《樱花庄的宠物女孩》 沙盒4.0';
+  const safeGuideBook = '樱花庄的宠物女孩 沙盒4.0-剧情指导';
+  lc.worldbooks[safeGuideBook] = {
+    entries: {
+      0: {
+        uid: 0,
+        comment: '剧情指导',
+        content: '<plot_outline>\n## 🌊 世界自转推进表\n- [T1·安全名回退测试]：樱花庄晨间日常。\n</plot_outline>',
+        constant: true,
+        disable: false,
+      },
+    },
+  };
+  const safeGuide = await bridge.readActivePlotGuide(lc.context);
+  assert(safeGuide && safeGuide.bookName === safeGuideBook && safeGuide.summary.includes('安全名回退测试'),
+    'oracle_bridge.readActivePlotGuide must discover safe-named plot guide books when raw 《》 name is absent');
+  delete lc.worldbooks[safeGuideBook];
+  lc.context.name2 = prevName2;
+  await bridge.readActivePlotGuide(lc.context);
+
+  // 4f) idbRecordRun concurrent write serialization (no lost updates under 2 parallel calls)
+  {
+    const { idbRecordRun, idbListRuns } = await import(
+      pathToFileURL(path.join(EXT_SRC, 'engine', 'storage.js')).href
+    );
+    const metaMap = new Map();
+    const prevIdb = globalThis.indexedDB;
+    globalThis.indexedDB = {
+      open() {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        queueMicrotask(() => {
+          req.result = {
+            objectStoreNames: { contains: () => true },
+            close() {},
+            transaction() {
+              const tx = { oncomplete: null, onerror: null, onabort: null };
+              tx.objectStore = () => ({
+                get(key) {
+                  const getReq = { result: undefined, onsuccess: null, onerror: null };
+                  setTimeout(() => {
+                    getReq.result = metaMap.has(key) ? structuredClone(metaMap.get(key)) : undefined;
+                    getReq.onsuccess?.();
+                  }, 15);
+                  return getReq;
+                },
+                put(rec) {
+                  metaMap.set(rec.key, structuredClone(rec));
+                  queueMicrotask(() => tx.oncomplete?.());
+                },
+              });
+              return tx;
+            },
+          };
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+    try {
+      await Promise.all([
+        idbRecordRun({ corpus: 'demo', query: '并发记录A' }, { corpus_id: 'demo', max_order: 1 }),
+        idbRecordRun({ corpus: 'demo', query: '并发记录B' }, { corpus_id: 'demo', max_order: 2 }),
+      ]);
+      const runs = await idbListRuns('demo');
+      const queries = runs.map((r) => r.input?.query);
+      assert(queries.includes('并发记录A') && queries.includes('并发记录B'),
+        `concurrent idbRecordRun must preserve both runs, got: ${JSON.stringify(queries)}`);
+    } finally {
+      if (prevIdb === undefined) delete globalThis.indexedDB;
+      else globalThis.indexedDB = prevIdb;
+    }
+  }
 }
 
 // Throwaway data only: a fake card and fake ST world-info module, never a real card or lorebook.

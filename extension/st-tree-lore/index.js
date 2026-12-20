@@ -123,7 +123,9 @@ const corporaMap = new Map();
 let localPacksCache = [];
 const localPacksMap = new Map();
 const localAgentsCache = new Map();
+const localAgentLoadsInflight = new Map();
 const localFullPacksCache = new Map();
+const fullPackLoadsInflight = new Map();
 let corporaLoadInflight = null;
 const LIBRARIAN_CACHE_TTL_MS = 90_000;
 const LIBRARIAN_CACHE_MAX = 24;
@@ -765,7 +767,9 @@ async function refreshLocalPacks() {
     localPacksCache = [];
     localPacksMap.clear();
     localAgentsCache.clear();
+    localAgentLoadsInflight.clear();
     localFullPacksCache.clear();
+    fullPackLoadsInflight.clear();
     lastLocalStorageError = '';
     const storageMode = normalizeStorageMode(extension_settings[MODULE_NAME]?.storageMode);
     const demoSeededKey = storageMode === 'st-files' ? 'demo_seeded:st-files' : 'demo_seeded';
@@ -813,12 +817,22 @@ function isUsingLocalEngine(cfg) {
 async function getLocalAgent(corpusId) {
     const id = String(corpusId || '').trim() || (localPacksCache[0]?.id || '');
     if (!id || !localPacksMap.has(id)) return null;
-    if (!localAgentsCache.has(id)) {
-        const fullPack = await idbGetCorpus(id);
-        if (!fullPack) return null;
-        localAgentsCache.set(id, createBrowserTreeAgent(fullPack));
-    }
-    return localAgentsCache.get(id);
+    if (localAgentsCache.has(id)) return localAgentsCache.get(id);
+    if (localAgentLoadsInflight.has(id)) return await localAgentLoadsInflight.get(id);
+    const loadPromise = idbGetCorpus(id)
+        .then((fullPack) => {
+            if (!fullPack) return null;
+            const agent = createBrowserTreeAgent(fullPack);
+            localAgentsCache.set(id, agent);
+            return agent;
+        })
+        .finally(() => {
+            if (localAgentLoadsInflight.get(id) === loadPromise) {
+                localAgentLoadsInflight.delete(id);
+            }
+        });
+    localAgentLoadsInflight.set(id, loadPromise);
+    return await loadPromise;
 }
 
 async function fetchCorporaAndHealth(cfg) {
@@ -2389,30 +2403,39 @@ async function loadFullPackForBookTools(cfg, targetCorpusId = '') {
     const cid = String(targetCorpusId || wikiCorpus(cfg) || '').trim();
     if (!cid) return null;
     if (localFullPacksCache.has(cid)) return localFullPacksCache.get(cid);
-    if (localPacksMap.has(cid)) {
-        const metaPack = localPacksMap.get(cid);
-        const full = await idbGetCorpus(cid).catch(() => null);
-        const resolved = full || metaPack;
-        if (resolved) {
-            localFullPacksCache.set(cid, resolved);
-            return resolved;
-        }
-    }
-    if (!cfg.localMode) {
-        const server = getServerBase(cfg);
-        try {
-            const [idxRes, cfgRes] = await Promise.all([
-                fetch(`${server}/corpora/${encodeURIComponent(cid)}/index`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-                fetch(`${server}/corpora/${encodeURIComponent(cid)}/config`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-            ]);
-            if (idxRes) {
-                const remotePack = { id: cid, config: cfgRes || corporaMap.get(cid) || { name: cid }, indexData: idxRes, textsData: {} };
-                localFullPacksCache.set(cid, remotePack);
-                return remotePack;
+    if (fullPackLoadsInflight.has(cid)) return await fullPackLoadsInflight.get(cid);
+    const loadPromise = (async () => {
+        if (localPacksMap.has(cid)) {
+            const metaPack = localPacksMap.get(cid);
+            const full = await idbGetCorpus(cid).catch(() => null);
+            const resolved = full || metaPack;
+            if (resolved) {
+                localFullPacksCache.set(cid, resolved);
+                return resolved;
             }
-        } catch (_) {}
-    }
-    return null;
+        }
+        if (!cfg.localMode) {
+            const server = getServerBase(cfg);
+            try {
+                const [idxRes, cfgRes] = await Promise.all([
+                    fetch(`${server}/corpora/${encodeURIComponent(cid)}/index`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+                    fetch(`${server}/corpora/${encodeURIComponent(cid)}/config`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+                ]);
+                if (idxRes) {
+                    const remotePack = { id: cid, config: cfgRes || corporaMap.get(cid) || { name: cid }, indexData: idxRes, textsData: {} };
+                    localFullPacksCache.set(cid, remotePack);
+                    return remotePack;
+                }
+            } catch (_) {}
+        }
+        return null;
+    })().finally(() => {
+        if (fullPackLoadsInflight.get(cid) === loadPromise) {
+            fullPackLoadsInflight.delete(cid);
+        }
+    });
+    fullPackLoadsInflight.set(cid, loadPromise);
+    return await loadPromise;
 }
 
 async function listCorporaForApi({ force = false } = {}) {
@@ -2496,6 +2519,11 @@ function setBindingStateForApi({ corpusId, maxOrder, lookaheadSteps, pov, bindTo
         };
     } else if (bindToCurrentChar === false && charKey && cfg.charBindings?.[charKey]) {
         delete cfg.charBindings[charKey];
+    } else if (bindToCurrentChar === undefined && charKey && cfg.charBindings?.[charKey]) {
+        const existing = cfg.charBindings[charKey];
+        if (corpusId !== undefined && cfg.corpus) existing.corpus = cfg.corpus;
+        if (maxOrder !== undefined) existing.maxOrder = normalizeMaxOrder(cfg.maxOrder);
+        if (pov !== undefined) existing.pov = cfg.pov || '';
     }
     lastOrchestrationSnapshot = null;
     lastRetrievalCache = null;
@@ -2585,7 +2613,7 @@ function getLoreModesForApi() {
 
 function buildInspirationOverviewText(pack, corpusName) {
     const arcs = Array.isArray(pack?.indexData?.arcs) ? pack.indexData.arcs : [];
-    const lines = [`《${corpusName}》卷章结构（共 ${arcs.length} 章）：`];
+    const lines = [`《${corpusName}》卷章目录索引（共 ${arcs.length} 章；以下仅为标题与简短梗概，不含正文内容。如需参考具体情节推进、铺垫节奏或场景写法，请优先调用 LoreCodex 检索并设 role 为 "inspiration"）：`];
     for (const arc of arcs.slice(0, 40)) {
         if (!arc) continue;
         const n = Array.isArray(arc.scenes) ? arc.scenes.length : 0;
@@ -2731,6 +2759,40 @@ function putCachedLibrarianResult(cacheKey, value) {
     }
 }
 
+function isAbortLikeError(err) {
+    return err?.name === 'AbortError' || /abort|已中止|已取消/i.test(String(err?.message || ''));
+}
+
+function toAbortError(signal) {
+    const reason = signal?.reason;
+    if (reason instanceof Error) {
+        if (reason.name !== 'AbortError') reason.name = 'AbortError';
+        return reason;
+    }
+    const err = new Error(String(reason || '检索请求已中止'));
+    err.name = 'AbortError';
+    return err;
+}
+
+function raceWithSignal(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(toAbortError(signal));
+    return new Promise((resolve, reject) => {
+        const onAbort = () => reject(toAbortError(signal));
+        signal.addEventListener?.('abort', onAbort, { once: true });
+        Promise.resolve(promise).then(
+            (value) => {
+                signal.removeEventListener?.('abort', onAbort);
+                resolve(value);
+            },
+            (err) => {
+                signal.removeEventListener?.('abort', onAbort);
+                reject(err);
+            },
+        );
+    });
+}
+
 async function askLibrarianForApi({
     queries = [],
     purpose = 'outline',
@@ -2740,6 +2802,8 @@ async function askLibrarianForApi({
     currentOrder: requestedCurrentOrder = undefined,
     recentChatOverride = null,
     bypassCache = false,
+    callIndex = null,
+    callTotal = null,
     onProgress = null,
     signal = null,
     ctx: overrideCtx = null,
@@ -2757,11 +2821,14 @@ async function askLibrarianForApi({
     } else {
         corpusId = resolveActiveCorpusIdForApi(cfg, ctx, requestedCorpusId);
     }
+    const indexMeta = {};
+    if (Number.isFinite(Number(callIndex)) && Number(callIndex) > 0) indexMeta.callIndex = Math.floor(Number(callIndex));
+    if (Number.isFinite(Number(callTotal)) && Number(callTotal) > 0) indexMeta.callTotal = Math.floor(Number(callTotal));
     const emitProgress = (ev) => {
         try {
             const base = typeof ev === 'string' ? { summary: ev } : (ev && typeof ev === 'object' ? ev : {});
             const summary = String(base.summary || base.message || base.text || '').trim();
-            onProgress?.({ ...base, summary: summary || (isInspiration ? '灵感参考小说检索中' : '司书检索中'), role: roleKey });
+            onProgress?.({ ...indexMeta, ...base, summary: summary || (isInspiration ? '灵感参考小说检索中' : '司书检索中'), role: roleKey });
         } catch (_) { /* 界面回调出错不应中断检索 */ }
     };
     if (!corpusId) {
@@ -2798,8 +2865,20 @@ async function askLibrarianForApi({
     const effectiveCurrentOrder = currentOrder === 0 ? null : currentOrder;
 
     const cacheKey = JSON.stringify([
-        roleKey, corpusId, combinedQuery, effectiveCurrentOrder ?? 'open',
-        cfg.retrievalMode || '', cfg.fastEngine || '', cfg.maxTurns ?? '', cfg.maxScenes ?? '',
+        roleKey,
+        isInspiration ? '' : String(ctx?.chatId ?? ''),
+        corpusId,
+        combinedQuery,
+        effectiveCurrentOrder ?? 'open',
+        cfg.retrievalMode || '',
+        cfg.fastEngine || '',
+        cfg.maxTurns ?? '',
+        cfg.maxScenes ?? '',
+        cfg.chatBase || '',
+        cfg.chatModel || '',
+        Boolean(cfg.chatKey),
+        cfg.rerankModel || '',
+        cfg.decisionModel || '',
     ]);
     if (!bypassCache) {
         const cached = getCachedLibrarianResult(cacheKey);
@@ -2807,18 +2886,21 @@ async function askLibrarianForApi({
         const pending = librarianInflightMap.get(cacheKey);
         if (pending) {
             try {
-                const shared = await pending;
+                const shared = await raceWithSignal(pending, signal);
                 return shared ? { ...shared, cached: true } : shared;
             } catch (err) {
                 // 发起方点了停止不应连累其他调用方：自己没被中止就重新查一次。
-                if (signal?.aborted || (err?.name !== 'AbortError' && !String(err?.message || '').includes('abort'))) throw err;
+                if (signal?.aborted || !isAbortLikeError(err)) throw err;
             }
         }
     }
 
+    if (signal?.aborted) throw toAbortError(signal);
+
     const executeCombinedSearch = async () => {
         const corpusMeta = corporaMap.get(corpusId) || null;
         const pack = await loadFullPackForBookTools(cfg, corpusId);
+        if (signal?.aborted) throw toAbortError(signal);
         const orderLabel = String(corpusMeta?.orderLabel || pack?.config?.spoiler_gate?.order_label || '章节进度').trim();
 
         const msgs = filterEffectiveMessages(ctx?.chat || []);
@@ -2831,6 +2913,7 @@ async function askLibrarianForApi({
             : await loadTurnWikiState(cfg, ctx, msgs, String(ctx?.chatId || ''), true)
                 .catch(() => ({ wikiKey: '', wiki: null, memory: null, archive: null }));
         const authorStyleOverride = await idbGetMeta(`style_profile:${corpusId}`, null).catch(() => null);
+        if (signal?.aborted) throw toAbortError(signal);
         const apiConfig = buildApiConfig(cfg);
 
         emitProgress({ stage: 'librarian_query', index: 0, total: 1, query: combinedQuery, summary: `${isInspiration ? '灵感参考小说检索中' : '司书检索中'}：${combinedQuery.slice(0, 48)}` });
@@ -2860,8 +2943,9 @@ async function askLibrarianForApi({
                 onProgress: (ev) => emitProgress({ ...(typeof ev === 'string' ? { summary: ev } : (ev || {})), query: combinedQuery, index: 0, total: 1 }),
                 signal,
             });
+            if (signal?.aborted) throw toAbortError(signal);
         } catch (err) {
-            if (signal?.aborted || err?.name === 'AbortError') throw err;
+            if (signal?.aborted || isAbortLikeError(err)) throw err;
             console.warn('[LoreCodex/askLibrarian] executeTreeSearchRequest fallback to local grep:', err?.message || err);
         }
 
@@ -3227,6 +3311,14 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
 };
 // 供数据库剧情推进、故事神谕（Story Oracle）及 SillyTavern-Auto-Rewrite 协同调用（纯原著检索与写作风格参考提供方）。
 const loreCodexApi = {
+    apiVersion: 2,
+    capabilities: Object.freeze({
+        maxCallsPerTurn: 2,
+        supportsParallelCalls: true,
+        supportsDualRole: true,
+        supportsInspiration: true,
+        supportsCallIndex: true,
+    }),
     async retrieveBeforePlot({ userMessage = '', hasExistingUserMessage = false, signal = null } = {}) {
         try {
             const cfg = getSettings();

@@ -292,7 +292,7 @@ export function buildOracleOrchestrationXml(planCtx, { fateDirectorArc = null } 
         unlockedLines.push(`- 当前所处时间点与原著进度：${tg.unlockedStageSummary}`);
     }
     if (planCtx.bookOverviewText) {
-        unlockedLines.push(`- 当前书库目录概览：\n${planCtx.bookOverviewText}`);
+        unlockedLines.push(`- 当前书库目录索引（仅作章节导航，不含正文细节；核对具体情节、台词、伏笔与人物动向请优先调用 LoreCodex 检索原文）：\n${planCtx.bookOverviewText}`);
     }
     if (planCtx.matchedScenesText) {
         unlockedLines.push(`- 检索命中的已发生原著片段：\n${planCtx.matchedScenesText}`);
@@ -342,7 +342,7 @@ export function buildOracleOrchestrationXml(planCtx, { fateDirectorArc = null } 
         `2. 【后续章节才会发生的情节（${maxOrd ? `${maxOrd} < ${orderLabel} <= ${maxOrd + (tg.lookaheadSteps || 2)}，` : ''}仅作铺垫参考，本章不要提前写出）】`,
         `以下为后续阶段才会到来的原著情节摘要，你当前正在编写的是【到达这些情节之前的过渡章节】：`,
         lookaheadText,
-        `- 过渡铺垫做法：可围绕上述后续情节所需的准备工作（地点移动、日常事务接洽、细微端倪初露、人物相处气氛积累）安排自然踏实的过渡情节，只做铺垫，不在本章提前引爆。`,
+        `- 过渡铺垫做法：推进时间前先核对当前节点与后续节点之间的紧邻章节，确认中间没有漏掉原著事件；控制单章信息密度，不把多段大事件挤进一章。若两段节点之间存在时间空档，不要用空洞概括一笔带过，由你根据前后文脉络、人物性格处境与原作作者风格自由发挥，把中间具体可以发生的情节推进与互动空间写清楚（不限题材与事件形态），只做铺垫，不在本章提前引爆后续冲突。`,
         '',
         `3. 【避免与后续情节产生矛盾的注意事项及玩家能力保护】`,
         invariants,
@@ -533,23 +533,50 @@ export function executeLocalBookTool(toolName, args = {}, {
             .slice(0, 28)
             .map(([n]) => n);
 
+        const contiguousAnchors = (Array.isArray(temporalGate?.lookaheadAnchors) ? [...temporalGate.lookaheadAnchors] : [])
+            .sort((a, b) => (Number(a?.order) || 0) - (Number(b?.order) || 0));
+
         const lines = [
-            `《${corpusName}》原著书库全本目录概览（当前故事所处进度：${M !== null ? `${orderLabel} <= ${M}` : '全书开放'}；所有章节均可直接搜索并阅读完整原文，便于核对伏笔与人物底牌）`,
+            `《${corpusName}》原著书库章节目录索引（当前故事所处进度：${M !== null ? `${orderLabel} <= ${M}` : '全书开放'}；重要提示：以下仅列出章节标题与简短索引，不含原著正文、台词、具体情节过程或人物真实动机，切勿仅凭标题猜测或依赖记忆发挥。构思与核对前请优先调用 LoreCodex（如 <lore_call> 或原文检索）查阅相关章节原文，可一次发起最多 2 次检索分别核对当前与后续章节）`,
         ];
+        if (M === null) {
+            lines.push('推进时间前，必须先用 <lore_call> 核对当前节点与目标节点之间的连续章节是否存在中间事件，严禁盲目跳时间漏掉中间大事；若两节点之间确有时间空档，请根据前后文与原作风格自由发挥，写清楚中间可以发生的情节。');
+        }
         if (cfg.world_premise || cfg.description) {
             lines.push(`世界观简介：${String(cfg.world_premise || cfg.description).trim().slice(0, 260)}`);
         }
         if (characters.length) {
             lines.push(`全书主要人物：${characters.slice(0, 18).join('、')}`);
         }
+        if (M !== null) {
+            lines.push(`【紧邻后续连续章节提醒（${orderLabel} ${M + 1}..${M + delta} · 严禁跨章节盲目跳时间）】`);
+            lines.push('⚠️ 严禁跨章节盲目跳时间：推进时间前必须先核对紧邻下一幕/下一章是否有原著事件；若两段节点之间存在时间空白，不要一笔带过，由你贴合前后文、人物性格与原作风格自由发挥，把中间可以发生的情节写清楚。');
+            if (contiguousAnchors.length) {
+                for (const anchor of contiguousAnchors.slice(0, 8)) {
+                    const nodeTag = anchor.nodeId || anchor.arcId || '';
+                    lines.push(`- ${nodeTag ? `[${nodeTag}] ` : ''}(${orderLabel} ${anchor.order}) ${anchor.title}${anchor.preconditionHint ? `：${anchor.preconditionHint}` : ''}`);
+                }
+            } else {
+                const nearUpcoming = [...upcomingArcs]
+                    .sort((a, b) => (Number(a?.order) || 0) - (Number(b?.order) || 0))
+                    .slice(0, 4);
+                if (nearUpcoming.length) {
+                    for (const a of nearUpcoming) {
+                        lines.push(`- [${a.arc_id}] (${orderLabel} ${a.order}) ${a.title}（${a.sceneCount}幕）${a.description ? `：${a.description}` : ''}`);
+                    }
+                } else {
+                    lines.push('- （当前进度之后暂未登记紧邻章节，推进时间时请仍结合上下文与原作风格自由发挥，写清楚中间可以发生的情节。）');
+                }
+            }
+        }
         if (unlockedArcs.length) {
-            lines.push('【当前及过往已发生卷章（可用 lore_get_arc_scenes / lore_read_scene 查阅原文）】');
+            lines.push('【当前及过往已发生卷章（仅标题索引，正文细节请优先通过 LoreCodex 检索查阅）】');
             for (const a of unlockedArcs.slice(0, 25)) {
                 lines.push(`- [${a.arc_id}]${a.order !== null ? ` (${orderLabel} ${a.order})` : ''} ${a.title}（${a.sceneCount}幕）${a.description ? `：${a.description}` : ''}`);
             }
         }
         if (upcomingArcs.length) {
-            lines.push('【后续原著章节（完整开放查阅原文，供核对伏笔细节、人物底牌与因果衔接；仅注意不要把后续事件提前搬到当前章上演）】');
+            lines.push('【后续原著章节（仅标题索引，完整开放供 LoreCodex 检索核对伏笔细节、人物底牌与因果衔接；仅注意不要把后续事件提前搬到当前章上演）】');
             for (const a of upcomingArcs.slice(0, 25)) {
                 lines.push(`- [${a.arc_id}] (${orderLabel} ${a.order}) ${a.title}（${a.sceneCount}幕）${a.description ? `：${a.description}` : ''}`);
             }
@@ -572,6 +599,11 @@ export function executeLocalBookTool(toolName, args = {}, {
             unlockedArcs,
             upcomingArcs,
             upcomingLockedArcs: upcomingArcs,
+            contiguousWindow: {
+                currentMaxOrder: M,
+                lookaheadMaxOrder: temporalGate?.lookaheadMaxOrder ?? null,
+                anchors: contiguousAnchors,
+            },
             futureInvariants: temporalGate.futureInvariants,
             characters,
             text: lines.join('\n'),
@@ -928,6 +960,59 @@ export function createStoryOracleBridge({
         }
     }
 
+    function normalizeBookNameKey(rawName) {
+        return String(rawName || '')
+            .replace(/[《》]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+    }
+
+    function buildPlotGuideBookCandidates(bookName) {
+        const raw = String(bookName || '').trim();
+        if (!raw) return [];
+        const safe = raw.replace(/[《》]/g, '').replace(/\s+/g, ' ').trim();
+        return safe && safe !== raw ? [raw, safe] : [raw];
+    }
+
+    async function collectKnownWorldbookNames(helper, worldInfoMod) {
+        const found = [];
+        const addAll = (list) => {
+            if (!Array.isArray(list)) return;
+            for (const item of list) {
+                const name = typeof item === 'string' ? item : String(item?.name || '');
+                if (name.trim()) found.push(name.trim());
+            }
+        };
+        addAll(worldInfoMod?.world_names);
+        for (const fn of [helper?.getWorldbookNames, helper?.getLorebooks]) {
+            if (typeof fn !== 'function') continue;
+            const list = await Promise.resolve(fn.call(helper)).catch(() => null);
+            addAll(list);
+            if (found.length) break;
+        }
+        return [...new Set(found)];
+    }
+
+    async function readEntriesFromPlotBook(helper, worldInfoMod, candidateName) {
+        let entries = null;
+        if (helper && typeof helper.getLorebookEntries === 'function') {
+            entries = await Promise.resolve(helper.getLorebookEntries(candidateName)).catch(() => null);
+        }
+        if (!Array.isArray(entries) && worldInfoMod && typeof worldInfoMod.loadWorldInfo === 'function') {
+            const rawBook = await Promise.resolve(worldInfoMod.loadWorldInfo(candidateName)).catch(() => null);
+            if (rawBook?.entries && typeof rawBook.entries === 'object') {
+                entries = Object.values(rawBook.entries).map((e) => ({
+                    uid: e.uid,
+                    comment: e.comment,
+                    content: e.content,
+                    enabled: !e.disable && e.enabled !== false,
+                }));
+            }
+        }
+        return Array.isArray(entries) ? entries : null;
+    }
+
     async function readActivePlotGuide(ctx = getContext()) {
         const bookName = getPlotGuideBookName(ctx);
         const chatKey = `${ctx?.chatId ?? ''}::${bookName}`;
@@ -953,19 +1038,27 @@ export function createStoryOracleBridge({
 
             const worldInfoMod = getWorldInfo();
             const helper = resolvePlotHelperApi(ctx);
+            const candidates = buildPlotGuideBookCandidates(bookName);
             let entries = null;
-            if (helper && typeof helper.getLorebookEntries === 'function') {
-                entries = await Promise.resolve(helper.getLorebookEntries(bookName)).catch(() => null);
+            let resolvedBookName = bookName;
+            for (const candidate of candidates) {
+                const found = await readEntriesFromPlotBook(helper, worldInfoMod, candidate);
+                if (found) {
+                    entries = found;
+                    resolvedBookName = candidate;
+                    break;
+                }
             }
-            if (!Array.isArray(entries) && worldInfoMod && typeof worldInfoMod.loadWorldInfo === 'function') {
-                const rawBook = await Promise.resolve(worldInfoMod.loadWorldInfo(bookName)).catch(() => null);
-                if (rawBook?.entries && typeof rawBook.entries === 'object') {
-                    entries = Object.values(rawBook.entries).map((e) => ({
-                        uid: e.uid,
-                        comment: e.comment,
-                        content: e.content,
-                        enabled: !e.disable && e.enabled !== false,
-                    }));
+            if (!entries) {
+                const targetKey = normalizeBookNameKey(bookName);
+                const knownNames = await collectKnownWorldbookNames(helper, worldInfoMod);
+                const matched = knownNames.find((n) => normalizeBookNameKey(n) === targetKey);
+                if (matched && !candidates.includes(matched)) {
+                    const found = await readEntriesFromPlotBook(helper, worldInfoMod, matched);
+                    if (found) {
+                        entries = found;
+                        resolvedBookName = matched;
+                    }
                 }
             }
             const plots = getPlotEntriesSorted(entries).filter((e) => e.enabled === true && String(e.content || '').trim());
@@ -977,7 +1070,7 @@ export function createStoryOracleBridge({
             }
             const parsedList = plots
                 .map((e) => parsePlotGuideContent(e.content, 'plot_outline', {
-                    bookName,
+                    bookName: resolvedBookName,
                     uid: e.uid,
                     comment: e.comment,
                 }))
