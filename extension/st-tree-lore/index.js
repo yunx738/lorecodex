@@ -3888,21 +3888,33 @@ jQuery(async () => {
             if (!unboundBaseline) {
                 unboundBaseline = { corpus: cfg.corpus, maxOrder: normalizeMaxOrder(cfg.maxOrder), pov: cfg.pov || '' };
             }
-            if (b.corpus !== undefined) cfg.corpus = b.corpus;
-            if (b.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(b.maxOrder);
-            if (b.pov !== undefined) cfg.pov = b.pov;
-            saveSettingsDebounced();
-            syncUiFromCfg();
-            renderStaticLlmWidget();
+            const nextCorpus = b.corpus !== undefined ? b.corpus : cfg.corpus;
+            const nextMaxOrder = b.maxOrder !== undefined ? normalizeMaxOrder(b.maxOrder) : cfg.maxOrder;
+            const nextPov = b.pov !== undefined ? b.pov : cfg.pov;
+            const bindingChanged = nextCorpus !== cfg.corpus || nextMaxOrder !== cfg.maxOrder || nextPov !== cfg.pov;
+            cfg.corpus = nextCorpus;
+            cfg.maxOrder = nextMaxOrder;
+            cfg.pov = nextPov;
+            if (bindingChanged) {
+                saveSettingsDebounced();
+                syncUiFromCfg();
+                renderStaticLlmWidget();
+            }
         } else if (unboundBaseline) {
             // Restore pre-binding defaults so a bound character's corpus/gate does not leak into unbound characters.
-            cfg.corpus = unboundBaseline.corpus;
-            cfg.maxOrder = unboundBaseline.maxOrder;
-            cfg.pov = unboundBaseline.pov;
+            const nextCorpus = unboundBaseline.corpus;
+            const nextMaxOrder = unboundBaseline.maxOrder;
+            const nextPov = unboundBaseline.pov;
+            const restoredChanged = nextCorpus !== cfg.corpus || nextMaxOrder !== cfg.maxOrder || nextPov !== cfg.pov;
+            cfg.corpus = nextCorpus;
+            cfg.maxOrder = nextMaxOrder;
+            cfg.pov = nextPov;
             unboundBaseline = null;
-            saveSettingsDebounced();
-            syncUiFromCfg();
-            renderStaticLlmWidget();
+            if (restoredChanged) {
+                saveSettingsDebounced();
+                syncUiFromCfg();
+                renderStaticLlmWidget();
+            }
         }
         updateBindingButton();
     });

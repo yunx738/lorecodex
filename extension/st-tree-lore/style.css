@@ -1220,3 +1220,15 @@
     .lorecodex-prog-fill.running { animation: none; }
     .lorecodex-drawer * { transition-duration: 0.01ms !important; }
 }
+
+@media (max-width: 768px), (pointer: coarse) {
+    #lorecodex_wiki_dialog,
+    #lorecodex_wiki_dialog [data-canon] [data-selection],
+    #lorecodex_wiki_dialog [data-tabs],
+    #lorecodex_wiki_dialog [data-approval]:has([data-canon-accept]:not([hidden])),
+    .lorecodex-wb-backdrop,
+    .lorecodex-progress {
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+    }
+}

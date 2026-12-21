@@ -557,7 +557,7 @@ async function init() {
   }
 
   setInterval(() => {
-    if ($('#autoPollRuns').checked) pollRuns({ autoSelectNewest: true });
+    if (!document.hidden && $('#autoPollRuns').checked) pollRuns({ autoSelectNewest: true });
   }, 2500);
 }
 

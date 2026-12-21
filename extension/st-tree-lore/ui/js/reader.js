@@ -101,6 +101,8 @@ function buildInjectionPreview(out) {
   return parts.join('\n');
 }
 
+let readProgressRaf = 0;
+
 function updateReadProgress() {
   const bar = $('#readProgressBar');
   const scroller = $('#bookScroll');
@@ -114,8 +116,16 @@ function updateReadProgress() {
   bar.style.width = `${pct.toFixed(1)}%`;
 }
 
+function scheduleReadProgress() {
+  if (readProgressRaf) return;
+  readProgressRaf = requestAnimationFrame(() => {
+    readProgressRaf = 0;
+    updateReadProgress();
+  });
+}
+
 export function initReaderScroll() {
-  $('#bookScroll')?.addEventListener('scroll', updateReadProgress);
+  $('#bookScroll')?.addEventListener('scroll', scheduleReadProgress, { passive: true });
 }
 
 export function setStageTab(mode) {
