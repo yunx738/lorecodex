@@ -44,6 +44,121 @@ function cleanRecentMessageText(raw) {
         .trim();
 }
 
+function clipAroundHit(text, terms, regexes = [], maxLen = 240) {
+    if (!text || text.length <= maxLen) return text;
+    const low = text.toLowerCase();
+    let hitStart = -1;
+    let hitLen = 0;
+    for (const t of terms) {
+        if (!t) continue;
+        const p = low.indexOf(t);
+        if (p >= 0 && (hitStart < 0 || p < hitStart)) {
+            hitStart = p;
+            hitLen = t.length;
+        }
+    }
+    if (hitStart < 0) {
+        for (const re of regexes) {
+            re.lastIndex = 0;
+            const m = re.exec(text);
+            if (m && (hitStart < 0 || m.index < hitStart)) {
+                hitStart = m.index;
+                hitLen = m[0].length;
+            }
+        }
+    }
+    if (hitStart < 0) return text.slice(0, maxLen) + '…';
+    const effMax = Math.max(maxLen, hitLen + 16);
+    const pad = Math.max(0, Math.floor((effMax - hitLen) / 2));
+    let start = Math.max(0, hitStart - pad);
+    let end = Math.min(text.length, start + effMax);
+    if (end - start < effMax) start = Math.max(0, end - effMax);
+    return (start > 0 ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '');
+}
+
+// Extract complete evidence sentence(s) from overly long unwrapped lines without mid-sentence slicing.
+function pickEvidenceLine(line, terms, regexes = []) {
+    if (!line || line.length <= 320) return line;
+    const sents = line.match(/[^。！？!?；;\n]+[。！？!?；;…]*[”’"」』）\)]*/g) || [line];
+    const isHit = (s) => {
+        const low = s.toLowerCase();
+        if (terms.some((t) => low.includes(t))) return true;
+        return regexes.some((re) => { re.lastIndex = 0; return re.test(s); });
+    };
+    const hitIdx = sents.findIndex(isHit);
+    if (hitIdx < 0) return sents[0].length <= 320 ? sents[0] : sents[0].slice(0, 320) + '…';
+    let out = sents[hitIdx].trim();
+    if (out.length > 480) return clipAroundHit(out, terms, regexes, 420);
+    if (hitIdx > 0 && (sents[hitIdx - 1].trim().length + out.length) <= 420) out = sents[hitIdx - 1].trim() + out;
+    if (hitIdx + 1 < sents.length && (out.length + sents[hitIdx + 1].trim().length) <= 420) out = out + sents[hitIdx + 1].trim();
+    return out;
+}
+
+function fitPageSnippets(hits, flatAliases, activeRegexes = [], pageBudget = 10000) {
+    const total = hits.reduce((s, h) => s + (h.snippet ? h.snippet.length : 0), 0);
+    if (total <= pageBudget) return hits;
+    const perHit = Math.max(180, Math.floor(pageBudget / Math.max(1, hits.length)));
+    return hits.map((h) => {
+        const snip = String(h.snippet || '');
+        if (snip.length <= perHit) return h;
+        const parts = snip.split(/\s*…\s*|\s+\/\s+/).filter(Boolean);
+        const hitPart = parts.find((p) => {
+            const low = p.toLowerCase();
+            return flatAliases.some((t) => low.includes(t)) || activeRegexes.some((re) => { re.lastIndex = 0; return re.test(p); });
+        }) || parts[0] || snip;
+        const trimmed = pickEvidenceLine(hitPart, flatAliases, activeRegexes);
+        return { ...h, snippet: clipAroundHit(trimmed, flatAliases, activeRegexes, perHit) };
+    });
+}
+
+// Prefer complete lines covering more distinct query groups; fall back to two distinct-group windows if separated.
+function focusedSnippet(lines, groups, original) {
+    const unique = [...new Map(groups.map(g => [JSON.stringify(g.terms), g])).values()].slice(0, 30);
+    if (unique.length < 2) return original;
+    const allTerms = [...new Set(unique.flatMap((g) => g.terms))];
+    const hitMask = text => {
+        const low = text.toLowerCase();
+        let mask = 0;
+        for (let k = 0; k < unique.length; k++) {
+            if (unique[k].terms.some(t => low.includes(t))) mask |= (1 << k);
+        }
+        return mask;
+    };
+    const popcount = m => { let c = 0; while (m) { m &= m - 1; c++; } return c; };
+    let best = original, count = 1, center = 0;
+    const firstByGroup = new Map();
+    for (let i = 0; i < lines.length; i++) {
+        const lineMask = hitMask(lines[i]);
+        if (!lineMask) continue;
+        for (let k = 0; k < unique.length; k++) {
+            if ((lineMask & (1 << k)) && !firstByGroup.has(k)) firstByGroup.set(k, i);
+        }
+        const direct = popcount(lineMask);
+        const window = lines.slice(Math.max(0, i - 1), i + 2).map((l) => pickEvidenceLine(l, allTerms)).join(' / ');
+        const n = popcount(hitMask(window));
+        if (n > count || (n === count && n > 1 && direct > center)) {
+            best = window;
+            count = n;
+            center = direct;
+        }
+    }
+    if (count > 1) return best;
+    const chosen = [...new Set([...firstByGroup.values()].sort((a, b) => a - b))].slice(0, 2);
+    if (chosen.length >= 2) {
+        const used = new Set();
+        const parts = [];
+        for (const idx of chosen) {
+            const win = [];
+            for (let j = Math.max(0, idx - 1); j <= Math.min(lines.length - 1, idx + 1); j++) {
+                if (!used.has(j)) { win.push(pickEvidenceLine(lines[j], allTerms)); used.add(j); }
+            }
+            if (win.length) parts.push(win.join(' / '));
+        }
+        if (parts.length) return parts.join(' … ');
+    }
+    return best;
+}
+
 export function createBrowserTreeAgent(pack) {
     return createTreeAgentCore(pack);
 }
@@ -170,11 +285,8 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 const charLen = sc.chars || cleanText.length;
                 countedChars += charLen;
                 if (!customGrep) {
-                    const lines = cleanText
-                        .split(/\r?\n+/)
-                        .map((l) => l.trim())
-                        .filter(Boolean);
                     searchableScenes.push({
+                        slot: searchableScenes.length,
                         node_id: sc.node_id,
                         arc_id: arc.arc_id,
                         arc_title: arc.title,
@@ -188,7 +300,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         lowerTitle: `${arc.title || ''} ${sc.title || ''}`.toLowerCase(),
                         cleanText,
                         lowerText: cleanText.toLowerCase(),
-                        lines,
+                        lines: null,
                     });
                 }
             }
@@ -229,9 +341,11 @@ export function createTreeAgentCore(pack, adapters = {}) {
         .map(([t]) => t);
 
     let cachedBm25fIndex = null;
-    function getBm25fIndex() {
+    function getBm25fIndex(timing) {
         if (!cachedBm25fIndex) {
+            const started = performance.now();
             cachedBm25fIndex = createBm25fIndex(indexData.arcs || [], corpusConfig);
+            if (timing) timing.bm25_build_ms = Math.round(performance.now() - started);
         }
         return cachedBm25fIndex;
     }
@@ -497,6 +611,46 @@ export function createTreeAgentCore(pack, adapters = {}) {
         };
     }
 
+    // Cache only counts for book-defined aliases, never user queries, excerpts or visibility.
+    // Zero is unvisited. The extra one also lets us cache misses within a spoiler gate.
+    const aliasCounts = new Map();
+    function prepareGroup(token) {
+        const terms = expandAliases(token).map(a => a.toLowerCase());
+        const bytes = searchableScenes.length * Uint32Array.BYTES_PER_ELEMENT;
+        if (terms.length < 2 || !bytes || bytes > 1024 * 1024 || !aliasMap.has(token.toLowerCase())) return { terms };
+        const key = JSON.stringify(terms);
+        const counts = aliasCounts.get(key) || new Uint32Array(searchableScenes.length);
+        aliasCounts.delete(key);
+        aliasCounts.set(key, counts);
+        if (aliasCounts.size * bytes > 1024 * 1024) aliasCounts.delete(aliasCounts.keys().next().value);
+        return { terms, counts };
+    }
+
+    function groupOccurrences(sc, { terms, counts, bodyOnly }) {
+        const saved = counts?.[sc.slot];
+        if (saved) return saved - 1;
+        let count = 0;
+        for (const term of terms) {
+            let idx = sc.lowerText.indexOf(term);
+            if (!bodyOnly && idx < 0 && sc.lowerTitle.includes(term)) count++;
+            while (idx >= 0) {
+                count++;
+                idx = sc.lowerText.indexOf(term, idx + term.length);
+            }
+        }
+        if (counts && count < 0xffffffff) counts[sc.slot] = count + 1;
+        return count;
+    }
+
+    function timedGrep(timing, query, options) {
+        const result = grepScenes(query, { focusSnippet: false, ...options });
+        if (timing) {
+            timing.grep_count++;
+            timing.grep_ms += result.took_ms || 0;
+        }
+        return result;
+    }
+
     function grepScenes(rawQuery, opts = {}) {
         const normalizedOpts = typeof opts === 'number' ? { limit: opts } : { ...(opts || {}) };
         normalizedOpts.maxOrder = resolveMaxOrder(normalizedOpts.maxOrder);
@@ -512,13 +666,15 @@ export function createTreeAgentCore(pack, adapters = {}) {
         const toneFilter = String(normalizedOpts.tone || '').trim().toLowerCase();
         const t0 = performance.now();
         const q = String(rawQuery || '').trim();
-        if (!q) {
-            return { took_ms: 0, total: 0, cameo_count: 0, all_matched: false, sort_by: sortBy, offset, has_more: false, next_offset: null, buckets: [], hits: [] };
+        const mode = ['strict', 'literal'].includes(normalizedOpts.match_mode) ? normalizedOpts.match_mode : 'discover';
+        const tokens = mode === 'literal' && q ? [q] : q.split(/[\s,，、]+/).filter(Boolean);
+        if (!tokens.length) {
+            return { took_ms: 0, total: 0, cameo_count: 0, all_matched: false, match_mode: mode, fallback: false, sort_by: sortBy, offset, has_more: false, next_offset: null, buckets: [], hits: [] };
         }
 
-        const tokens = q.split(/[\s,，、]+/).map((x) => x.trim()).filter(Boolean);
-        const groups = tokens.map((tk) => expandAliases(tk).map((a) => a.toLowerCase()));
-        const flatAliases = [...new Set(groups.flat())];
+        const groups = mode === 'discover' ? tokens.map(prepareGroup)
+            : tokens.map(t => ({ terms: [t.toLowerCase()], bodyOnly: true }));
+        const flatAliases = [...new Set(groups.flatMap(g => g.terms))];
 
         const eligible = searchableScenes.filter((sc) => {
             if (!isOrderAllowed(sc.order, maxOrder)) return false;
@@ -527,65 +683,39 @@ export function createTreeAgentCore(pack, adapters = {}) {
             return true;
         });
 
-        const collect = (requireAll) => {
-            const matched = [];
-            for (const sc of eligible) {
-                let groupsHit = 0;
-                let totalOccurrences = 0;
-                for (const grp of groups) {
-                    let grpCount = 0;
-                    for (const term of grp) {
-                        let idx = sc.lowerText.indexOf(term);
-                        if (idx >= 0) {
-                            while (idx >= 0) {
-                                grpCount += 1;
-                                idx = sc.lowerText.indexOf(term, idx + term.length);
-                            }
-                        } else if (sc.lowerTitle.includes(term)) {
-                            grpCount += 1;
-                        }
-                    }
-                    if (grpCount > 0) {
-                        groupsHit += 1;
-                        totalOccurrences += grpCount;
-                    }
+        // Retain partial matches only until an exact match rules out fallback.
+        const exact = [];
+        const partial = [];
+        for (const sc of eligible) {
+            let groupsHit = 0;
+            let totalOccurrences = 0;
+            for (const grp of groups) {
+                const grpCount = groupOccurrences(sc, grp);
+                if (grpCount > 0) {
+                    groupsHit += 1;
+                    totalOccurrences += grpCount;
                 }
-                if (requireAll ? groupsHit < groups.length : groupsHit === 0) continue;
-                const cameo = !flatAliases.some((a) => sc.metaHay.includes(a));
-                const snippets = [];
-                for (let i = 0; i < sc.lines.length; i++) {
-                    const low = sc.lines[i].toLowerCase();
-                    if (flatAliases.some((a) => low.includes(a))) {
-                        const win = sc.lines.slice(Math.max(0, i - 1), Math.min(sc.lines.length, i + 2));
-                        snippets.push(win.join(' / '));
-                        if (snippets.length >= 2) break;
-                    }
-                }
-                matched.push({
-                    node_id: sc.node_id,
-                    arc_id: sc.arc_id,
-                    arc_title: sc.arc_title,
-                    series: sc.series,
-                    category: sc.category,
-                    title: sc.title,
-                    order: sc.order,
-                    tone_tags: sc.tone_tags,
-                    chars: sc.chars,
-                    groups_hit: groupsHit,
-                    match_count: totalOccurrences,
-                    cameo,
-                    snippet: snippets.join(' … ').slice(0, 260),
-                });
             }
-            return matched;
-        };
-
-        let allMatched = true;
-        let pool = collect(true);
-        if (!pool.length && groups.length > 1) {
-            allMatched = false;
-            pool = collect(false);
+            if (groupsHit < groups.length && (!groupsHit || exact.length || mode !== 'discover')) continue;
+            const cameo = !flatAliases.some((a) => sc.metaHay.includes(a));
+            (groupsHit === groups.length ? exact : partial).push({
+                sc,
+                node_id: sc.node_id,
+                arc_id: sc.arc_id,
+                arc_title: sc.arc_title,
+                series: sc.series,
+                category: sc.category,
+                title: sc.title,
+                order: sc.order,
+                tone_tags: sc.tone_tags,
+                chars: sc.chars,
+                groups_hit: groupsHit,
+                match_count: totalOccurrences,
+                cameo,
+            });
         }
+        const allMatched = exact.length > 0;
+        const pool = allMatched ? exact : partial;
         pool.sort((a, b) => Number(b.cameo) - Number(a.cameo) || b.groups_hit - a.groups_hit || b.match_count - a.match_count);
         const numeric = pool.filter((h) => h.order !== null && h.order !== undefined && Number.isFinite(Number(h.order)));
         const nonNumeric = pool.filter((h) => !(h.order !== null && h.order !== undefined && Number.isFinite(Number(h.order))));
@@ -631,7 +761,28 @@ export function createTreeAgentCore(pack, adapters = {}) {
             for (const h of pool) arcFreq.set(h.arc_id, (arcFreq.get(h.arc_id) || 0) + 1);
             ordered = [...pool].sort((a, b) => (arcFreq.get(a.arc_id) || 0) - (arcFreq.get(b.arc_id) || 0) || a.match_count - b.match_count || b.groups_hit - a.groups_hit);
         }
-        const hits = ordered.slice(offset, offset + limit);
+        // Context windows are display data. Only materialize the requested page.
+        const rawHits = ordered.slice(offset, offset + limit).map(({ sc, ...hit }) => {
+            const snippets = [];
+            sc.lines ??= sc.cleanText.split(/\r?\n+/).map(line => line.trim()).filter(Boolean);
+            for (let i = 0; i < sc.lines.length; i++) {
+                const low = sc.lines[i].toLowerCase();
+                if (flatAliases.some((a) => low.includes(a))) {
+                    const win = sc.lines.slice(Math.max(0, i - 1), Math.min(sc.lines.length, i + 2))
+                        .map((l) => pickEvidenceLine(l, flatAliases));
+                    snippets.push(win.join(' / '));
+                    if (snippets.length >= 2) break;
+                }
+            }
+            const present = allMatched ? null : groups.map(g => groupOccurrences(sc, g) > 0);
+            const matched_groups = tokens.filter((_, i) => !present || present[i]);
+            const missing_groups = tokens.filter((_, i) => present && !present[i]);
+            const original = snippets.join(' … ');
+            const snippet = normalizedOpts.focusSnippet !== false && hit.groups_hit > 1
+                ? focusedSnippet(sc.lines, groups, original) : original;
+            return { ...hit, matched_groups, missing_groups, snippet };
+        });
+        const hits = fitPageSnippets(rawHits, flatAliases);
         const hasMore = offset + hits.length < ordered.length;
         const nextOffset = hasMore ? offset + hits.length : null;
         const buckets = rawBuckets.filter((b) => b.items.length > 0).map((b) => ({ min_order: b.min_order, max_order: b.max_order, count: b.items.length }));
@@ -641,6 +792,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             total: pool.length,
             cameo_count: cameos.length,
             all_matched: allMatched,
+            match_mode: mode, fallback: !allMatched && pool.length > 0,
             sort_by: sortBy,
             offset,
             has_more: hasMore,
@@ -650,7 +802,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         };
     }
 
-    async function callChat({ base, key, model, messages, tools, maxAttempts = 2, toolChoice = 'auto', maxTokens, temperature, reasoningEffort, stream = true, customHeaders = null, onDelta = null, signal = null }) {
+    async function callChat({ timing, transport, base, key, model, messages, tools, maxAttempts = 2, toolChoice = 'auto', maxTokens, temperature, reasoningEffort, stream = true, customHeaders = null, onDelta = null, signal = null }) {
         const cleanBase = String(base || '')
             .trim()
             .replace(/\/+$/, '')
@@ -668,13 +820,27 @@ export function createTreeAgentCore(pack, adapters = {}) {
             body.tools = tools;
             body.tool_choice = toolChoice || 'auto';
         }
+        const started = performance.now();
+        const request = { retries: 0, backoff_ms: 0 };
+        timing.chat.push(request);
+        const trackDelta = delta => {
+            request.first_delta_ms ??= Math.round(performance.now() - started);
+            onDelta?.(delta);
+        };
         // stream=true: SSE assembled back into one message, idle timeout instead of a total timeout.
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             if (signal?.aborted) throw new Error('检索请求已中止');
             try {
-                return await postChatCompletion({ url: `${cleanBase}/chat/completions`, key, body, headers: customHeaders, stream: stream !== false, idleMs: 120000, totalMs: 120000, signal, onDelta });
+                request.retries = attempt;
+                const response = await postChatCompletion({ transport, url: `${cleanBase}/chat/completions`, key, body, headers: customHeaders, stream: stream !== false, idleMs: 120000, totalMs: 120000, signal, onDelta: trackDelta });
+                request.ms = Math.round(performance.now() - started);
+                const usage = response?.usage;
+                const cached = usage?.prompt_tokens_details?.cached_tokens ?? usage?.prompt_cache_hit_tokens;
+                if (Number.isFinite(cached)) request.cached_tokens = cached;
+                return response;
             } catch (err) {
                 if (signal?.aborted) throw err;
+                request.ms = Math.round(performance.now() - started);
                 const status = Number(err?.status) || 0;
                 if (body.tool_choice === 'none' && [400, 422].includes(status) && attempt + 1 < maxAttempts) {
                     delete body.tools;
@@ -688,6 +854,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                             err?.name === 'AbortError' ||
                             /timeout|aborted|fetch failed|terminated|ECONNRESET|ETIMEDOUT/i.test(String(err?.message || ''))));
                 if (isTransient && attempt + 1 < maxAttempts) {
+                    const backoffStart = performance.now();
                     const waitMs = err.retryAfterMs ? Math.min(5000, Math.max(500, err.retryAfterMs)) : 1500;
                     await new Promise((resolve, reject) => {
                         if (signal?.aborted) { reject(new Error('检索请求已中止')); return; }
@@ -695,6 +862,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         const tm = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); resolve(); }, waitMs);
                         signal?.addEventListener?.('abort', onAbort, { once: true });
                     });
+                    request.backoff_ms += Math.round(performance.now() - backoffStart);
                     continue;
                 }
                 throw Object.assign(new Error(err?.status ? `LLM ${err.message.slice(0, 170)}` : err.message, { cause: err }), { chatFailure: true });
@@ -759,7 +927,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         }
     }
 
-    async function searchLowCost(payload, apiCfg, { onProgress = null, signal = null, t0, maxOrder, maxScenes, pov, visibleArcs }) {
+    async function searchLowCost(payload, apiCfg, { timing, onProgress = null, signal = null, t0, maxOrder, maxScenes, pov, visibleArcs }) {
         const query = String(payload.query || '').trim();
         const recentChat = Array.isArray(payload.recentChat) ? payload.recentChat : [];
         const sessionRecall = Array.isArray(payload.sessionRecall) ? payload.sessionRecall : [];
@@ -809,7 +977,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         const matchedNotes = matchLibrarianNotesInBrowser(librarianNotes, queryContext, { expandAliases, maxOrder });
 
         // Query Dissection: separate primary focus, quoted clues, domain entities & coref context
-        const bm25fIdx = getBm25fIndex();
+        const bm25fIdx = getBm25fIndex(timing);
         const signals = bm25fIdx.extractQuerySignals(primaryQuery, recentSnippet.slice(0, 360), { expandAliases });
 
         // Route 1: Alias-Group Deduplicated Domain-Trie BM25F (primary/context weighted separately)
@@ -823,7 +991,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         for (const gq of signals.grepQueries) {
             if (!gq?.query) continue;
             ranGrepQueries.push(gq.query);
-            const grepRes = grepScenes(gq.query, { limit: gq.limit || 14, sort_by: gq.sort_by || 'relevance', maxOrder });
+            const grepRes = timedGrep(timing, gq.query, { limit: gq.limit || 14, sort_by: gq.sort_by || 'relevance', maxOrder });
             const totalHits = Number(grepRes.total) || 0;
             // Reject noisy fallback hits (e.g. co-occurrence fell back to single ubiquitous protagonist name across 200+ scenes)
             if (gq.kind === 'cooccur' && !grepRes.all_matched) continue;
@@ -1164,6 +1332,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
 
         const tReq = Date.now();
         const res = await callChat({
+            timing,
             base: apiCfg.chatBase,
             key: apiCfg.chatKey,
             model: apiCfg.chatModel || 'deepseek-chat',
@@ -1307,7 +1476,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
     }
 
     // Shared on-demand Cross-Fire search helper for Deep Agent tool (zero Turn-0 anchoring bias, strictly spoiler-gated)
-    async function runAgentCrossFireTool(rawQuery, apiCfg, { visibleArcs, maxOrder, limit = 18, arcIds = null, characters = null, signal = null, onFallback } = {}) {
+    async function runAgentCrossFireTool(rawQuery, apiCfg, { timing, visibleArcs, maxOrder, limit = 18, arcIds = null, characters = null, signal = null, onFallback } = {}) {
         const t0 = performance.now();
         const q = String(rawQuery || '').trim();
         const cap = Math.min(Math.max(Math.floor(Number(limit) || 18), 3), 24);
@@ -1326,6 +1495,52 @@ export function createTreeAgentCore(pack, adapters = {}) {
             if (pruned.matchedArcs.length) {
                 scopedArcs = pruned.matchedArcs;
                 charPruneInfo = { names: pruned.names, mode: pruned.mode, matchedArcs: pruned.matchedCount, totalArcs: pruned.totalArcs };
+            }
+        }
+        // Additive-only rescue: when caller omitted characters/arc_ids, infer high-confidence named characters
+        // (alias-defined or appearing across >=2 arcs, <=300 scenes) and merge their scenes into Shot 2 without pruning Shot 1.
+        const extraSceneIds = [];
+        if (!reqChars.length && !requestedArcSet && scopedArcs.length) {
+            const aliasNames = new Set();
+            for (const grp of corpusConfig.aliases || []) {
+                for (const a of Array.isArray(grp) ? grp : []) { const s = String(a || '').trim(); if (s.length >= 2) aliasNames.add(s); }
+            }
+            const arcCharFreq = new Map();
+            for (const { arc } of scopedArcs) {
+                for (const c of new Set((arc?.characters || []).map((x) => String(x || '').trim()).filter((s) => s.length >= 2))) {
+                    arcCharFreq.set(c, (arcCharFreq.get(c) || 0) + 1);
+                }
+            }
+            const knownNames = new Set(aliasNames);
+            for (const [name, freq] of arcCharFreq.entries()) {
+                if (freq >= 2) knownNames.add(name);
+            }
+            const qLow = q.toLowerCase();
+            const hits = [];
+            for (const name of knownNames) {
+                if (/^[a-z0-9_-]+$/i.test(name)) {
+                    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    if (new RegExp(`(?<![A-Za-z0-9])${esc}(?![A-Za-z0-9])`, 'i').test(q)) hits.push(name);
+                } else if (qLow.includes(name.toLowerCase())) {
+                    hits.push(name);
+                }
+            }
+            const dedup = hits.sort((a, b) => b.length - a.length).filter((n, _, arr) => !arr.some((o) => o !== n && o.includes(n)));
+            const seenExtra = new Set();
+            for (const name of dedup) {
+                if (extraSceneIds.length >= 300) break;
+                const p = filterArcsByCharacters(scopedArcs, [name], corpusConfig.aliases || []);
+                const scCount = p.matchedArcs.reduce((acc, a) => acc + (a.scenes || []).length, 0);
+                if (scCount > 0 && scCount <= 300) {
+                    for (const { scenes } of p.matchedArcs) {
+                        if (extraSceneIds.length >= 300) break;
+                        for (const sc of scenes || []) {
+                            if (extraSceneIds.length >= 300) break;
+                            const nid = String(sc.node_id || '').trim();
+                            if (nid && !seenExtra.has(nid)) { seenExtra.add(nid); extraSceneIds.push(nid); }
+                        }
+                    }
+                }
             }
         }
         const effectiveArcs = scopedArcs.length ? scopedArcs : visibleArcs;
@@ -1351,7 +1566,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 obiById.set(nid, rec);
             }
         }
-        const bm25fIdx = getBm25fIndex();
+        const bm25fIdx = getBm25fIndex(timing);
         const signals = bm25fIdx.extractQuerySignals(q, '', { expandAliases });
 
         // Fast zero-vector engines: Gemini Decision (with instant failover to chunked-rerank on 429)
@@ -1366,7 +1581,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             const fastGrepMap = new Map();
             const fastTerms = signals.grepQueries?.length ? signals.grepQueries.slice(0, 3) : [q];
             for (const gq of fastTerms) {
-                const g = grepScenes(gq?.query || gq, { maxOrder, limit: 15, sortBy: 'relevance' });
+                const g = timedGrep(timing, gq?.query || gq, { maxOrder, limit: 15, sortBy: 'relevance' });
                 if (gq?.cooccur && !g.all_matched) continue;
                 for (const h of g.hits || []) {
                     if (!obiById.has(h.node_id) || fastGrepMap.has(h.node_id)) continue;
@@ -1385,6 +1600,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
                         bm25Hits: fastBm25Hits,
+                        extraSceneIds,
                         retrievalLimits: apiCfg.retrievalLimits,
                         skipArcPrefilter: isArcScoped || obiPool.length <= 500,
                         limit: cap,
@@ -1416,6 +1632,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
                         bm25Hits: fastBm25Hits,
+                        extraSceneIds,
                         retrievalLimits: apiCfg.retrievalLimits,
                         limit: cap,
                         signal,
@@ -1444,7 +1661,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         const grepHitMap = new Map();
         for (const gq of signals.grepQueries) {
             if (!gq?.query) continue;
-            const grepRes = grepScenes(gq.query, { limit: 12, sort_by: gq.sort_by || 'relevance', maxOrder });
+            const grepRes = timedGrep(timing, gq.query, { limit: 12, sort_by: gq.sort_by || 'relevance', maxOrder });
             const totalHits = Number(grepRes.total) || 0;
             if (gq.kind === 'cooccur' && !grepRes.all_matched) continue;
             if ((gq.kind === 'rare_clue' || gq.kind === 'clue') && totalHits > 35) continue;
@@ -1590,6 +1807,8 @@ export function createTreeAgentCore(pack, adapters = {}) {
 
     async function search(payload, apiCfg = {}, { onProgress: notify = null, signal = null } = {}) {
         const t0 = Date.now();
+        // Per invocation: concurrent searches share indexes, never clocks or request details.
+        const timing = { chat: [], grep_ms: 0, grep_count: 0 };
         if (typeof adapters.validateSearchPayload === 'function') {
             adapters.validateSearchPayload(payload);
         }
@@ -1677,7 +1896,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             const prefix = fast === 'decision' ? 'Decision' : fast === 'chunked-rerank' ? 'Rerank' : 'BM25F + Grep';
             emit('engine', '使用 ' + prefix + (lowCost ? ' + 低成本单轮' : ' + 多轮推理'));
             try {
-                const opts = { onProgress, signal, t0, maxOrder, maxScenes, pov, visibleArcs,
+                const opts = { timing, onProgress, signal, t0, maxOrder, maxScenes, pov, visibleArcs,
                     wiki, canonEnabled, canon, query: augmentedQuery, onDemand, recentChat, maxTurns, maxChars };
                 result = lowCost ? await searchLowCost(payload, apiCfg, opts)
                     : await searchAgent(payload, apiCfg, opts);
@@ -1696,7 +1915,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             const q = onDemand || augmentedQuery || cleanRecentMessageText(last?.text || last?.mes || last?.content);
             emit('tool', '搜索「' + q.slice(0, 60) + '」');
             const { candidates } = await runAgentCrossFireTool(q, directCfg, {
-                visibleArcs, maxOrder, limit: maxScenes, signal, onFallback: fallback,
+                timing, visibleArcs, maxOrder, limit: maxScenes, signal, onFallback: fallback,
             });
             let budget = maxChars || Infinity;
             const { lookups, excerpts } = matchCharacters(q, maxOrder, canon, wiki);
@@ -1749,7 +1968,6 @@ export function createTreeAgentCore(pack, adapters = {}) {
         for (const sc of result.scenes || []) emit('tool', '采用原幕 · ' + (sc.title || sc.node_id));
         emit('done', `命中 ${result.scenes?.length || 0} 幕 · ${result.wiki_pages?.length || 0} 页 Wiki`);
         const notes = trace_steps.filter(s => s.stage === 'fallback').map(s => s.summary);
-
         let orchestrationExtras = {};
         if (payload.orchestrationMode || payload.includeHorizon || payload.lookaheadSteps !== undefined) {
             const matchedOrders = (result.scenes || [])
@@ -1791,12 +2009,13 @@ export function createTreeAgentCore(pack, adapters = {}) {
             ...result,
             ...orchestrationExtras,
             engine,
+            timing,
             trace_steps,
             ...(notes.length ? { fallback_note: notes.join('，'), trace: [...(result.trace || []), ...notes] } : {}),
         };
     }
 
-    async function searchAgent(payload, apiCfg, { onProgress, signal, t0, maxOrder, maxScenes, pov, visibleArcs,
+    async function searchAgent(payload, apiCfg, { timing, onProgress, signal, t0, maxOrder, maxScenes, pov, visibleArcs,
         wiki, canonEnabled, canon, query, onDemand, recentChat, maxTurns, maxChars }) {
         const visibleSeriesList = buildSeriesListFromVisible(visibleArcs, maxOrder);
 
@@ -1935,6 +2154,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         }
         const turnLimit = maxTurns;
         const turnTools = tools;
+        const transport = {};
         const messages = [
             { role: 'system', content: sysPrompt },
             { role: 'user', content: userPromptText },
@@ -1944,6 +2164,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         const trace = [];
         const steps = [];
         const listedArcsSet = new Set();
+        const seenTimelineKeys = new Set();
         const expandedArcsSet = new Set();
         const readNodesSet = new Set(excerpts.keys());
         let promptTokens = 0;
@@ -2174,15 +2395,16 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 const sortBy = String(args?.sort_by || 'relevance').trim().toLowerCase();
                 const offset = Math.max(0, Math.floor(Number(args?.offset) || 0));
                 const limit = args?.limit ? Math.min(Math.max(Number(args.limit) || 20, 1), 100) : 20;
-                const res = grepScenes(args?.query || '', { limit, offset, sort_by: sortBy, maxOrder, category: args?.category, tone: args?.tone });
+                const res = timedGrep(timing, args?.query || '', { match_mode: args?.match_mode, focusSnippet: true, limit, offset, sort_by: sortBy, maxOrder, category: args?.category, tone: args?.tone });
+                const mode = res.fallback ? 'discover · 无全词同幕，以下仅部分匹配' : res.match_mode;
                 const nodeIds = res.hits.map((h) => h.node_id);
                 const arcIds = [...new Set(res.hits.map((h) => h.arc_id))];
                 arcIds.forEach((id) => listedArcsSet.add(id));
                 let text;
                 if (!res.total) {
-                    text = `[全文扫描 ${res.took_ms}ms] 零命中`;
+                    text = `[全文扫描 ${mode} ${res.took_ms}ms] 零命中`;
                 } else if (!res.hits.length) {
-                    text = `[全文扫描 ${res.took_ms}ms] 共命中 ${res.total} 幕，但 offset=${offset} 已超出范围。`;
+                    text = `[全文扫描 ${mode} ${res.took_ms}ms] 共命中 ${res.total} 幕，但 offset=${offset} 已超出范围。`;
                 } else {
                     const sortTag = res.sort_by !== 'relevance' ? ` | sort=${res.sort_by}` : '';
                     const pageTag = offset > 0 || res.has_more ? ` | 展示 ${offset + 1}~${offset + res.hits.length}/${res.total}` : '';
@@ -2195,14 +2417,14 @@ export function createTreeAgentCore(pack, adapters = {}) {
                             radar.push(`翻页提示: 可传 offset=${res.next_offset} 查看后续命中`);
                         }
                     }
-                    text = `[全文扫描 ${res.took_ms}ms | 命中 ${res.total} 幕${sortTag}${pageTag}]\n` +
+                    text = `[全文扫描 ${mode} ${res.took_ms}ms | 命中 ${res.total} 幕${sortTag}${pageTag}]\n` +
                         (radar.length ? radar.join(' | ') + '\n' : '') +
-                        res.hits.map((h) => `- [node_id=${h.node_id} | arc_id=${h.arc_id} | order=${h.order ?? '?'}] ${h.arc_title} · ${h.title}${h.cameo ? '[客串]' : ''} (${h.match_count}处): ${h.snippet}`).join('\n');
+                        res.hits.map((h) => `- [node_id=${h.node_id} | arc_id=${h.arc_id} | order=${h.order ?? '?'}] ${h.arc_title} · ${h.title}${res.fallback ? ' [中:' + h.matched_groups.join('、') + ' 缺:' + h.missing_groups.join('、') + ']' : ''} (${h.match_count}处): ${h.snippet}`).join('\n');
                 }
                 return {
                     text,
-                    summary: `Grep "${args?.query || ''}" -> ${res.total} 幕 (${res.took_ms}ms)`,
-                    meta: { arc_ids: arcIds, node_ids: nodeIds },
+                    summary: `Grep ${mode} "${args?.query || ''}" -> ${res.total} 幕 (${res.took_ms}ms)`,
+                    meta: { arc_ids: arcIds, node_ids: nodeIds, match_mode: res.match_mode, fallback: res.fallback },
                 };
             }
             if (fnName === 'get_character_timeline') {
@@ -2213,6 +2435,15 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     maxChars: apiCfg.retrievalLimits?.timelineMaxChars,
                 });
                 tl.arcIds.forEach((id) => listedArcsSet.add(id));
+                const tlKey = `${[...(tl.aliasesUsed || [ch])].sort().join('|')}::${String(args?.category || '').trim()}`;
+                if (tl.totalArcs > 0 && seenTimelineKeys.has(tlKey)) {
+                    return {
+                        text: `[人物全量时间线: ${ch} | 同别名组(${tl.aliasesUsed.join('/')})完整时间线已在本轮前文返回，共 ${tl.totalArcs} 卷 / ${tl.totalScenes} 幕，请直接复用前文目录无需重复拉取]`,
+                        summary: `人物时间线 "${ch}" -> 已复用同别名组目录`,
+                        meta: { arc_ids: tl.arcIds, node_ids: tl.nodeIds, deduped: true },
+                    };
+                }
+                if (tl.totalArcs > 0) seenTimelineKeys.add(tlKey);
                 return {
                     text: tl.text,
                     summary: `人物时间线 "${ch}" -> ${tl.totalArcs} 卷 / ${tl.totalScenes} 幕 (${tl.took_ms}ms)`,
@@ -2222,7 +2453,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             if (fnName === 'crossfire_search') {
                 const reqArcIds = Array.isArray(args?.arc_ids) ? args.arc_ids : null;
                 const reqChars = Array.isArray(args?.characters) ? args.characters : null;
-                const cf = await runAgentCrossFireTool(args?.query || '', apiCfg, { visibleArcs, maxOrder, limit: args?.limit, arcIds: reqArcIds, characters: reqChars, signal,
+                const cf = await runAgentCrossFireTool(args?.query || '', apiCfg, { timing, visibleArcs, maxOrder, limit: args?.limit, arcIds: reqArcIds, characters: reqChars, signal,
                     onFallback: (name, err, next) => onProgress({ stage: 'fallback',
                         summary: name + retrievalFailureReason(err) + ' → ' + (next === 'rerank-direct' ? 'Rerank' : '本地预筛') }),
                 });
@@ -2297,6 +2528,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 execTool,
                 sceneFor: id => getSceneText(id, { maxOrder: payload.maxOrder }),
                 complete: (messages, maxTokens, toolDefs) => callChat({
+                    timing,
                     base: apiCfg.chatBase,
                     key: apiCfg.chatKey,
                     model: apiCfg.chatModel || 'deepseek-chat',
@@ -2336,6 +2568,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             }
             const tReq = Date.now();
             const resp = await callChat({
+                timing, transport,
                 base: apiCfg.chatBase,
                 key: apiCfg.chatKey,
                 model: apiCfg.chatModel || 'deepseek-chat',
@@ -2383,7 +2616,9 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     fArgs = JSON.parse(tc?.function?.arguments || '{}');
                 } catch (_) {}
                 callLogs.push(`${fnName}(${JSON.stringify(fArgs)})`);
+                const callStart = performance.now();
                 const toolOut = await execTool(fnName, fArgs);
+                const callMs = Math.round(performance.now() - callStart);
                 const titles = toolOut.meta?.page_ids?.map(id => wiki.directory.find(row => row[0] === id)?.[1]).filter(Boolean);
                 const sceneTitles = toolOut.meta?.node_ids?.map(id => readScenesMap.get(id)?.title).filter(Boolean);
                 const target = titles?.join('、') || sceneTitles?.join('、') || fArgs.name || fArgs.arc_id;
@@ -2392,6 +2627,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 messages.push({ role: 'tool', tool_call_id: tc.id, content: toolOut.text });
                 stepCalls.push({
                     name: fnName,
+                    ms: callMs,
                     args: fArgs,
                     summary: toolOut.summary,
                     result_chars: toolOut.text.length,
@@ -2420,6 +2656,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             });
             const tFinal = Date.now();
             const finalResp = await callChat({
+                timing, transport,
                 base: apiCfg.chatBase,
                 key: apiCfg.chatKey,
                 model: apiCfg.chatModel || 'deepseek-chat',

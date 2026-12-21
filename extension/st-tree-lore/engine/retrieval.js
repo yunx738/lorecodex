@@ -1,5 +1,5 @@
 // ---- Directory-level Obi Vector Index (zero-chunking) + CJK BM25 + RRF ----
-import { mergeRequestHeaders } from './llm_stream.js';
+import { mergeRequestHeaders, fetchWithStCorsProxyFallback } from './llm_stream.js';
 
 export function buildSceneObiText(arc, scene) {
     const parts = [];
@@ -662,7 +662,7 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
     signal?.addEventListener?.('abort', onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), Math.max(200, Number(timeoutMs) || 30000));
     try {
-        const res = await fetchImpl(endpoint, {
+        const res = await fetchWithStCorsProxyFallback(fetchImpl, endpoint, {
             method: 'POST',
             headers: mergeRequestHeaders(
                 {
@@ -800,111 +800,6 @@ function resolveDecisionEndpoint(decisionBase = '', decisionModel = '') {
     if (/\/v1$/i.test(raw)) return `${raw.slice(0, -3)}/v1beta/decisions`;
     if (/^https?:\/\/[^/]+$/i.test(raw)) return `${raw}/v1beta/decisions`;
     return raw;
-}
-const stCorsProxyOrigins = new Set();
-let cachedStProxyCsrf = '';
-
-function isCorsLikeFetchError(err) {
-    return err?.name === 'TypeError' && /fetch|network|cors/i.test(String(err?.message || ''));
-}
-
-function getStCrossOriginProxyOrigin(url) {
-    if (typeof window === 'undefined' || typeof location === 'undefined') return '';
-    if (!/^https?:$/i.test(String(location.protocol || ''))) return '';
-    let hasSt = Boolean(globalThis?.SillyTavern);
-    if (!hasSt) {
-        try {
-            hasSt = Boolean(window.parent && window.parent !== window && window.parent.SillyTavern);
-        } catch (_) {}
-    }
-    if (!hasSt) return '';
-    try {
-        const parsed = new URL(String(url || ''));
-        if (!/^https?:$/i.test(parsed.protocol)) return '';
-        if (parsed.origin === location.origin) return '';
-        return parsed.origin;
-    } catch (_) {
-        return '';
-    }
-}
-
-async function getStProxyCsrfToken(runnerFetch, forceRefresh = false) {
-    if (!forceRefresh) {
-        try {
-            const h = globalThis?.SillyTavern?.getContext?.()?.getRequestHeaders?.();
-            const t = h?.['X-CSRF-Token'] || h?.['x-csrf-token'];
-            if (t) return String(t);
-        } catch (_) {}
-        try {
-            if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
-                const h = window.parent.SillyTavern?.getContext?.()?.getRequestHeaders?.();
-                const t = h?.['X-CSRF-Token'] || h?.['x-csrf-token'];
-                if (t) return String(t);
-            }
-        } catch (_) {}
-        if (cachedStProxyCsrf) return cachedStProxyCsrf;
-    }
-    try {
-        const r = await runnerFetch('/csrf-token', { cache: 'no-store' });
-        if (r?.ok) {
-            const j = await r.json().catch(() => null);
-            if (j && typeof j.token === 'string' && j.token) {
-                cachedStProxyCsrf = j.token;
-                return cachedStProxyCsrf;
-            }
-        }
-    } catch (_) {}
-    return '';
-}
-
-async function fetchViaStCorsProxy(runnerFetch, url, init) {
-    const proxyUrl = `/proxy/${encodeURIComponent(url)}`;
-    const send = async (forceRefreshCsrf) => {
-        const csrf = await getStProxyCsrfToken(runnerFetch, forceRefreshCsrf);
-        const headers = { ...(init?.headers || {}) };
-        if (csrf && !headers['X-CSRF-Token'] && !headers['x-csrf-token']) {
-            headers['X-CSRF-Token'] = csrf;
-        }
-        return runnerFetch(proxyUrl, { ...init, headers });
-    };
-    let res = await send(false);
-    if (res.status === 403) {
-        const txt = await res.clone().text().catch(() => '');
-        if (/csrf/i.test(txt)) {
-            res = await send(true);
-        }
-    }
-    return res;
-}
-
-async function fetchWithStCorsProxyFallback(runnerFetch, url, init) {
-    const crossOrigin = getStCrossOriginProxyOrigin(url);
-    if (crossOrigin && stCorsProxyOrigins.has(crossOrigin)) {
-        return fetchViaStCorsProxy(runnerFetch, url, init);
-    }
-    try {
-        return await runnerFetch(url, init);
-    } catch (err) {
-        if (init?.signal?.aborted || !crossOrigin || !isCorsLikeFetchError(err)) {
-            throw err;
-        }
-        let proxyRes;
-        try {
-            proxyRes = await fetchViaStCorsProxy(runnerFetch, url, init);
-        } catch (_) {
-            throw err;
-        }
-        if (proxyRes.status === 404 || proxyRes.status === 403) {
-            const txt = await proxyRes.clone().text().catch(() => '');
-            if (proxyRes.status === 404 || !txt || /cors\s*proxy|disabled|forbidden/i.test(txt)) {
-                const disabledErr = new Error('跨域被拦截；酒馆未开启 enableCorsProxy（请在 config.yaml 设置 enableCorsProxy: true 并重启）');
-                disabledErr.isCorsProxyDisabled = true;
-                throw disabledErr;
-            }
-        }
-        stCorsProxyOrigins.add(crossOrigin);
-        return proxyRes;
-    }
 }
 
 let decisionKeyRot = 0;
@@ -1234,6 +1129,7 @@ export async function runDecisionPoolSearch(
         aliases = [],
         grepHits = [],
         bm25Hits = [],
+        extraSceneIds = [],
         retrievalLimits = null,
         skipArcPrefilter = false,
         limit = 10,
@@ -1460,6 +1356,24 @@ export async function runDecisionPoolSearch(
         }
     }
 
+    // 3. Additive-only character-inferred rescue: fill only remaining Shot 2 slots after Shot 1 picks.
+    for (const rawId of Array.isArray(extraSceneIds) ? extraSceneIds : []) {
+        if (Number.isFinite(totalShot2Budget) && candMap.size >= totalShot2Budget) break;
+        const nid = String(rawId || '').trim();
+        const found = sceneLookup.get(nid);
+        if (!found || candMap.has(nid)) continue;
+        candMap.set(nid, {
+            node_id: nid,
+            arc: found.arc,
+            sc: found.sc,
+            text: buildSceneObiText(found.arc, found.sc),
+            grepNote: '',
+            grepMeta: null,
+            sources: ['decision'],
+            prio: 30,
+        });
+    }
+
     const candidates = Number.isFinite(totalShot2Budget) ? [...candMap.values()].slice(0, totalShot2Budget) : [...candMap.values()];
     if (!candidates.length) {
         return { took_ms: Date.now() - t0, candidates: [], vectorStatus: decisionModel || DEFAULT_DECISION_MODEL, rerankStatus: 'off', bm25Hits: 0, grepHits: grepHits.length, inputTokens: totalTokens };
@@ -1570,6 +1484,7 @@ export async function runChunkedRerankSearch(
         aliases = [],
         grepHits = [],
         bm25Hits = [],
+        extraSceneIds = [],
         retrievalLimits = null,
         chunkSize = 30,
         limit = 10,
@@ -1702,6 +1617,22 @@ export async function runChunkedRerankSearch(
                 }
             }
         }
+    }
+
+    // Additive-only character-inferred rescue: fill only remaining Shot 2 slots after Shot 1 picks.
+    for (const rawId of Array.isArray(extraSceneIds) ? extraSceneIds : []) {
+        if (Number.isFinite(totalBudget) && candMap.size >= totalBudget) break;
+        const nid = String(rawId || '').trim();
+        const found = sceneLookup.get(nid);
+        if (!found || candMap.has(nid)) continue;
+        candMap.set(nid, {
+            node_id: nid,
+            arc: found.arc,
+            sc: found.sc,
+            text: buildSceneObiText(found.arc, found.sc),
+            grepMeta: null,
+            sources: ['rerank'],
+        });
     }
 
     const candidates = Number.isFinite(totalBudget) ? [...candMap.values()].slice(0, totalBudget) : [...candMap.values()];
@@ -1987,7 +1918,9 @@ export function buildCharacterTimeline(
         return lines.join('\n');
     };
 
-    let text = renderScenes(Number.isFinite(effectiveMaxChars) ? 60 : Infinity);
+    let text = renderScenes(Infinity);
+    if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(160);
+    if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(60);
     if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(28);
     if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(0);
     if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderArcSummary();

@@ -19,6 +19,8 @@ export {
 export {
     normalizeCustomHeaders,
     mergeRequestHeaders,
+    fetchWithStCorsProxyFallback,
+    getStProxyMode,
     resolveMaskedCustomHeaders,
 } from './engine/llm_stream.js';
 

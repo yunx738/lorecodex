@@ -43,6 +43,7 @@ const STUB_PARSER = 'export class SlashCommandParser { static addCommandObject()
 const STUB_ENGINE = `
 const noop = () => {};
 export const idbListCorpora = async () => globalThis.__lc.packs;
+export const idbListRuns = async () => globalThis.__lc.runs || [];
 export const idbGetCorpus = async (id) => globalThis.__lc.packs.find((p) => p.id === id) || null;
 export const idbSaveCorpus = async () => {};
 export const idbDeleteCorpus = async () => {};
@@ -77,6 +78,7 @@ export { KNOWLEDGE_LAYERS, LAYER_LABELS, createEntityResolver, detectMissingCano
 import { normalizeAuthorStyleConfig, deriveCorpusAuthorStyle, extractLookaheadHorizon } from './engine/author_style.js';
 export { normalizeAuthorStyleConfig, deriveCorpusAuthorStyle, extractLookaheadHorizon };
 export function createBrowserTreeAgent(pack) {
+  globalThis.__lc.agentBuilds = (globalThis.__lc.agentBuilds || 0) + 1;
   return {
     id: pack.id, config: pack.config,
     getAuthorStyleProfile({ maxOrder = null, overrideStyle = null } = {}) {
@@ -98,6 +100,10 @@ export function createBrowserTreeAgent(pack) {
         canonProfiles,
         fateDirectorArc,
       });
+    },
+    getSceneText(id, { maxOrder }) {
+      if (maxOrder > 0 && maxOrder < 2) return { blocked: true };
+      return { node_id: id, order: 2, text: '手选原文' + id };
     },
     async search(payload, _cfg, opts = {}) {
       globalThis.__lc.payloads.push(payload);
@@ -186,6 +192,7 @@ async function testLibraryDialog(openWikiEditor) {
   assert.match(source, /initialTab !== 'canon' && !key/);
   const panel = source.slice(source.indexOf('class="lorecodex-sec lorecodex-resources"'), source.indexOf('id="lorecodex_last_preview"'));
   const advanced = panel.indexOf('<summary>高级选项</summary>');
+  assert.ok(panel.includes('从历史记录选原文') && panel.indexOf('id="lorecodex_history"') < advanced);
   assert.ok(panel.includes('data-resource="canon"') && panel.indexOf('data-resource="canon"') < advanced);
   for (const id of ['wiki_open', 'memory_open', 'missing_canon', 'loresense_enabled']) {
     assert.ok(panel.indexOf('id="lorecodex_' + id + '"') > advanced, id);
@@ -457,6 +464,48 @@ export async function testStExtension() {
     settings.storageMode = 'idb';
     await globalThis.__loreCodexTestHooks.refreshCorpora();
 
+    {
+      const { refreshCorpora, getLastTiming } = globalThis.__loreCodexTestHooks;
+      const [book] = lc.packs;
+      const lookup = () => run([userMsg('same book')]);
+      book.updatedAt = '2026-01-01T00:00:00Z';
+      await refreshCorpora();
+      await lookup();
+      const builds = lc.agentBuilds;
+      assert.equal(getLastTiming().agentHit, false);
+      assert.ok(getLastTiming().search >= 0 && getLastTiming().history >= 0);
+      await lookup();
+      assert.equal(lc.payloads.length, 0);
+      assert.equal(getLastTiming().search, undefined, 'reroll must not show old timings');
+      lc.packs = [{ ...book }];
+      await refreshCorpora();
+      await run([userMsg('a different question')]);
+      assert.equal(lc.agentBuilds, builds, 'read-only refresh should retain the index');
+      assert.equal(getLastTiming().agentHit, true);
+      assert.ok(getLastTiming().total >= 0 && getLastTiming().build == null);
+      for (const patch of [{ updatedAt: '2026-01-02T00:00:00Z' }, { rev: 2 }]) {
+        lc.packs = [{ ...lc.packs[0], ...patch }];
+        await refreshCorpora();
+        await run([userMsg('a different question')]);
+        assert.equal(lc.payloads.length, 1, 'book updates invalidate reroll too');
+        assert.equal(getLastTiming().agentHit, false);
+      }
+      settings.storageMode = 'st-files';
+      await refreshCorpora();
+      await lookup();
+      assert.equal(getLastTiming().agentHit, false, 'never share agents across backends');
+      const saved = lc.packs;
+      lc.packs = [];
+      await refreshCorpora();
+      lc.packs = saved;
+      await refreshCorpora();
+      settings.corpus = 'demo';
+      await lookup();
+      assert.equal(getLastTiming().agentHit, false, 'deletion evicts the old edition');
+      settings.storageMode = 'idb';
+      await refreshCorpora();
+    }
+
     // 1) Literal input only: AI-side markers and memory-recall blocks are ignored, no state hints.
     await run([
       aiMsg('上次的事我还记得。【查原文：M4 塔顶原话】'),
@@ -480,6 +529,83 @@ export async function testStExtension() {
     await run([userMsg('轮数上限测试')]);
     assert.strictEqual(lc.payloads[0].maxTurns, 12, 'maxTurns is clamped to 12');
     settings.maxTurns = 8;
+
+    {
+      const { updateCarry } = globalThis.__loreCodexTestHooks;
+      lc.context.chatId = 'carry-test';
+      const previewText = {};
+      const preview = { querySelector: () => previewText };
+      const input = { value: '1', nextElementSibling: { textContent: '摄影棚' },
+        closest: () => ({ querySelector: () => preview }) };
+      const list = { replaceChildren() {}, querySelectorAll: () => [input] };
+      const picker = { open: true, dataset: {}, querySelector: () => list };
+      const show = () => globalThis.__loreCodexTestHooks.showHistory(picker);
+      await show();
+      assert.match(list.textContent, /还没有可选的原文/);
+      const record = { corpus_id: 'demo', ts: Date.now(), input: { query: '上次 <婚纱>' },
+        output: { scenes: [{ node_id: '1', title: '摄影棚', text: '原文', order: 1 },
+          { node_id: '2', title: '剧透', text: '后文', order: 3 }] } };
+      lc.runs = [record, { ...record, input: {query: '另一条'} },
+        { ...record, corpus_id: 'other', input: {query: '其他书库'} }];
+      const oldLimit = settings.maxOrder;
+      settings.maxOrder = 2;
+      await show();
+      assert.match(list.innerHTML, /上次 &lt;婚纱&gt;[\s\S]*摄影棚[\s\S]*另一条/);
+      assert.doesNotMatch(list.innerHTML, /剧透|其他书库/);
+      preview.open = true;
+      preview.ontoggle();
+      assert.equal(previewText.textContent, '原文');
+      input.checked = true;
+      input.onchange();
+      assert.deepEqual(updateCarry({ corpusId: 'demo' }).ids, ['1']);
+      input.checked = false;
+      input.onchange();
+      assert.deepEqual(updateCarry({ corpusId: 'demo' }).ids, []);
+      settings.maxOrder = oldLimit;
+      const pick = (nodeId, selected = true) => updateCarry({ corpusId: 'demo', nodeId, selected }).ids;
+      assert.ok(updateCarry({ corpusId: 'other', nodeId: '0001', selected: true }).error);
+      assert.deepEqual(pick('0001'), ['0001']);
+      pick('0002');
+      assert.deepEqual(pick('0002', false), ['0001']);
+      const msg = [userMsg('再读一次')];
+      await run(msg, 'quiet');
+      await run(msg);
+      const text = lc.prompts.at(-1).text;
+      assert.ok(text.includes('手选原文0001') && !text.includes('手选原文0002'));
+      assert.equal(text.split('[node:0001]').length, 2);
+      assert.deepEqual(pick(), []);
+      await run(msg, 'swipe');
+      assert.ok(!lc.prompts.at(-1).text.includes('手选原文'));
+      pick('0002');
+      await run(msg);
+      assert.ok(lc.prompts.at(-1).text.includes('手选原文0002') && lc.prompts.at(-1).text.includes('信号又来了'));
+      const savedSearch = lc.searchResult;
+      lc.searchResult = () => ({ skip: true, scenes: [], guide: '不应携带' });
+      pick('0002');
+      pick('0003');
+      await run(msg);
+      assert.match(lc.prompts.at(-1).text, /手选原文0002[\s\S]*手选原文0003/);
+      assert.ok(!lc.prompts.at(-1).text.includes('不应携带'));
+      pick('0003');
+      const savedOrder = settings.maxOrder;
+      settings.maxOrder = 1;
+      await run(msg);
+      assert.equal(lc.prompts.at(-1).text, '');
+      settings.maxOrder = 0;
+      lc.searchResult = () => { throw new Error('offline search failure'); };
+      pick('0003');
+      await run(msg);
+      assert.ok(lc.prompts.at(-1).text.includes('手选原文0003'));
+      lc.searchResult = () => ({ skip: true, scenes: [] });
+      settings.maxOrder = savedOrder;
+      pick('0002');
+      lc.context.chatId = 'different';
+      await run(msg);
+      assert.equal(lc.prompts.at(-1).text, '');
+      assert.deepEqual(pick(), []);
+      delete lc.context.chatId;
+      lc.searchResult = savedSearch;
+    }
 
     // 1b) Database recall in the real wrapper format: keep only "id(summary)" items, drop bare ids and <supplement>.
     await run([
@@ -950,6 +1076,38 @@ export async function testStExtension() {
           assert.strictEqual(r2.modeUsed, 'decision', 'second request to cached origin must go directly via ST /proxy/');
           assert.strictEqual(seenUrls.length, 3, 'cached origin should skip failed direct fetch on second call');
           assert(seenUrls[2].startsWith('/proxy/'), 'cached origin call must target /proxy/');
+          const { postChatCompletion } = await import('../extension/st-tree-lore/engine/llm_stream.js');
+          const originalFetch = globalThis.fetch;
+          const url = 'https://chat-cors.example.com/v1/chat/completions';
+          const calls = [];
+          try {
+            globalThis.fetch = async (target, init) => {
+              calls.push(target);
+              if (target === url) throw new TypeError('Failed to fetch');
+              assert.equal(init.headers['X-CSRF-Token'], 'csrf-st-1');
+              assert.equal(init.headers.Authorization, 'Bearer test');
+              assert.equal(JSON.parse(init.body).model, 'test');
+              return Response.json({ choices: [{ message: { content: 'ok' } }] });
+            };
+            const result = await postChatCompletion({ url, key: 'test', body: { model: 'test' } });
+            assert.equal(result.choices[0].message.content, 'ok');
+            assert.deepEqual(calls, [url, '/proxy/' + encodeURIComponent(url)]);
+            const { fetchWithStCorsProxyFallback: request } = await import('../extension/st-tree-lore/engine/llm_stream.js');
+            const direct = async target => { assert.equal(target, url); throw new TypeError('Failed to fetch'); };
+            await assert.rejects(request(direct, url, {}, 'direct'), /Failed to fetch/);
+            const fresh = 'https://models.example.com/v1/models';
+            const proxy = async target => {
+              assert.equal(target, '/proxy/' + encodeURIComponent(fresh));
+              return new Response('unknown model', { status: 404 });
+            };
+            assert.equal((await request(proxy, fresh, {}, 'proxy')).status, 404);
+            const disabled = async () => new Response('CORS proxy is disabled.', { status: 404 });
+            await assert.rejects(request(disabled, fresh, {}, 'proxy'), /enableCorsProxy/);
+            const local = 'http://127.0.0.1:8000/models';
+            assert.equal(await request(async target => target, local, {}, 'proxy'), local);
+          } finally {
+            globalThis.fetch = originalFetch;
+          }
         } finally {
           if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
           if (origLoc === undefined) delete globalThis.location; else globalThis.location = origLoc;
@@ -1465,6 +1623,7 @@ export async function testStExtension() {
       assert(idxL1 > 0 && idxL1 < idxL2Wiki && idxL2Wiki < idxL2Wb && idxL2Wb < idxL3 && idxL3 < idxL4,
         'unified assembler must preserve L1 -> L2(Wiki/Worldbook) -> L3(Canon) -> L4(Scenes) order without dropping canon layer');
     }
+    await testStProxyConfig();
     await testNativeLorebook();
     await testStoryOracleAndStyleHorizonIntegration(lc, settings, run);
     console.log('  PASS: unified entity resolution, multi-layer assembly & LoreSense->Agent handoff verified');
@@ -2224,6 +2383,91 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
 }
 
 // Throwaway data only: a fake card and fake ST world-info module, never a real card or lorebook.
+async function testStProxyConfig() {
+  const url = 'https://relay.example.test/v1/models';
+  const proxyUrl = '/proxy/' + encodeURIComponent(url);
+  const initial = { chatBase: 'https://relay.example.test/v1', chatKey: 'test-only-key', chatModel: 'previous' };
+  const rows = new Map([['local_api_config', { key: 'local_api_config', value: initial }]]);
+  let quota = false;
+  let legacyWrites = 0;
+  const seen = [];
+  const db = { transaction(_store, mode) {
+    const tx = {
+      objectStore: () => ({
+        get(key) {
+          const req = {};
+          queueMicrotask(() => {
+            req.result = structuredClone(rows.get(key));
+            req.onsuccess?.();
+            if (mode === 'readwrite') queueMicrotask(() => tx.oncomplete?.());
+          });
+          return req;
+        },
+        put(row) {
+          queueMicrotask(() => {
+            if (quota) tx.onabort?.();
+            else { rows.set(row.key, structuredClone(row)); tx.oncomplete?.(); }
+          });
+        },
+      }),
+    };
+    return tx;
+  } };
+  const overrides = {
+    window: { location: { search: '?local=1' } },
+    location: { protocol: 'http:', origin: 'http://127.0.0.1:8000' },
+    SillyTavern: { getContext: () => ({ getRequestHeaders: () => ({ 'X-CSRF-Token': 'test-csrf' }) }) },
+    localStorage: {
+      getItem(key) { return key === 'lorecodex.stProxyMode' ? 'direct' : null; },
+      setItem() { legacyWrites++; throw new DOMException('storage is full', 'QuotaExceededError'); },
+    },
+    indexedDB: { open() {
+      const req = { result: db };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    } },
+    fetch: async (target) => { seen.push(target); return Response.json({ data: [{ id: 'mock-model' }] }); },
+  };
+  const originals = Object.keys(overrides).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  for (const [key, value] of Object.entries(overrides)) Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  try {
+    const cfgApi = pathToFileURL(path.join(EXT_SRC, 'ui/js/api.js'));
+    const api = await import(cfgApi.href + '?st-proxy-config');
+    const { fetchWithStCorsProxyFallback: request } = await import('../extension/st-tree-lore/engine/llm_stream.js');
+    const { idbSetMeta } = await import('../extension/st-tree-lore/engine/storage.js');
+    assert.equal((await api.fetchConfig()).stProxyMode, 'direct', 'legacy mode remains readable');
+    await api.saveConfig({ chatModel: 'migrated' });
+    assert.equal(rows.get('local_api_config').value.stProxyMode, 'direct', 'legacy route migrates atomically on next save');
+    assert.equal((await api.saveConfig({ chatModel: 'committed', stProxyMode: 'proxy' })).config.stProxyMode, 'proxy');
+    assert.equal(legacyWrites, 0, 'never write localStorage, even when it is over quota');
+    assert(await idbSetMeta('local_api_config', initial, { onlyIfMissing: true }));
+    assert.equal(rows.get('local_api_config').value.stProxyMode, 'proxy', 'reopening workbench cannot seed stale config');
+    await assert.rejects(api.saveConfig({ stProxyMode: 'invalid' }), /无效/);
+    quota = true;
+    await assert.rejects(api.saveConfig({ chatModel: 'not written', stProxyMode: 'direct' }), /IndexedDB/);
+    quota = false;
+    const reload = await import(cfgApi.href + '?st-proxy-config-reload');
+    const cfg = await reload.fetchConfig();
+    assert.equal(cfg.chatModel, 'committed');
+    assert.equal(cfg.chatKey, '***');
+    assert.equal(cfg.stProxyMode, 'proxy', 'aborted transaction preserves both old model and route');
+    await reload.fetchModels();
+    await reload.fetchModels(undefined, undefined, undefined, 'direct');
+    assert.deepEqual(seen, [proxyUrl, url], 'models use saved proxy unless explicitly overridden');
+    await request(globalThis.fetch, url, {});
+    assert.equal(seen.at(-1), proxyUrl, 'engine fetches share the same persisted route');
+    await reload.saveConfig({ stProxyMode: 'auto' });
+    await request(globalThis.fetch, 'https://elsewhere.example.test/v1/models', {});
+    assert.equal(seen.at(-1), 'https://elsewhere.example.test/v1/models', 'stored Auto is distinct from forced proxy');
+  } finally {
+    db.onclose?.();
+    for (const [key, desc] of originals) {
+      if (desc) Object.defineProperty(globalThis, key, desc); else delete globalThis[key];
+    }
+  }
+  console.log('  PASS: ST proxy config migrates atomically, rejects failed writes and preserves routing');
+}
+
 async function testNativeLorebook() {
   const { syncRoleToBook, retireNativeEntry } = await import(pathToFileURL(path.join(EXT_SRC, 'native_lorebook.js')).href);
   const files = { '作者主书': { entries: { 0: { uid: 0, key: ['特市'], content: '作者世界规则', disable: false } } },

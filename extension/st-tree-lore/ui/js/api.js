@@ -56,7 +56,7 @@ async function getBrowserEngine() {
 
 async function ensureLocalDemoSeeded(be) {
   if (localRowsCache) return localRowsCache;
-  const rows = await be.idbListCorpora();
+  const rows = await be.idbListCorpora({ metadataOnly: true });
   const seedKey = getDemoSeededKey();
   if (rows.length > 0) {
     if (typeof be.idbSetMeta === 'function') {
@@ -86,14 +86,14 @@ async function ensureLocalDemoSeeded(be) {
       if (typeof be.idbSetMeta === 'function') {
         await be.idbSetMeta(seedKey, true);
       }
-      localRowsCache = await be.idbListCorpora();
+      localRowsCache = await be.idbListCorpora({ metadataOnly: true });
       return localRowsCache;
     }
   } catch (_) {}
   return rows;
 }
 
-async function getLocalAgentAndPack(corpusId) {
+async function getLocalAgentAndPack(corpusId, { indexOnly = false } = {}) {
   const be = await getBrowserEngine();
   const rows = await ensureLocalDemoSeeded(be);
   const cid = String(corpusId || '').trim();
@@ -106,6 +106,10 @@ async function getLocalAgentAndPack(corpusId) {
   const cached = localAgentsCache.get(cacheKey);
   if (cached) {
     return { be, pack: cached.pack, agent: cached.agent, rows };
+  }
+  // Older packs need the text to compute total_chars. Never cache a partial agent as a full reader.
+  if (indexOnly && meta.indexData?.stats?.total_chars) {
+    return { be, pack: meta, agent: be.createBrowserTreeAgent(meta), rows };
   }
   const fullPack = typeof be.idbGetCorpus === 'function' ? await be.idbGetCorpus(meta.id) : null;
   const pack = fullPack || meta;
@@ -128,6 +132,7 @@ function parseOptionalReasoningEffort(val) {
 async function getLocalApiConfig(be) {
   const cfg = (await be.idbGetMeta('local_api_config', null)) || {};
   return {
+    stProxyMode: await be.getStProxyMode(cfg),
     defaultCorpus: cfg.defaultCorpus || 'demo-chronicles',
     chatBase: cfg.chatBase || 'https://api.openai.com/v1',
     chatKey: cfg.chatKey || '',
@@ -254,7 +259,7 @@ export async function fetchCorpusDetail(id) {
   if (!forceLocalMode) {
     return reqJson(`/corpora/${encodeURIComponent(id)}`);
   }
-  const { pack, agent } = await getLocalAgentAndPack(id);
+  const { pack, agent } = await getLocalAgentAndPack(id, { indexOnly: true });
   return {
     id: pack.id,
     name: pack.config?.name || pack.id,
@@ -301,7 +306,7 @@ export async function fetchLibrarianMemory(id, maxOrder = null) {
     const mo = maxOrder !== null && maxOrder !== undefined && maxOrder !== '' ? `?maxOrder=${encodeURIComponent(maxOrder)}` : '';
     return reqJson(`/corpora/${encodeURIComponent(id)}/memory${mo}`);
   }
-  const { be, agent } = await getLocalAgentAndPack(id);
+  const { be, agent } = await getLocalAgentAndPack(id, { indexOnly: true });
   const rawNotes = typeof be.idbGetLibrarianMemory === 'function' ? await be.idbGetLibrarianMemory(id) : [];
   const effectiveMaxOrder = agent.resolveMaxOrder ? agent.resolveMaxOrder(maxOrder) : null;
   const notes = typeof be.filterLibrarianNotesInBrowser === 'function'
@@ -319,7 +324,7 @@ export async function updateLibrarianMemory(id, payload, maxOrder = null) {
       body: JSON.stringify(payload || {}),
     });
   }
-  const { be, agent } = await getLocalAgentAndPack(id);
+  const { be, agent } = await getLocalAgentAndPack(id, { indexOnly: true });
   if (typeof be.idbUpdateLibrarianMemory !== 'function') {
     throw new Error('当前浏览器引擎不支持管理员笔记');
   }
@@ -335,7 +340,7 @@ export async function fetchTreeIndex(corpusId, maxOrder = 0) {
   if (!forceLocalMode) {
     return reqJson(`/tree-index?corpus=${encodeURIComponent(corpusId)}&maxOrder=${maxOrder}`);
   }
-  const { agent } = await getLocalAgentAndPack(corpusId);
+  const { agent } = await getLocalAgentAndPack(corpusId, { indexOnly: true });
   return agent.getTreeIndex({ maxOrder });
 }
 
@@ -371,7 +376,7 @@ export async function fetchSceneText(corpusId, nodeId, maxOrder = 0) {
   return sc;
 }
 
-export async function fetchGrep(corpusId, { q, limit = 40, category = '', tone = '', maxOrder = 0 }) {
+export async function fetchGrep(corpusId, { q, match_mode = 'discover', limit = 40, category = '', tone = '', maxOrder = 0 }) {
   if (!forceLocalMode) {
     const params = new URLSearchParams({
       corpus: corpusId,
@@ -381,10 +386,12 @@ export async function fetchGrep(corpusId, { q, limit = 40, category = '', tone =
     if (category && category !== '全部') params.set('category', category);
     if (tone && tone !== '全部') params.set('tone', tone);
     params.set('maxOrder', String(maxOrder));
+    params.set('match_mode', match_mode);
     return reqJson(`/tree-grep?${params.toString()}`);
   }
   const { agent } = await getLocalAgentAndPack(corpusId);
   return agent.grepScenes(q || '', {
+    match_mode,
     limit,
     category: category && category !== '全部' ? category : '',
     tone: tone && tone !== '全部' ? tone : '',
@@ -482,7 +489,12 @@ export async function saveConfig(patch) {
     }
     return prev;
   })();
+  if (patch.stProxyMode !== undefined && !['auto', 'direct', 'proxy'].includes(patch.stProxyMode)) {
+    throw new Error('无效的酒馆跨域代理模式');
+  }
+  const stProxyMode = patch.stProxyMode ?? cur.stProxyMode;
   const next = {
+    ...(stProxyMode !== undefined ? { stProxyMode } : {}),
     defaultCorpus: patch.defaultCorpus || cur.defaultCorpus,
     chatBase: nextChatBase,
     chatKey:
@@ -534,7 +546,9 @@ export async function saveConfig(patch) {
     customRetrievalPrompt: patch.customRetrievalPrompt !== undefined ? String(patch.customRetrievalPrompt).trim() : cur.customRetrievalPrompt || '',
     retrievalLimits: nextRetrievalLimits,
   };
-  await be.idbSetMeta('local_api_config', next);
+  if (!await be.idbSetMeta('local_api_config', next)) {
+    throw new Error('未能写入 IndexedDB（存储空间不足或不可用），原配置未更改');
+  }
   return {
     ok: true,
     config: {
@@ -547,7 +561,7 @@ export async function saveConfig(patch) {
   };
 }
 
-export async function fetchModels(baseUrl, apiKey, customHeaders = undefined) {
+export async function fetchModels(baseUrl, apiKey, customHeaders = undefined, stProxyMode = undefined) {
   if (!forceLocalMode) {
     const body = { baseUrl, apiKey };
     if (customHeaders !== undefined) body.customHeaders = customHeaders;
@@ -581,9 +595,9 @@ export async function fetchModels(baseUrl, apiKey, customHeaders = undefined) {
   const mergedHeaders = be.mergeRequestHeaders
     ? be.mergeRequestHeaders({ Authorization: `Bearer ${key}` }, effHeaders)
     : { Authorization: `Bearer ${key}` };
-  const r = await fetch(`${cleanBase}/models`, {
+  const r = await be.fetchWithStCorsProxyFallback(fetch, `${cleanBase}/models`, {
     headers: mergedHeaders,
-  });
+  }, stProxyMode ?? cur.stProxyMode);
   if (!r.ok) {
     const txt = await r.text().catch(() => '');
     throw new Error(`HTTP ${r.status}${txt ? ': ' + txt.slice(0, 120) : ''}`);

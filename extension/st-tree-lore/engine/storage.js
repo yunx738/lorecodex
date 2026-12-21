@@ -408,7 +408,7 @@ function estimateStCacheEntryBytes(entry) {
     }
 }
 
-async function stHotCacheGet(cid) {
+async function stHotCacheGet(cid, retain = true) {
     const mem = stHotCacheMem.get(cid);
     if (mem) {
         mem.lastAccessAt = Date.now();
@@ -426,7 +426,7 @@ async function stHotCacheGet(cid) {
         });
         if (row) {
             row.lastAccessAt = Date.now();
-            stHotCacheMem.set(cid, row);
+            if (retain) stHotCacheMem.set(cid, row);
         }
         return row;
     } catch (_) {
@@ -626,7 +626,7 @@ export async function probeStFilesStorage() {
     }
 }
 
-async function stFilesListCorpora() {
+async function stFilesListCorpora(metadataOnly) {
     const manifest = await stReadManifest();
     const entries = Object.entries(manifest.corpora);
     if (!entries.length) return [];
@@ -636,7 +636,7 @@ async function stFilesListCorpora() {
             try {
                 const metaPath = sanitizeStFilePath(info.metaPath, `${ST_FILES_PREFIX}meta__${cid}.json`);
                 const remoteUpdatedAt = String(info.updatedAt || '');
-                const cached = await stHotCacheGet(cid);
+                const cached = await stHotCacheGet(cid, !metadataOnly);
                 if (cached?.meta && remoteUpdatedAt && cached.updatedAt === remoteUpdatedAt && cached.metaPath === metaPath) {
                     return cached.meta;
                 }
@@ -1134,18 +1134,19 @@ export async function idbGetMeta(key, fallback = null) {
     }
 }
 
-export async function idbSetMeta(key, value, { expectedRevision } = {}) {
+export async function idbSetMeta(key, value, { expectedRevision, onlyIfMissing = false } = {}) {
     try {
         const db = await openIdb();
         return await new Promise((resolve) => {
             const tx = db.transaction(IDB_META_STORE, 'readwrite');
             const st = tx.objectStore(IDB_META_STORE);
             const put = () => st.put({ key, value, updatedAt: new Date().toISOString() });
-            if (expectedRevision === undefined) put();
+            if (expectedRevision === undefined && !onlyIfMissing) put();
             else {
                 const req = st.get(key);
                 req.onsuccess = () => {
-                    if ((req.result?.value?.revision ?? 0) === expectedRevision) put();
+                    if (onlyIfMissing && req.result) return;
+                    if (expectedRevision === undefined || (req.result?.value?.revision ?? 0) === expectedRevision) put();
                     else tx.abort();
                 };
             }
@@ -1186,9 +1187,9 @@ export async function idbListRuns(corpusId = '') {
     return corpusId ? runs.filter((r) => r.corpus_id === corpusId) : runs;
 }
 
-export async function idbListCorpora() {
+export async function idbListCorpora({ metadataOnly = false } = {}) {
     if (browserStorageMode === 'st-files') {
-        return stFilesListCorpora();
+        return stFilesListCorpora(metadataOnly);
     }
     const db = await openIdb();
     return new Promise((resolve, reject) => {

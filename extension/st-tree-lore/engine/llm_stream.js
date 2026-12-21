@@ -92,7 +92,7 @@ export function resolveMaskedCustomHeaders(submitted, existing, sameBase = true)
     return out;
 }
 
-export async function postChatCompletion({ url, key, body, headers = null, stream = true, idleMs = 90000, totalMs = 60000, signal = null, onDelta = null }) {
+export async function postChatCompletion({ transport, url, key, body, headers = null, stream = true, idleMs = 90000, totalMs = 60000, signal = null, onDelta = null }) {
     const effectiveTotalMs = Number(totalMs) > 0 ? Number(totalMs) : 60000;
     const attemptOnce = async (useStream) => {
         const ctrl = new AbortController();
@@ -123,7 +123,7 @@ export async function postChatCompletion({ url, key, body, headers = null, strea
         let reader = null;
         let streamDone = false;
         try {
-            const resp = await fetch(url, {
+            const resp = await fetchWithStCorsProxyFallback(fetch, url, {
                 method: 'POST',
                 headers: mergeRequestHeaders(
                     {
@@ -201,13 +201,16 @@ export async function postChatCompletion({ url, key, body, headers = null, strea
             }
         }
     };
-    if (!stream) return attemptOnce(false);
+    if (!stream || transport?.streamUnsupported) return attemptOnce(false);
     try {
         return await attemptOnce(true);
     } catch (err) {
         if (err && [400, 404, 415, 422].includes(err.status)) {
             // Some relays reject `stream` / `stream_options`; fall back to a plain request once.
-            return attemptOnce(false);
+            const result = await attemptOnce(false);
+            // Only remember a successful fallback within this Agent search.
+            if (transport) transport.streamUnsupported = true;
+            return result;
         }
         throw err;
     }
@@ -325,4 +328,129 @@ export function createChatStreamAccumulator(onDelta) {
             return { choices: [{ index: 0, message, finish_reason: finishReason }], usage };
         },
     };
+}
+
+const stCorsProxyOrigins = new Set();
+let cachedStProxyCsrf = '';
+
+function isCorsLikeFetchError(err) {
+    return err?.name === 'TypeError' && /fetch|network|cors/i.test(String(err?.message || ''));
+}
+
+function isStBrowser() {
+    if (typeof window === 'undefined' || typeof location === 'undefined') return '';
+    if (!/^https?:$/i.test(String(location.protocol || ''))) return '';
+    // A standalone workbench tab has no parent SillyTavern context.
+    let hasSt = Boolean(globalThis?.SillyTavern) || location.pathname?.includes('/scripts/extensions/third-party/');
+    if (!hasSt) {
+        try {
+            hasSt = Boolean(window.parent && window.parent !== window && window.parent.SillyTavern);
+        } catch (_) {}
+    }
+    return hasSt;
+}
+
+function getStCrossOriginProxyOrigin(url) {
+    if (!isStBrowser()) return '';
+    try {
+        const parsed = new URL(String(url || ''));
+        if (!/^https?:$/i.test(parsed.protocol)) return '';
+        if (parsed.origin === location.origin) return '';
+        return parsed.origin;
+    } catch (_) {
+        return '';
+    }
+}
+
+async function getStProxyCsrfToken(runnerFetch, forceRefresh = false) {
+    if (!forceRefresh) {
+        try {
+            const h = globalThis?.SillyTavern?.getContext?.()?.getRequestHeaders?.();
+            const t = h?.['X-CSRF-Token'] || h?.['x-csrf-token'];
+            if (t) return String(t);
+        } catch (_) {}
+        try {
+            if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+                const h = window.parent.SillyTavern?.getContext?.()?.getRequestHeaders?.();
+                const t = h?.['X-CSRF-Token'] || h?.['x-csrf-token'];
+                if (t) return String(t);
+            }
+        } catch (_) {}
+        if (cachedStProxyCsrf) return cachedStProxyCsrf;
+    }
+    try {
+        const r = await runnerFetch('/csrf-token', { cache: 'no-store' });
+        if (r?.ok) {
+            const j = await r.json().catch(() => null);
+            if (j && typeof j.token === 'string' && j.token) {
+                cachedStProxyCsrf = j.token;
+                return cachedStProxyCsrf;
+            }
+        }
+    } catch (_) {}
+    return '';
+}
+
+async function fetchViaStCorsProxy(runnerFetch, url, init) {
+    const proxyUrl = `/proxy/${encodeURIComponent(url)}`;
+    const send = async (forceRefreshCsrf) => {
+        const csrf = await getStProxyCsrfToken(runnerFetch, forceRefreshCsrf);
+        const headers = { ...(init?.headers || {}) };
+        if (csrf && !headers['X-CSRF-Token'] && !headers['x-csrf-token']) {
+            headers['X-CSRF-Token'] = csrf;
+        }
+        return runnerFetch(proxyUrl, { ...init, headers });
+    };
+    let res = await send(false);
+    if (res.status === 403) {
+        const txt = await res.clone().text().catch(() => '');
+        if (/csrf/i.test(txt)) {
+            res = await send(true);
+        }
+    }
+    if (res.status === 404 || res.status === 403) {
+        const txt = await res.clone().text().catch(() => '');
+        if (/cors\s*proxy is disabled|enableCorsProxy/i.test(txt)) {
+            const err = new Error('酒馆未开启跨域代理，请在 config.yaml 设置 enableCorsProxy: true 并重启酒馆');
+            err.isCorsProxyDisabled = true;
+            throw err;
+        }
+    }
+    return res;
+}
+
+const ST_PROXY_KEY = 'lorecodex.stProxyMode';
+
+export async function getStProxyMode(config) {
+    if (!isStBrowser()) return undefined;
+    if (config === undefined && typeof indexedDB !== 'undefined') {
+        const { idbGetMeta } = await import('./storage.js');
+        config = await idbGetMeta('local_api_config', null);
+    }
+    const saved = config?.stProxyMode;
+    if (saved === 'direct' || saved === 'proxy' || saved === 'auto') return saved;
+    try {
+        const mode = localStorage.getItem(ST_PROXY_KEY);
+        return mode === 'direct' || mode === 'proxy' ? mode : 'auto';
+    } catch {
+        return 'auto';
+    }
+}
+
+export async function fetchWithStCorsProxyFallback(runnerFetch, url, init, mode) {
+    const crossOrigin = getStCrossOriginProxyOrigin(url);
+    if (!crossOrigin) return runnerFetch(url, init);
+    mode ??= await getStProxyMode();
+    if (mode === 'direct') return runnerFetch(url, init);
+    if (mode === 'proxy' || stCorsProxyOrigins.has(crossOrigin)) {
+        return fetchViaStCorsProxy(runnerFetch, url, init);
+    }
+    try {
+        return await runnerFetch(url, init);
+    } catch (err) {
+        if (init?.signal?.aborted || !isCorsLikeFetchError(err)) throw err;
+        const proxyRes = await fetchViaStCorsProxy(runnerFetch, url, init);
+        if (proxyRes.ok) stCorsProxyOrigins.add(crossOrigin);
+        return proxyRes;
+    }
 }

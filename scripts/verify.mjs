@@ -1746,6 +1746,27 @@ async function testMcpAndBrowserEngine() {
     corpusId: 'demo-local',
   });
   const localAgent = browserMod.createBrowserTreeAgent(importedPack);
+  {
+    const { createLinkLookup } = await import('../extension/st-tree-lore/engine/loresense/worldbook_adapter.js');
+    const cache = {};
+    const src = { id: 's', content: 'Alpha Bravo' };
+    const targets = [{ id: 'a', title: 'Alpha' }, { id: 'b', title: 'Bravo' }];
+    const lookup = () => createLinkLookup(targets, cache)(src, src.id);
+    const first = lookup();
+    assert.deepStrictEqual(first.map(e => e.targetId), ['a', 'b']);
+    assert.strictEqual(lookup(), first, 'reuse matches for unchanged input');
+    targets.reverse();
+    assert.deepStrictEqual(lookup().map(e => e.targetId), ['b', 'a']);
+    targets[0].disabled = true;
+    assert.deepStrictEqual(lookup().map(e => e.targetId), ['a']);
+    src.content = 'Charlie';
+    assert.deepStrictEqual(lookup(), []);
+    targets[1].keys = ['Charlie'];
+    assert.strictEqual(lookup()[0].matchedTerm, 'Charlie');
+    src.preventRecursion = true;
+    assert.deepStrictEqual(lookup(), []);
+  }
+  await import('./verify_grep.mjs');
   const localGrep = localAgent.grepScenes('Zero-7');
   assert(localGrep.total >= 2, 'In-Browser engine must expand Zero-7 alias and hit Ch.1 & Ch.4');
   const localCameo = localAgent.grepScenes('卡伦');
@@ -2128,7 +2149,7 @@ async function testMcpAndBrowserEngine() {
               reasoning_content: '先读第一幕核实。',
               tool_calls: [{ id: 'call_r1', type: 'function', function: { name: 'read_scene', arguments: JSON.stringify(readArgs) } }],
             },
-            { usage: { prompt_tokens: 50, completion_tokens: 10 }, finish: 'tool_calls' }
+            { usage: { prompt_tokens: 50, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 32 } }, finish: 'tool_calls' }
           );
         } else {
           replyChat(
@@ -2154,6 +2175,10 @@ async function testMcpAndBrowserEngine() {
       assert(progress.some((d) => d.kind === 'tool' && d.toolNames.includes('read_scene')), 'onProgress must report streamed tool names');
       assert(progress.some((d) => d.kind === 'reasoning' && d.reasoningChars > 0), 'onProgress must report streamed reasoning');
       assert.strictEqual(bOut.steps[0].reasoning, '先读第一幕核实。', 'streamed reasoning_content must be kept on the step');
+      assert.equal(bOut.timing.chat.length, 2);
+      assert.equal(bOut.timing.chat[0].cached_tokens, 32);
+      assert.ok(bOut.timing.chat.every(r => r.first_delta_ms >= 0 && r.ms >= r.first_delta_ms && r.retries === 0));
+      assert.ok(bOut.steps[0].calls[0].ms >= 0);
 
       assert.strictEqual(typeof browserMod.idbGetCorpus, 'function', 'browser_engine.js must export idbGetCorpus');
 
@@ -2251,6 +2276,24 @@ async function testMcpAndBrowserEngine() {
       const rarRes = nodeAgent.grepScenes('苏璃', { sort_by: 'rarity', limit: 2, offset: 2 });
       assert.strictEqual(rarRes.sort_by, 'rarity');
       assert.strictEqual(rarRes.offset, 2);
+      for (const engine of [nodeAgent, localAgent]) {
+        const find = (q, opts) => engine.grepScenes(q, opts);
+        const all = find('Zero-7');
+        const partial = find('Zero-7 nonexistent_98765');
+        assert.equal(partial.all_matched, false);
+        assert.deepEqual(partial.hits, all.hits.map(h => ({ ...h, missing_groups: ['nonexistent_98765'] })), 'partial match fallback preserves snippets and counts');
+        const exact = find('Zero-7 卡伦');
+        assert.ok(exact.hits.every(h => h.groups_hit === (exact.all_matched ? 2 : 1)));
+        const gated = find('Zero-7', { maxOrder: 1 });
+        assert.ok(gated.total < all.total && gated.hits.every(h => h.order == null || h.order <= 1));
+        assert.deepEqual(find('Zero-7').hits, all.hits, 'changing visibility never poisons cached counts');
+        for (const sort_by of ['rarity', 'relevance', 'diversity']) {
+          const page = find('Zero-7', { sort_by, offset: 1, limit: 1 });
+          assert.deepEqual(page.hits, find('Zero-7', { sort_by }).hits.slice(1, 2));
+          assert.equal(page.total, all.total);
+          assert.ok(page.hits[0].snippet && !('sc' in page.hits[0]), 'only public fields leave the engine');
+        }
+      }
       const toolDefs = buildTools({ corpusConfig: demoCfgData, stats: demoIdxData.stats, categories: [], seriesList: [], toneTags: [], hasGraph: false });
       const grepToolSchema = toolDefs.find((t) => t.function.name === 'grep_scenes')?.function?.parameters?.properties || {};
       const readToolSchema = toolDefs.find((t) => t.function.name === 'read_scene')?.function?.parameters?.properties || {};
@@ -2345,7 +2388,10 @@ async function testMcpAndBrowserEngine() {
       const fbOut = await localAgent.search(q, apiCfg);
       rejectStream = false;
       assert.deepStrictEqual(fbOut.scenes.map((x) => String(x.node_id)), [sceneId], 'stream rejected with HTTP 400 must fall back to a plain request');
-      assert.deepStrictEqual(seen.map((x) => x.stream), [true, false, true, false], 'each round tries stream first, then falls back');
+      assert.deepStrictEqual(seen.map((x) => x.stream), [true, false, false], 'reuse successful plain fallback for this search');
+      seen.length = 0;
+      await localAgent.search(q, apiCfg);
+      assert(seen.length >= 2 && seen.every(x => x.stream), 'a new search must retry streaming');
 
       let stallErr = null;
       const tStall = Date.now();
@@ -2421,6 +2467,14 @@ async function testMcpAndBrowserEngine() {
       arguments: { corpus: 'demo-chronicles', query: 'Zero-7', sort_by: 'diversity', limit: 10 },
     });
     assert(grepCall.result?.content?.[0]?.text.includes('scenes matched'));
+    for (const match_mode of ['discover', 'strict']) {
+      const call = await callRpc(match_mode, 'tools/call', {
+        name: 'lorecodex_grep_scenes',
+        arguments: { corpus: 'demo-chronicles', query: 'Zero-7 nonexistent_98765', match_mode },
+      });
+      const text = call.result.content[0].text;
+      assert.match(text, match_mode === 'strict' ? /strict.*0 hits/ : /no full co-occurrence[\s\S]*matched: Zero-7 \| missing: nonexistent_98765/);
+    }
 
     const readCall = await callRpc(5, 'tools/call', {
       name: 'lorecodex_read_scenes',
@@ -4376,6 +4430,9 @@ async function main() {
     const gAliasDemo = await getJson('/tree-grep?corpus=demo-chronicles&q=Zero-7');
     assert(gAliasDemo.data.total >= 2, 'Zero-7 hits Ch.1 & Ch.4');
     assert(gAliasDemo.data.took_ms < 50);
+    const strictGrep = await getJson('/tree-grep?corpus=demo-chronicles&q=Zero-7+nonexistent_98765&match_mode=strict');
+    assert.equal(strictGrep.data.match_mode, 'strict');
+    assert.equal(strictGrep.data.total, 0);
 
     const gCameoDemo = await getJson('/tree-grep?corpus=demo-chronicles&q=' + encodeURIComponent('卡伦'));
     assert(gCameoDemo.data.total >= 1);
@@ -4392,7 +4449,7 @@ async function testCustomHeaders() {
   console.log('\n[8.5/9] Testing customHeaders normalization, merging, postChatCompletion, /config, and /models...');
   const nodeLlm = require(path.join(ROOT, 'src', 'llm_stream.js'));
   const browserLlm = await import(`file:///${path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'llm_stream.js').replace(/\\/g, '/')}`);
-  const normFnSrc = (fn) => fn.toString().replace(/^\s+/gm, '').replace(/\r\n/g, '\n');
+  const normFnSrc = (fn) => fn.toString().replace(/\r\n/g, '\n').replace(/^\s+/gm, '');
   assert.strictEqual(
     normFnSrc(nodeLlm.normalizeCustomHeaders),
     normFnSrc(browserLlm.normalizeCustomHeaders),
