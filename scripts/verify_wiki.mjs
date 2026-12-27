@@ -4,6 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { runWikiTool } from '../src/wiki.js';
 import { canonPage, visibleWikiPages } from '../extension/st-tree-lore/engine/role_wiki.js';
+import { applyCharacterEdit } from '../extension/st-tree-lore/engine/core_utils.js';
+import { buildNovelCorpusInBrowser } from '../extension/st-tree-lore/engine/importer.js';
 import { createBrowserTreeAgent } from '../extension/st-tree-lore/engine/tree_agent.js';
 
 export function testWiki() {
@@ -27,6 +29,110 @@ export function testWiki() {
   assert.deepEqual(cast[0].nodeIds, chapters.slice(0, 62).map(sc => sc.node_id));
   assert.equal(cast[0].sceneCount, 62);
   assert.equal(book.getCharacterIndex({ maxOrder: 62 }).people[0].nodeIds, undefined);
+
+  // Manual character edit: rename, merge (with & without alias), delete, and worldbook preservation.
+  const editIdx = {
+    arcs: [
+      {
+        arc_id: 'a1', arc_key: 'ch1', order: 1,
+        characters: ['莱娜说', 'UMP9', '众人'],
+        scenes: [
+          { node_id: 's1', order: 1, characters: ['莱娜说', '众人'] },
+          { node_id: 's2', order: 2, characters: ['UMP9'] },
+        ],
+      },
+      {
+        arc_id: 'l1', arc_key: 'lore_terms', order: 1,
+        characters: ['众人', 'UMP9'],
+        scenes: [{ node_id: 'ls1', order: 1, characters: ['众人'] }],
+      },
+    ],
+  };
+  const editCfg = { aliases: [['UMP9', '9妹'], ['众人', '大家']] };
+  const editTexts = { s1: { text: '莱娜说 hello 众人' }, s2: { text: 'UMP9 waved' }, ls1: { text: 'worldbook' } };
+  const r1 = applyCharacterEdit(editIdx, editCfg, { action: 'rename', from: '莱娜说', to: '莱娜', keepAsAlias: false });
+  assert.equal(r1.targetName, '莱娜');
+  assert.deepEqual(editIdx.arcs[0].scenes[0].characters, ['莱娜', '众人']);
+  const r2 = applyCharacterEdit(editIdx, editCfg, { action: 'merge', sources: ['UMP9'], target: '莱娜', keepAsAlias: true });
+  assert.equal(r2.mergedCount, 1);
+  assert.deepEqual(editIdx.arcs[0].characters, ['莱娜', '众人']);
+  assert.deepEqual(editIdx.arcs[0].scenes[1].characters, ['莱娜']);
+  assert.ok(editCfg.aliases.some(g => g[0] === '莱娜' && g.includes('UMP9') && g.includes('9妹')));
+  const r3 = applyCharacterEdit(editIdx, editCfg, { action: 'delete', names: ['众人'] });
+  assert.equal(r3.deletedCount, 1);
+  assert.deepEqual(editIdx.arcs[0].characters, ['莱娜']);
+  assert.deepEqual(editIdx.arcs[0].scenes[0].characters, ['莱娜']);
+  assert.ok(!editCfg.aliases.some(g => g.includes('众人') || g.includes('大家')));
+  assert.deepEqual(editIdx.arcs[1].characters, ['众人', 'UMP9']);
+  const editedAgent = createBrowserTreeAgent({ id: 'edit-test', config: editCfg, indexData: editIdx, textsData: editTexts });
+  const editedCast = editedAgent.getCharacterIndex({ includeScenes: true }).people;
+  assert.equal(editedCast.length, 1);
+  assert.equal(editedCast[0].name, '莱娜');
+  assert.equal(editedCast[0].sceneCount, 2);
+  assert.throws(() => applyCharacterEdit(editIdx, editCfg, { action: 'rename', from: 'a', to: 'a' }));
+  assert.throws(() => applyCharacterEdit(editIdx, editCfg, { action: 'delete', names: [] }));
+
+  // Character split: re-assigns scenes by text (moved / shared / kept), avoids substring collision, unbinds aliases.
+  const splitIdx = {
+    arcs: [
+      {
+        arc_id: 'a1', arc_key: 'ch1', order: 1,
+        characters: ['莱娜'],
+        scenes: [
+          { node_id: 's1', order: 1, characters: ['莱娜'] },
+          { node_id: 's2', order: 2, characters: ['莱娜'] },
+          { node_id: 's3', order: 3, characters: ['莱娜'] },
+        ],
+      },
+      {
+        arc_id: 'a2', arc_key: 'ch2', order: 2,
+        characters: ['莱娜'],
+        scenes: [{ node_id: 's4', order: 4, characters: ['莱娜'] }],
+      },
+      {
+        arc_id: 'l1', arc_key: 'lore_terms', order: 1,
+        characters: ['莱娜'],
+        scenes: [{ node_id: 'ls1', order: 1, characters: ['莱娜'] }],
+      },
+    ],
+  };
+  const splitCfg = { aliases: [['莱娜', '小莱娜', '9妹']] };
+  const splitTexts = {
+    s1: { text: '莱娜独自巡逻。' },
+    s2: { text: '小莱娜在基地待命。' },
+    s3: { text: '莱娜和9妹一起行动。' },
+    s4: { text: '小莱娜单独完成了任务。' },
+    ls1: { text: '小莱娜词条' },
+  };
+  const rSplit = applyCharacterEdit(
+    splitIdx,
+    splitCfg,
+    { action: 'split', from: '莱娜', target: '小莱娜', targetAliases: ['9妹'] },
+    splitTexts
+  );
+  assert.equal(rSplit.movedScenes, 2);
+  assert.equal(rSplit.sharedScenes, 1);
+  assert.equal(rSplit.keptScenes, 1);
+  assert.deepEqual(splitIdx.arcs[0].scenes[0].characters, ['莱娜']);
+  assert.deepEqual(splitIdx.arcs[0].scenes[1].characters, ['小莱娜']);
+  assert.deepEqual(splitIdx.arcs[0].scenes[2].characters, ['莱娜', '小莱娜']);
+  assert.deepEqual(splitIdx.arcs[0].characters, ['莱娜', '小莱娜']);
+  assert.deepEqual(splitIdx.arcs[1].scenes[0].characters, ['小莱娜']);
+  assert.deepEqual(splitIdx.arcs[1].characters, ['小莱娜']);
+  assert.deepEqual(splitIdx.arcs[2].characters, ['莱娜']);
+  assert.deepEqual(splitCfg.aliases, [['小莱娜', '9妹']]);
+  assert.throws(() => applyCharacterEdit(splitIdx, splitCfg, { action: 'split', from: '莱娜', target: '莱娜' }));
+
+  // Tightened importer cast extraction: keeps repeated speakers & colon speakers, drops narrative phrases.
+  const built = buildNovelCorpusInBrowser({
+    corpusId: 'cast-test',
+    name: 'CastTest',
+    rawText: '第一章 测试\n她忍不住开口，没有立刻回答，一边回头看着，连忙起身转身。\n莱娜说道：“走吧。”\n莱娜笑道：“别担心。”\n克罗丽科：快跟上！\n',
+  });
+  const builtChars = built.indexData.arcs[0].characters;
+  assert.ok(builtChars.includes('莱娜'));
+  assert.ok(builtChars.includes('克罗丽科'));
+  assert.ok(!builtChars.some((c) => /忍不住|没有立刻|一边回头|连忙起身/.test(c)));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lorecodex-wiki-'));
   try {
     const call = (name, args = {}) => JSON.parse(runWikiTool(root, 'lorecodex_wiki_' + name, { wiki_id: 'lan', ...args }));

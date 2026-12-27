@@ -1,5 +1,6 @@
 import { wikiStorageKey, canonStorageKey, canonPage, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles } from './engine/role_wiki.js';
 import { createStoryOracleBridge, executeLocalBookTool, formatTimelineTag, normalizeLookaheadSteps } from './oracle_bridge.js';
+import { createResultProcessorRegistry, deepFreeze, installGlobalApi, normalizeProcessorSettings, projectTurnSnapshot, runResultProcessors } from './engine/result_processors.js';
 
 const stRootUrl = new URL(
     import.meta.url.includes('/scripts/extensions/')
@@ -72,6 +73,7 @@ const {
 const MODULE_NAME = 'st_tree_lore';
 const PROMPT_TAG = 'lorecodex_context';
 const LORESENSE_PROMPT_TAG = 'loresense_worldbook';
+const NO_CORPUS_ID = '__none__';
 
 const defaultSettings = {
     enabled: true,
@@ -114,9 +116,13 @@ const defaultSettings = {
     loreSenseEnabled: false,
     autoQueueMissingCanon: 'off',
     loreSenseMode: 'auto',
-    loreSenseMaxChars: 16000,
+    loreSenseMaxChars: 0,
     loreSenseMaxEntries: 0,
     lookaheadSteps: 2,
+    loreSenseTimeoutMs: 0,
+    loreSenseThreshold: 0.55,
+    loreSenseCrossfire: true,
+    resultProcessors: {},
 };
 
 let corporaCache = [];
@@ -141,11 +147,68 @@ let lastInjectionSnapshot = null;
 // 重生成时只忽略最后一条用户消息之后的回复，前文编辑必须使缓存失效。
 let lastRetrievalCache = null;
 let lastOrchestrationSnapshot = null;
+let dataVersion = 0;
+let requestSeq = 0;
+let retrievalSeq = 0;
+let renderProcessorsPanel = null;
+
+function nextRequestId() {
+    return `lc_req_${Date.now()}_${++requestSeq}`;
+}
+
+function nextRetrievalId() {
+    return `lc_ret_${Date.now()}_${++retrievalSeq}`;
+}
+
+const resultProcessorRegistry = createResultProcessorRegistry({
+    getConfig: () => getSettings().resultProcessors,
+    setConfig: (next) => {
+        const cfg = getSettings();
+        cfg.resultProcessors = normalizeProcessorSettings(next);
+        saveSettingsDebounced();
+    },
+    onChange: () => {
+        try { renderProcessorsPanel?.(); } catch (_) {}
+    },
+});
+installGlobalApi(globalThis, resultProcessorRegistry, {
+    targetWindow: typeof window !== 'undefined' ? window : null,
+});
+if (event_types?.GENERATION_STOPPED) {
+    eventSource?.on?.(event_types.GENERATION_STOPPED, () => {
+        if (activeRetrievalAbort) {
+            try { activeRetrievalAbort.abort(); } catch (_) {}
+        }
+    });
+}
 
 const batchEditors = new WeakMap();
 
+function isExplicitNoCorpus(cfg) {
+    return String(cfg?.corpus || '').trim() === NO_CORPUS_ID;
+}
+
+function resolveConfiguredCorpusId(cfg) {
+    if (isExplicitNoCorpus(cfg)) return '';
+    return String(cfg?.corpus || '').trim();
+}
+
+function resolveActiveCorpusId(cfg) {
+    if (isExplicitNoCorpus(cfg)) return '';
+    return String(cfg?.corpus || (isUsingLocalEngine(cfg) ? localPacksCache[0]?.id : serverDefaultCorpus) || '').trim();
+}
+
+function isNoCorpusConfigured(cfg) {
+    if (isExplicitNoCorpus(cfg)) return true;
+    if (resolveConfiguredCorpusId(cfg)) return false;
+    if (isUsingLocalEngine(cfg)) {
+        return localPacksCache.length === 0 && !lastLocalStorageError;
+    }
+    return Boolean(lastHealthInfo?.ok) && !serverDefaultCorpus && corporaCache.length === 0;
+}
+
 function wikiCorpus(cfg) {
-    return cfg.corpus || (isUsingLocalEngine(cfg) ? localPacksCache[0]?.id : serverDefaultCorpus);
+    return resolveActiveCorpusId(cfg);
 }
 
 function currentWikiKey(ctx, cfg) {
@@ -187,7 +250,7 @@ function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision, pl
         idx,
         String(effective[idx].mes),
         idx === effective.length - 1 ? recentChat : collectRecentChat(effective.slice(0, idx + 1), cfg.recentTurns, cfg.stripTags),
-        (cfg.corpus || serverDefaultCorpus || '').trim(),
+        isExplicitNoCorpus(cfg) ? NO_CORPUS_ID : resolveActiveCorpusId(cfg),
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
         cfg.chatBase || '',
@@ -207,6 +270,9 @@ function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision, pl
         cfg.customPriorityRule || '',
         cfg.stripTags || '',
         plotGuidance || '',
+        cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object'
+            ? Object.keys(cfg.retrievalLimits).sort().map(k => [k, cfg.retrievalLimits[k]])
+            : null,
     ]);
 }
 
@@ -376,16 +442,18 @@ function getSettings() {
         extension_settings[MODULE_NAME] = {
             ...defaultSettings,
             charBindings: {},
+            resultProcessors: {},
         };
     } else {
         for (const [k, v] of Object.entries(defaultSettings)) {
             if (extension_settings[MODULE_NAME][k] === undefined) {
-                extension_settings[MODULE_NAME][k] = k === 'charBindings' ? {} : v;
+                extension_settings[MODULE_NAME][k] = (k === 'charBindings' || k === 'resultProcessors') ? {} : v;
             }
         }
         if (!extension_settings[MODULE_NAME].charBindings || typeof extension_settings[MODULE_NAME].charBindings !== 'object') {
             extension_settings[MODULE_NAME].charBindings = {};
         }
+        extension_settings[MODULE_NAME].resultProcessors = normalizeProcessorSettings(extension_settings[MODULE_NAME].resultProcessors);
     }
     extension_settings[MODULE_NAME].storageMode = normalizeStorageMode(extension_settings[MODULE_NAME].storageMode);
     applyStorageMode(extension_settings[MODULE_NAME]);
@@ -551,7 +619,7 @@ function getLanFallbackBase(rawBase) {
 let onWorkbenchClosedHook = null;
 
 function buildWorkbenchUrls(cfg, { runId = '', corpusId = '', action = '' } = {}) {
-    const cid = String(corpusId || cfg.corpus || serverDefaultCorpus || '').trim();
+    const cid = String(corpusId || resolveActiveCorpusId(cfg) || '').trim();
     const useLocalUi = Boolean(cfg.localMode) || !lastHealthInfo?.ok || (cid && localPacksMap.has(cid) && !corporaCache.some(c => c.id === cid));
     const qEmbed = new URLSearchParams();
     qEmbed.set('embed', '1');
@@ -711,7 +779,7 @@ async function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' 
         const ok = await idbSetMeta('local_api_config', buildLocalApiConfigPayload(cfg), { onlyIfMissing: true });
         if (!ok && typeof toastr !== 'undefined') toastr.warning('未能将旧模型设置写入工作台的 IndexedDB');
     }
-    const cid = String(corpusId || cfg.corpus || serverDefaultCorpus || '').trim();
+    const cid = String(corpusId || resolveActiveCorpusId(cfg) || '').trim();
     const cName = corporaMap.get(cid)?.name || cid || 'LoreCodex';
 
     let backdrop = $('#lorecodex_wb_modal');
@@ -815,8 +883,11 @@ async function refreshLocalPacks() {
         for (const id of fullPackLoadsInflight.keys()) {
             if ((localPacksMap.has(id) || next.has(id)) && !unchanged(id)) fullPackLoadsInflight.delete(id);
         }
-        const cachedId = lastRetrievalCache?.snapshot.corpus_id;
-        if (cachedId && (localPacksMap.has(cachedId) || next.has(cachedId)) && !unchanged(cachedId)) lastRetrievalCache = null;
+        const cachedId = lastRetrievalCache?.snapshot?.corpus_id;
+        if (cachedId && (localPacksMap.has(cachedId) || next.has(cachedId)) && !unchanged(cachedId)) {
+            lastRetrievalCache = null;
+            dataVersion++;
+        }
         localPackStorage = storageMode;
         localPacksCache = rows;
         localPacksMap.clear();
@@ -842,8 +913,8 @@ function isUsingLocalEngine(cfg) {
     return false;
 }
 
-async function getLocalAgent(corpusId, timing) {
-    const id = String(corpusId || '').trim() || (localPacksCache[0]?.id || '');
+async function getLocalAgent(corpusId, timing, { allowFallback = true } = {}) {
+    const id = String(corpusId || '').trim() || (allowFallback ? (localPacksCache[0]?.id || '') : '');
     if (!id || !localPacksMap.has(id)) return null;
     if (localAgentsCache.has(id)) {
         if (timing) timing.agentHit = true;
@@ -968,7 +1039,7 @@ async function fetchCorporaAndHealth(cfg) {
     }
 
     const allIds = [...corporaMap.keys()];
-    if (allIds.length > 0 && (!cfg.corpus || !corporaMap.has(cfg.corpus))) {
+    if (allIds.length > 0 && !isExplicitNoCorpus(cfg) && (!cfg.corpus || !corporaMap.has(cfg.corpus))) {
         cfg.corpus = corporaMap.has(serverDefaultCorpus) ? serverDefaultCorpus : allIds[0];
         saveSettingsDebounced();
     }
@@ -977,7 +1048,7 @@ async function fetchCorporaAndHealth(cfg) {
 
 function getEffectiveFraming(corpusMeta, cfg) {
     const pf = corpusMeta?.prompt_framing || {};
-    const cName = corpusMeta?.name || cfg.corpus || '当前典籍';
+    const cName = corpusMeta?.name || resolveConfiguredCorpusId(cfg) || '当前典籍';
     const rawTag = (cfg.customXmlTag || pf.xml_tag || 'lore_source_reference').trim();
     const xmlTag = rawTag.replace(/[^a-zA-Z0-9_-]/g, '') || 'lore_source_reference';
     const header = (cfg.customHeader || pf.header || `以下为《${cName}》中检索并核实的过往剧情原文与设定片段。请将其作为角色回忆或既有经历自然融入扮演，不要机械复读旁白。`).trim();
@@ -1172,6 +1243,17 @@ function renderLastPreview(cfg) {
         const actLabel = lmSaved.action === 'created' ? '新录' : lmSaved.action === 'merged' ? '合并' : '复用';
         memDetails.push(`手账${actLabel}：《${escHtml(lmSaved.topic)}》`);
     }
+    if (snap.omittedCount) memDetails.push('正文已省略 ' + snap.omittedCount + ' 幕');
+    const procReports = Array.isArray(snap.processorReports) ? snap.processorReports : [];
+    if (procReports.length) {
+        const statusLabels = { ok: '成功', skipped: '跳过', timeout: '超时', error: '错误', aborted: '取消' };
+        const parts = procReports.map((r) => {
+            const st = statusLabels[r.status] || r.status;
+            const extra = r.chars ? ` · +${r.chars}字${r.truncated ? '(截断)' : ''}` : '';
+            return `${escHtml(r.id)}:${st}(${Number(r.ms) || 0}ms${extra})`;
+        });
+        memDetails.push('第三方处理器 · ' + parts.join('、'));
+    }
     const memBlock = memDetails.length
         ? `<div class="lorecodex-muted" style="font-size:0.86em;line-height:1.45;">${memDetails.join(' · ')}</div>`
         : '';
@@ -1213,9 +1295,9 @@ function renderLastPreview(cfg) {
 }
 
 async function executeTreeSearchRequest(cfg, payload, { onProgress = null, signal = null, timer } = {}) {
-    const cid = payload.corpus || cfg.corpus || serverDefaultCorpus || '';
+    const cid = String(payload.corpus || resolveActiveCorpusId(cfg) || '').trim();
     if (isUsingLocalEngine(cfg) || (cid && localPacksMap.has(cid) && !corporaCache.some(c => c.id === cid))) {
-        let localAgent = await getLocalAgent(cid, timer?.phases);
+        let localAgent = await getLocalAgent(cid, timer?.phases, { allowFallback: !isExplicitNoCorpus(cfg) });
         timer?.mark('book');
         if (signal?.aborted) return;
         if (!localAgent && !cid && payload.roleWiki) {
@@ -1245,17 +1327,30 @@ async function executeTreeSearchRequest(cfg, payload, { onProgress = null, signa
     if (resp.headers?.get('content-type')?.includes('application/x-ndjson')) {
         const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
         let pending = '';
+        const processLine = (rawLine) => {
+            const trimmed = rawLine.trim();
+            if (!trimmed) return null;
+            const event = JSON.parse(trimmed);
+            if (event.error) throw new Error(event.error);
+            if (event.result) return event.result;
+            if (event.step) onProgress?.(event.step);
+            return null;
+        };
         try {
             while (true) {
                 const { done, value } = await reader.read();
-                if (done) throw new Error('检索连接提前结束');
+                if (done) {
+                    if (pending.trim()) {
+                        const finalRes = processLine(pending);
+                        if (finalRes) return finalRes;
+                    }
+                    throw new Error('检索连接提前结束');
+                }
                 const lines = (pending + value).split('\n');
                 pending = lines.pop();
                 for (const line of lines) {
-                    const event = JSON.parse(line);
-                    if (event.error) throw new Error(event.error);
-                    if (event.result) return event.result;
-                    if (event.step) onProgress?.(event.step);
+                    const res = processLine(line);
+                    if (res) return res;
                 }
             }
         } finally {
@@ -1271,85 +1366,200 @@ function escapeClosingXmlTag(text, xmlTag) {
     return String(text || '').replace(new RegExp(`</\\s*${safeTag}\\s*>`, 'gi'), `&lt;/${xmlTag}&gt;`);
 }
 
-async function runTreeRetrieval(cfg, ctx, recentChat, {
-    query,
-    onDemand,
-    sessionRecall,
-    externalRecall,
-    clear,
+async function commitTurnResult({
+    base,
+    cfg,
+    turnCtx,
+    cacheHit = false,
     cacheKey = '',
-    signal,
-    chatIdAtStart = '',
-    wikiKey,
-    wiki,
-    memory,
-    fastRecallBundle = null,
-    forPrePlot = false,
-    plotGuidance = '',
+    dataFallbackNote = false,
+    searchFailed = false,
     carry = [],
-    timer = null,
-    onProgress = updateRetrievalProgress,
-    getTimeoutReason = null,
+    clear,
 }) {
-    const depth = normalizeDepth(cfg.depth);
-    const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
-    const corpusMeta = corporaMap.get(corpusId) || null;
+    const {
+        ctrl = null,
+        signal = null,
+        requestId = nextRequestId(),
+        generationType = 'unknown',
+        userFloor = null,
+        targetFloor = null,
+        swipeId = null,
+        chatIdAtStart = '',
+        wikiKey = '',
+        corpusAtStart = '',
+        maxOrderAtStart = null,
+        dataVersionAtStart = dataVersion,
+    } = turnCtx || {};
+
+    const isStillValid = () => {
+        if (signal?.aborted) return false;
+        if (ctrl && activeRetrievalAbort !== ctrl) return false;
+        const liveCfg = getSettings();
+        if (!liveCfg.enabled) return false;
+        const liveCtx = getContext();
+        if ((liveCtx?.chatId ?? '') !== chatIdAtStart) return false;
+        if (currentWikiKey(liveCtx, liveCfg) !== wikiKey) return false;
+        if (wikiCorpus(liveCfg) !== corpusAtStart) return false;
+        if (normalizeMaxOrder(liveCfg.maxOrder) !== maxOrderAtStart) return false;
+        if (dataVersion !== dataVersionAtStart) return false;
+        return true;
+    };
+
+    if (!isStillValid()) return { agentHandled: true, ok: false, skip: true, promptText: '' };
+
+    const started = new Map();
+    let procResult = { blocks: [], reports: [], totalChars: 0, aborted: false };
+    const hasShareable = (base.baseScenes?.length || 0) > 0 || (base.baseCharacters?.length || 0) > 0;
+    const allowEmptyRun = !hasShareable && base.allowRunOnEmpty === true;
+    if ((hasShareable && resultProcessorRegistry.hasAuthorized())
+        || (allowEmptyRun && resultProcessorRegistry.hasAuthorized({ emptyHit: true }))) {
+        try {
+            const turn = projectTurnSnapshot({
+                requestId,
+                retrievalId: base.retrievalId,
+                chatId: chatIdAtStart || null,
+                corpusId: base.corpusId,
+                generationType,
+                userFloor,
+                targetFloor,
+                swipeId,
+                cacheHit,
+                query: base.query,
+                maxOrder: base.maxOrder,
+                scenes: base.baseScenes,
+                characters: base.baseCharacters,
+            });
+            procResult = await runResultProcessors({
+                registry: resultProcessorRegistry,
+                started,
+                turn,
+                signal,
+            });
+        } catch (_) {
+            procResult = { blocks: [], reports: [], totalChars: 0, aborted: Boolean(signal?.aborted) };
+        }
+    }
+
+    let committed = false;
+    let accepted = [];
+    let omitted = new Set();
+    try {
+        if (procResult.aborted || !isStillValid()) return { agentHandled: true, ok: false, skip: true, promptText: '' };
+
+        let finalPromptText = base.basePromptText;
+        let quietText = null;
+        if (procResult.blocks.length) {
+            try {
+                // A later processor may have waited while the user revoked an earlier one.
+                accepted = procResult.blocks.filter(block => resultProcessorRegistry.isAuthorized(started.get(block.id)));
+                const assemble = (processorSections) => {
+                    const ids = new Set(processorSections.flatMap(block =>
+                        resultProcessorRegistry.canOmit(started.get(block.id)) ? block.omitSceneIds || [] : []));
+                    const { text } = assembleUnifiedPrompt({
+                        framing: base.framing,
+                        data: base.dataForAssemble,
+                        omittedSceneIds: ids,
+                        cfg,
+                        wikiPages: base.wikiPages,
+                        worldbookEntries: base.worldbookEntries,
+                        processorSections,
+                        escapeClosingXmlTag,
+                    });
+                    return { text, ids };
+                };
+                if (accepted.length) {
+                    const main = assemble(accepted);
+                    finalPromptText = main.text;
+                    omitted = main.ids;
+                    const inherited = accepted.filter(block => block.inheritOnQuiet);
+                    if (inherited.length !== accepted.length) {
+                        quietText = inherited.length ? assemble(inherited).text : base.basePromptText;
+                    }
+                }
+            } catch {
+                accepted = [];
+                omitted.clear();
+                finalPromptText = base.basePromptText;
+                quietText = null;
+            }
+        }
+
+        lastInjectionSnapshot = {
+            ...base.snapshot,
+            skip: !finalPromptText,
+            reused: cacheHit,
+            timing: cacheHit ? null : base.snapshot.timing,
+            prompt_chars: finalPromptText.length,
+            omittedCount: omitted.size,
+            processorReports: procResult.reports,
+        };
+
+        if (!cacheHit && cacheKey && !searchFailed) {
+            lastRetrievalCache = {
+                key: cacheKey,
+                snapshot: base.snapshot,
+                chatId: chatIdAtStart,
+                cleanQuery: base.query,
+                wikiKey, corpusAtStart, maxOrderAtStart, dataVersionAtStart,
+                fallback: dataFallbackNote,
+                pendingPlotReuse: Boolean(turnCtx?.forPrePlot),
+                base,
+            };
+        }
+
+        if (lastRetrievalCache?.base === base) {
+            lastRetrievalCache.promptText = finalPromptText;
+            lastRetrievalCache.skip = !finalPromptText;
+        }
+
+        const depth = normalizeDepth(cfg.depth);
+        clearLoreSenseInjection();
+        if (finalPromptText) {
+            pendingQuietPrompt = quietText === null ? null : { text: quietText, depth, chatId: chatIdAtStart };
+            setExtensionPrompt(PROMPT_TAG, finalPromptText, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
+            committed = true;
+        } else {
+            clear();
+        }
+        if (carry.length) consumeCarry(cfg, carry);
+        return { agentHandled: true, ok: true, reused: cacheHit, skip: !finalPromptText, promptText: finalPromptText, snapshot: lastInjectionSnapshot };
+    } finally {
+        if (started.size) {
+            const ids = committed ? [...new Set(base.baseScenes.map(s => s.nodeId))] : [];
+            const keptSceneIds = ids.filter(id => !omitted.has(id));
+            const omittedSceneIds = ids.filter(id => omitted.has(id));
+            for (const { id, onCommit } of started.values()) {
+                if (!onCommit) continue;
+                const receipt = deepFreeze({
+                    requestId, retrievalId: base.retrievalId, committed,
+                    appendAccepted: committed && accepted.some(block => block.id === id),
+                    keptSceneIds, omittedSceneIds,
+                });
+                try { Promise.resolve(onCommit(receipt)).catch(() => {}); } catch {}
+            }
+        }
+    }
+}
+
+async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey = '', signal, chatIdAtStart = '', wikiKey, wiki, memory, characterMetaMap = null, fastRecallBundle = null, forPrePlot = false, plotGuidance = '', onProgress = updateRetrievalProgress, getTimeoutReason = null, carry, timer, turnCtx = null }) {
+    const corpusId = resolveActiveCorpusId(cfg);
+    const corpusMeta = corpusId ? (corporaMap.get(corpusId) || null) : null;
     const maxOrder = normalizeMaxOrder(cfg.maxOrder);
     const fastRecall = fastRecallBundle?.fastRecall || null;
     const rawFastWorldbookEntries = Array.isArray(fastRecallBundle?.worldbookEntries) ? fastRecallBundle.worldbookEntries : [];
     const lookaheadSteps = normalizeLookaheadSteps(cfg.lookaheadSteps, 2);
     const fateDirectorArc = oracleBridge.readFateDirectorActiveArc(ctx);
+    const noCorpusPassThrough = isNoCorpusConfigured(cfg) && !wiki;
 
     let data;
-    try {
-        data = await executeTreeSearchRequest(cfg, {
-            corpus: corpusId || undefined,
-            query,
-            onDemand,
-            sessionRecall: sessionRecall?.length ? sessionRecall : undefined,
-            recentChat,
-            sceneAnchor: {
-                charName: ctx?.name2 || '',
-                userName: ctx?.name1 || '旅人',
-                pov: cfg.pov || '',
-            },
-            maxScenes: normalizeMaxScenes(cfg.maxScenes),
-            maxTurns: normalizeMaxTurns(cfg.maxTurns),
-            maxOrder: maxOrder === null ? undefined : maxOrder,
-            pov: cfg.pov || '',
-            apiConfig: buildApiConfig(cfg),
-            includeHorizon: true,
-            lookaheadSteps,
-            ...(plotGuidance ? { plotGuidance } : {}),
-            ...(fateDirectorArc ? { fateDirectorArc } : {}),
-            ...(fastRecall ? { fastRecall } : {}),
-            ...(wiki ? { roleWiki: { pages: wiki.pages, allowDraft: wiki.allowDraft, session: wiki.session, canon: wiki.canon } } : {}),
-            ...((forPrePlot || sessionRecall?.length) ? { disableMemoryWrite: true } : {}),
-        }, {
-            onProgress: (d) => {
-                if (!signal?.aborted) {
-                    onProgress({ ...d, ms: (d.ms || 0) + (fastRecallBundle?.senseMs || 0) });
-                }
-            },
-            signal,
-            timer,
-        });
-        if (!data && signal?.aborted) {
-            throw signal.reason || new Error('检索已中止');
-        }
-        if (timer && timer.phases.book == null) timer.mark('remote');
-    } catch (err) {
-        const timeoutReason = typeof getTimeoutReason === 'function' ? getTimeoutReason() : '';
-        if (signal?.aborted && !timeoutReason) return { agentHandled: false, ok: false, skip: true, promptText: '' };
-        timer?.mark('failed');
-        const errMsg = timeoutReason || err?.message || String(err);
-        console.warn('[LoreCodex] tree-search failed:', errMsg);
-        if (typeof toastr !== 'undefined') toastr.warning(`LoreCodex 检索失败: ${escHtml(errMsg)}`);
+    let searchFailed = false;
+    if (noCorpusPassThrough) {
         data = {
-            corpus_id: corpusId,
-            corpus_name: corpusMeta?.name || corpusId,
+            corpus_id: '',
+            corpus_name: '',
             skip: true,
-            reason: timeoutReason || `检索请求异常: ${errMsg}`,
+            reason: '未配置书库',
             took_ms: 0,
             turns: 0,
             max_order: maxOrder || null,
@@ -1357,10 +1567,59 @@ async function runTreeRetrieval(cfg, ctx, recentChat, {
             scenes: [],
             outlines: [],
         };
-        if (!carry.length) {
-            clear();
-            lastInjectionSnapshot = data;
-            return { agentHandled: false, ok: false, skip: true, promptText: '' };
+    } else {
+        try {
+            data = await executeTreeSearchRequest(cfg, {
+                corpus: corpusId || undefined,
+                query,
+                onDemand,
+                sessionRecall: sessionRecall?.length ? sessionRecall : undefined,
+                recentChat,
+                sceneAnchor: {
+                    charName: ctx?.name2 || '',
+                    userName: ctx?.name1 || '旅人',
+                    pov: cfg.pov || '',
+                },
+                maxScenes: normalizeMaxScenes(cfg.maxScenes),
+                maxTurns: normalizeMaxTurns(cfg.maxTurns),
+                maxOrder: maxOrder === null ? undefined : maxOrder,
+                pov: cfg.pov || '',
+                apiConfig: buildApiConfig(cfg),
+                includeHorizon: true,
+                lookaheadSteps,
+                ...(plotGuidance ? { plotGuidance } : {}),
+                ...(fateDirectorArc ? { fateDirectorArc } : {}),
+                ...(fastRecall ? { fastRecall } : {}),
+                ...(wiki ? { roleWiki: { pages: wiki.pages, allowDraft: wiki.allowDraft, session: wiki.session, canon: wiki.canon } } : {}),
+                ...((forPrePlot || sessionRecall?.length) ? { disableMemoryWrite: true } : {}),
+            }, { onProgress: (d) => { if (!signal?.aborted) onProgress({ ...d, ms: (d.ms || 0) + (fastRecallBundle?.senseMs || 0) }); }, signal, timer });
+            if (!data && signal?.aborted) throw signal.reason || new Error('检索已中止');
+            if (timer && timer.phases.book == null) timer.mark('remote');
+        } catch (err) {
+            const timeoutReason = getTimeoutReason?.() || '';
+            if (signal?.aborted && !timeoutReason) return { agentHandled: false, ok: false, skip: true, promptText: '' };
+            searchFailed = true;
+            timer.mark('failed');
+            const errMsg = timeoutReason || err?.message || String(err);
+            console.warn('[LoreCodex] tree-search failed:', errMsg);
+            if (typeof toastr !== 'undefined') toastr.warning(`LoreCodex 检索失败: ${escHtml(errMsg)}`);
+            data = {
+                corpus_id: corpusId,
+                corpus_name: corpusMeta?.name || corpusId,
+                skip: true,
+                reason: timeoutReason || `检索请求异常: ${errMsg}`,
+                took_ms: 0,
+                turns: 0,
+                max_order: maxOrder || null,
+                run_id: '',
+                scenes: [],
+                outlines: [],
+            };
+            if (!carry.length) {
+                clear();
+                lastInjectionSnapshot = data;
+                return { agentHandled: false, ok: false, skip: true, promptText: '' };
+            }
         }
     }
     // Guard against CHAT_CHANGED race: drop stale results if user switched chats while retrieval was in flight.
@@ -1437,7 +1696,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, {
         }
     }
     const extra = [];
-    if (carry.length && carryScope === carryKey(cfg)) {
+    if (!noCorpusPassThrough && carry.length && carryScope === carryKey(cfg)) {
         const local = isUsingLocalEngine(cfg);
         const server = getServerBase(cfg);
         // Zero explicitly disables the default cutoff. The engine still enforces its hard cap.
@@ -1460,15 +1719,14 @@ async function runTreeRetrieval(cfg, ctx, recentChat, {
             extra.push({ ...sc, present: terms.some(t => text.includes(t.toLowerCase())) });
         }
         if (carry.some(id => carriedNodes.has(id) && !extra.some(s => s.node_id === id))) {
-            toastr.warning('部分原幕无法读取或超出当前进度，已跳过。');
+            if (typeof toastr !== 'undefined') toastr.warning('部分原幕无法读取或超出当前进度，已跳过。');
         }
         if (extra.length) {
             traceSteps.push({ stage: 'tool', ms: data.took_ms || 0, summary: '手选携带 · ' + extra.map(s => s.node_id).join('、') });
         }
     }
     if (!extra.length && !wikiPages.length && !finalWorldbookEntries.length && (data.skip || (!scenes.length && !chunks.length && !outlines.length && !data.guide))) {
-        consumeCarry(cfg, carry);
-        lastInjectionSnapshot = {
+        const emptySnap = {
             ...wikiInfo,
             corpus_id: data.corpus_id || corpusId,
             corpus_name: data.corpus_name || corpusMeta?.name || corpusId,
@@ -1481,28 +1739,49 @@ async function runTreeRetrieval(cfg, ctx, recentChat, {
             scenes: [],
             outlines: [],
         };
-        lastRetrievalCache = cacheKey ? {
-            key: cacheKey,
-            chatId: chatIdAtStart,
-            cleanQuery: query,
-            promptText: '',
-            skip: true,
-            fallback: Boolean(data.fallback_note),
-            snapshot: lastInjectionSnapshot,
-            pendingPlotReuse: Boolean(forPrePlot),
-        } : null;
+        const activeMeta = corporaMap.get(data.corpus_id || corpusId) || corpusMeta;
+        const effectiveMaxOrder = limit !== undefined ? limit : maxOrder;
+        const emptyBase = {
+            retrievalId: nextRetrievalId(),
+            corpusId: data.corpus_id || corpusId,
+            query,
+            maxOrder: effectiveMaxOrder,
+            framing: getEffectiveFraming(activeMeta, cfg),
+            dataForAssemble: { max_order: data.max_order, scenes: [] },
+            wikiPages: [],
+            worldbookEntries: [],
+            basePromptText: '',
+            baseHasContent: false,
+            baseWorldbookCount: 0,
+            baseScenes: [],
+            baseCharacters: [],
+            allowRunOnEmpty: !searchFailed && !data.fallback_note,
+            snapshot: emptySnap,
+        };
         console.debug(`[LoreCodex] skipped (${data.took_ms}ms): ${data.reason || 'no hit'}`);
-        clear();
-        clearLoreSenseInjection();
-        return { agentHandled: true, ok: true, skip: true, promptText: '' };
+        return await commitTurnResult({
+            base: emptyBase,
+            cfg,
+            turnCtx,
+            cacheHit: false,
+            cacheKey,
+            dataFallbackNote: Boolean(data.fallback_note),
+            searchFailed,
+            carry,
+            clear,
+        });
     }
 
     const activeMeta = corporaMap.get(data.corpus_id || corpusId) || corpusMeta;
     const framing = getEffectiveFraming(activeMeta, cfg);
-    const mergedScenes = [...extra, ...(data.skip ? [] : scenes.filter(s => !extra.some(e => e.node_id === s.node_id)))];
+    const taggedCarry = extra.map((s) => ({ ...s, _lcSource: 'carry' }));
+    const taggedRetrieved = (data.skip ? [] : scenes.filter(s => !extra.some(e => e.node_id === s.node_id)))
+        .map((s) => ({ ...s, _lcSource: 'retrieved' }));
+    const mergedScenes = [...taggedCarry, ...taggedRetrieved];
+    const dataForAssemble = { ...(data.skip ? { max_order: data.max_order } : data), scenes: mergedScenes };
     const assembled = assembleUnifiedPrompt({
         framing,
-        data: { ...(data.skip ? { max_order: data.max_order } : data), scenes: mergedScenes },
+        data: dataForAssemble,
         cfg,
         wikiPages,
         worldbookEntries: finalWorldbookEntries,
@@ -1510,7 +1789,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, {
     });
     const promptText = assembled.text;
 
-    lastInjectionSnapshot = {
+    const baseSnapshot = {
         ...wikiInfo,
         corpus_id: data.corpus_id || corpusId,
         corpus_name: data.corpus_name || activeMeta?.name || corpusId,
@@ -1526,26 +1805,49 @@ async function runTreeRetrieval(cfg, ctx, recentChat, {
         run_id: data.run_id || '',
         prompt_chars: promptText.length,
     };
-    lastRetrievalCache = cacheKey ? {
-        key: cacheKey,
-        chatId: chatIdAtStart,
-        cleanQuery: query,
-        promptText,
-        skip: !assembled.hasContent,
-        fallback: Boolean(data.fallback_note),
-        snapshot: lastInjectionSnapshot,
-        pendingPlotReuse: Boolean(forPrePlot),
-    } : null;
+
+    const effectiveMaxOrder = limit !== undefined ? limit : maxOrder;
+    const projectedBase = projectTurnSnapshot({
+        requestId: '',
+        retrievalId: '',
+        chatId: chatIdAtStart || null,
+        corpusId: data.corpus_id || corpusId,
+        query,
+        maxOrder: effectiveMaxOrder,
+        scenes: mergedScenes,
+        wikiPages,
+        characterMetaMap: characterMetaMap instanceof Map ? characterMetaMap : new Map(),
+    });
+    const baseRecord = {
+        retrievalId: nextRetrievalId(),
+        corpusId: data.corpus_id || corpusId,
+        query,
+        maxOrder: effectiveMaxOrder,
+        framing,
+        dataForAssemble,
+        wikiPages,
+        worldbookEntries: finalWorldbookEntries,
+        basePromptText: promptText,
+        baseHasContent: assembled.hasContent,
+        baseWorldbookCount: assembled.worldbookCount,
+        baseScenes: projectedBase.scenes,
+        baseCharacters: projectedBase.characters,
+        allowRunOnEmpty: !searchFailed && !data.fallback_note,
+        snapshot: baseSnapshot,
+    };
 
     console.log(`[LoreCodex] Unified inject [${data.corpus_id}] ${mergedScenes.length} scenes, ${wikiPages.length} wiki, ${assembled.worldbookCount} worldbook (${data.took_ms}ms, turns=${data.turns})`, data.trace);
-    clearLoreSenseInjection();
-    if (promptText) {
-        setExtensionPrompt(PROMPT_TAG, promptText, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
-    } else {
-        clear();
-    }
-    consumeCarry(cfg, carry);
-    return { agentHandled: true, ok: true, skip: !assembled.hasContent, promptText };
+    return await commitTurnResult({
+        base: baseRecord,
+        cfg,
+        turnCtx,
+        cacheHit: false,
+        cacheKey,
+        dataFallbackNote: Boolean(data.fallback_note),
+        searchFailed,
+        carry,
+        clear,
+    });
 }
 
 /** 用户原话里明确要求引用原文时，按精确查原文处理。 */
@@ -1556,19 +1858,30 @@ function normalizeDepth(v) {
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 1;
 }
 
+// An empty quiet prompt means every section opted out. null means leave the slot alone.
+let pendingQuietPrompt = null;
+
 function clearInjection(cfg) {
+    pendingQuietPrompt = null;
     setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, normalizeDepth(cfg?.depth), false, extension_prompt_roles.SYSTEM);
 }
 
-function applyCachedRetrieval(cfg, cached, clear) {
-    lastInjectionSnapshot = { ...cached.snapshot, reused: true, timing: null };
+function cachedTurnMatches(cached, cfg, ctx) {
+    return cached && cached.chatId === (ctx?.chatId ?? '') && cached.wikiKey === currentWikiKey(ctx, cfg)
+        && cached.corpusAtStart === wikiCorpus(cfg) && cached.maxOrderAtStart === normalizeMaxOrder(cfg.maxOrder)
+        && cached.dataVersionAtStart === dataVersion;
+}
+
+async function replayCachedRetrieval(cfg, cached, clear, signal, generationType, msgs) {
+    const ctx = getContext();
+    const turnCtx = {
+        signal, requestId: nextRequestId(), generationType, ...resolveTurnFloorMeta(ctx, ctx?.chat?.length ? ctx.chat : msgs, generationType),
+        chatIdAtStart: ctx?.chatId ?? '', wikiKey: currentWikiKey(ctx, cfg), corpusAtStart: wikiCorpus(cfg),
+        maxOrderAtStart: normalizeMaxOrder(cfg.maxOrder), dataVersionAtStart: dataVersion,
+    };
+    const result = await commitTurnResult({ base: cached.base, cfg, turnCtx, cacheHit: true, clear });
     renderLastPreview(cfg);
-    clearLoreSenseInjection();
-    if (cached.skip || !cached.promptText) {
-        clear();
-    } else {
-        setExtensionPrompt(PROMPT_TAG, cached.promptText, extension_prompt_types.IN_CHAT, normalizeDepth(cfg.depth), false, extension_prompt_roles.SYSTEM);
-    }
+    return result;
 }
 
 function decisionMemoryActive() {
@@ -1600,19 +1913,30 @@ async function loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall) 
     ]);
     const memory = session?.enabled ? { key: sessionKey, stored: session, state: sessionState(msgs, session) } : null;
     const cardWiki = stored?.enabled && (stored.pages?.length || stored.allowDraft) ? stored : null;
-    const roles = activeCardRoles(adapted, normalizeMaxOrder(cfg.maxOrder));
+    const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+    const roles = activeCardRoles(adapted, maxOrder);
     // People handed to the native lorebook must not be injected a second time from the shared original.
     const handed = new Set((adapted?.roles || []).filter(p => p.native).map(p => p.name));
+    const canonProfiles = archive?.enabled ? archive.profiles.filter(p => !handed.has(p.name)) : [];
+    const characterMetaMap = new Map();
+    for (const r of roles) {
+        characterMetaMap.set(r.id, { name: r.entityId || r.title, kind: 'adaptation' });
+    }
+    for (const profile of canonProfiles) {
+        const page = canonPage(profile, { maxOrder });
+        if (page) characterMetaMap.set(page.id, { name: profile.name, kind: 'canon' });
+    }
     const wiki = memory || archive?.enabled || roles.length ? {
         ...cardWiki, pages: [...(cardWiki?.pages || []), ...roles], session: memory?.state.priorItems,
         adaptationRevision: roles.length || handed.size ? adapted.revision : undefined,
-        canon: archive?.enabled ? archive.profiles.filter(p => !handed.has(p.name)) : undefined, canonRevision: archive?.revision,
+        canon: archive?.enabled ? canonProfiles : undefined, canonRevision: archive?.revision,
     } : cardWiki;
-    return { wikiKey, wiki, memory, archive };
+    return { wikiKey, wiki, memory, archive, characterMetaMap };
 }
 
 function getActiveCorpusAliases(cfg) {
-    const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
+    const corpusId = resolveActiveCorpusId(cfg);
+    if (!corpusId) return {};
     const meta = corporaMap.get(corpusId);
     if (meta?.aliases && typeof meta.aliases === 'object') return meta.aliases;
     const cachedAgent = localAgentsCache.get(corpusId);
@@ -1642,6 +1966,34 @@ function buildPrePlotMessages(ctx, userMessage, hasExistingUserMessage = false) 
     ];
 }
 
+function resolveTurnFloorMeta(ctx, msgs, generationType) {
+    const hasRealChat = Array.isArray(ctx?.chat) && ctx.chat.length > 0 && msgs === ctx.chat;
+    if (!hasRealChat) {
+        return { userFloor: null, targetFloor: null, swipeId: null };
+    }
+    let userFloor = null;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i];
+        if (m && m.is_user && !m.is_system && m.mes) {
+            userFloor = i;
+            break;
+        }
+    }
+    let targetFloor = null;
+    let swipeId = null;
+    if (generationType === 'swipe' || generationType === 'regenerate' || generationType === 'continue') {
+        const lastIdx = msgs.length - 1;
+        const lastMsg = lastIdx >= 0 ? msgs[lastIdx] : null;
+        if (lastMsg && !lastMsg.is_user && !lastMsg.is_system) {
+            targetFloor = lastIdx;
+            if (Number.isSafeInteger(lastMsg.swipe_id) && lastMsg.swipe_id >= 0) {
+                swipeId = lastMsg.swipe_id;
+            }
+        }
+    }
+    return { userFloor, targetFloor, swipeId };
+}
+
 let activeRetrievalAbort = null;
 const RETRIEVAL_IDLE_TIMEOUT_MS = 180000;
 const RETRIEVAL_MAX_TIMEOUT_MS = 600000;
@@ -1665,18 +2017,9 @@ async function runLoreRetrieval(chat, signal, {
         const ctx = getContext();
         const chatIdAtStart = ctx?.chatId ?? '';
         if (!forPrePlot && isAutoRewriteTurn(ctx, chat)) {
-            if (lastRetrievalCache && lastRetrievalCache.chatId === chatIdAtStart) {
+            if (cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
                 lastRetrievalCache.pendingPlotReuse = false;
-                applyCachedRetrieval(cfg, lastRetrievalCache, clear);
-                console.log('[LoreCodex] Reused current turn retrieval during Auto-Rewrite');
-                return {
-                    ok: true,
-                    agentHandled: true,
-                    reused: true,
-                    skip: Boolean(lastRetrievalCache.skip),
-                    promptText: lastRetrievalCache.promptText || '',
-                    snapshot: lastInjectionSnapshot,
-                };
+                return await replayCachedRetrieval(cfg, lastRetrievalCache, clear, signal, preloaded?.turnCtx?.generationType || 'unknown', chat);
             }
             console.log('[LoreCodex] Skipped duplicate search during Auto-Rewrite');
             return { ok: true, agentHandled: true, reused: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
@@ -1687,24 +2030,15 @@ async function runLoreRetrieval(chat, signal, {
             : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : [])));
         const { query, onDemand, sessionRecall, externalRecall } = preloaded?.input || buildRetrievalInput(msgs, cfg.stripTags);
         if (!query) {
-            if (!forPrePlot && lastRetrievalCache?.pendingPlotReuse && lastRetrievalCache.chatId === chatIdAtStart) {
+            if (!forPrePlot && lastRetrievalCache?.pendingPlotReuse && cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
                 lastRetrievalCache.pendingPlotReuse = false;
-                applyCachedRetrieval(cfg, lastRetrievalCache, clear);
-                console.log('[LoreCodex] Reused pre-plot retrieval for injected generation');
-                return {
-                    ok: true,
-                    agentHandled: true,
-                    reused: true,
-                    skip: Boolean(lastRetrievalCache.skip),
-                    promptText: lastRetrievalCache.promptText || '',
-                    snapshot: lastInjectionSnapshot,
-                };
+                return await replayCachedRetrieval(cfg, lastRetrievalCache, clear, signal, preloaded?.turnCtx?.generationType || 'unknown', chat);
             }
             clear();
             return { ok: true, agentHandled: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
         }
         const recentChat = collectRecentChat(msgs, cfg.recentTurns, cfg.stripTags);
-        const { wikiKey, wiki, memory, archive } = preloaded?.wikiState || await loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall);
+        const { wikiKey, wiki, memory, archive, characterMetaMap } = preloaded?.wikiState || await loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall);
         if (signal?.aborted || currentWikiKey(getContext(), cfg) !== wikiKey || (getContext()?.chatId ?? '') !== chatIdAtStart) {
             return { ok: false, agentHandled: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
         }
@@ -1712,6 +2046,18 @@ async function runLoreRetrieval(chat, signal, {
             ? fastRecallBundle.worldbookEntries.map((e) => e.id).join(',')
             : '';
         const carry = preloaded?.carry || [];
+        const turnCtx = preloaded?.turnCtx || {
+            ctrl: null,
+            signal,
+            requestId: nextRequestId(),
+            generationType: 'unknown',
+            ...resolveTurnFloorMeta(ctx, msgs, 'unknown'),
+            chatIdAtStart,
+            wikiKey,
+            corpusAtStart: wikiCorpus(cfg),
+            maxOrderAtStart: normalizeMaxOrder(cfg.maxOrder),
+            dataVersionAtStart: dataVersion,
+        };
         const plotGuidance = collectActivePlotGuidanceString(ctx);
         const wikiRevTuple = [wiki?.revision, wiki?.adaptationRevision, archive?.contentRevision ?? wiki?.canonRevision, memory?.state.hash, wiki?.session, externalRecall, fastWbSig];
         const cacheKey = carry.length ? '' : retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevTuple, plotGuidance);
@@ -1722,7 +2068,7 @@ async function runLoreRetrieval(chat, signal, {
             !forPrePlot
             && !carry.length
             && lastRetrievalCache?.pendingPlotReuse
-            && lastRetrievalCache.chatId === chatIdAtStart
+            && cachedTurnMatches(lastRetrievalCache, cfg, ctx)
             && (
                 (cacheKey && lastRetrievalCache.key === cacheKey)
                 || (fallbackCoreKey && lastRetrievalCache.key === fallbackCoreKey)
@@ -1731,18 +2077,8 @@ async function runLoreRetrieval(chat, signal, {
         );
         if (matchedPrePlot || (cfg.reuseOnReroll !== false && !lastRetrievalCache?.fallback && cacheKey && lastRetrievalCache?.key === cacheKey)) {
             lastRetrievalCache.pendingPlotReuse = Boolean(forPrePlot);
-            applyCachedRetrieval(cfg, lastRetrievalCache, clear);
-            console.log(matchedPrePlot
-                ? '[LoreCodex] Reused pre-plot retrieval for main generation'
-                : '[LoreCodex] Reused the previous retrieval (same user message)');
-            return {
-                ok: true,
-                agentHandled: true,
-                reused: true,
-                skip: Boolean(lastRetrievalCache.skip),
-                promptText: lastRetrievalCache.promptText || '',
-                snapshot: lastInjectionSnapshot,
-            };
+            return await commitTurnResult({ base: lastRetrievalCache.base, cfg, turnCtx, cacheHit: true,
+                cacheKey, carry: [], clear });
         }
         lastRetrievalCache = null;
         if (!retrievalProgress.el) startRetrievalProgress(cfg);
@@ -1759,6 +2095,8 @@ async function runLoreRetrieval(chat, signal, {
             wikiKey,
             wiki,
             memory,
+            characterMetaMap,
+            turnCtx,
             fastRecallBundle,
             forPrePlot,
             plotGuidance,
@@ -1808,8 +2146,10 @@ async function runLoreRetrieval(chat, signal, {
 }
 
 const LORESENSE_DEFAULT_DEPTH = 3;
-const LORESENSE_DEFAULT_MAX_CHARS = 16000;
+const LORESENSE_DEFAULT_MAX_CHARS = 0;
 const LORESENSE_DEFAULT_MAX_ENTRIES = 0;
+const LORESENSE_DEFAULT_TIMEOUT_MS = 0;
+const LORESENSE_DEFAULT_THRESHOLD = 0.55;
 const LORESENSE_DEFAULT_VIBE_FLOOR = 0.25;
 
 function normalizeNonNegInt(val, fallback) {
@@ -1817,6 +2157,13 @@ function normalizeNonNegInt(val, fallback) {
     const n = Number(val);
     if (!Number.isFinite(n) || n < 0) return fallback;
     return Math.floor(n);
+}
+
+function normalizeLoreSenseThreshold(val, fallback = LORESENSE_DEFAULT_THRESHOLD) {
+    if (val === '' || val === null || val === undefined) return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0 || n > 1) return fallback;
+    return Number(n.toFixed(2));
 }
 const LORESENSE_SOURCE_LABELS = {
     keyword: '关键词',
@@ -1980,7 +2327,7 @@ async function loadActiveStWorldbookBooks(ctx) {
             const skillCacheKey = `loresense_skill_cache:${name}`;
             const cachedSkillMap = await idbGetMeta(skillCacheKey, {}).catch(() => ({}));
             const mergedEntries = typeof mergeCachedSkillMeta === 'function'
-                ? mergeCachedSkillMeta(parsed.entries || [], cachedSkillMap)
+                ? mergeCachedSkillMeta(parsed.entries || [], cachedSkillMap, { skillV2: true })
                 : (parsed.entries || []);
             books.push({
                 name,
@@ -2073,8 +2420,14 @@ async function runLoreSenseWorldbook(chat, type, signal, { wiki = null, maxOrder
             runtimeState,
             config: {
                 mode: wikiOnlyLocal ? 'local' : (cfg.loreSenseMode || 'auto'),
+                decisionV2: true,
+                singleQuestion: 'graded',
+                decisionThreshold: normalizeLoreSenseThreshold(cfg.loreSenseThreshold, LORESENSE_DEFAULT_THRESHOLD),
+                crossfire: cfg.loreSenseCrossfire !== false,
+                compactSkill: true,
                 aliases,
                 vibeFloor: LORESENSE_DEFAULT_VIBE_FLOOR,
+                timeoutMs: normalizeNonNegInt(cfg.loreSenseTimeoutMs, LORESENSE_DEFAULT_TIMEOUT_MS),
                 bypassCache: cfg.reuseOnReroll === false,
                 decisionBase: cfg.decisionBase || '',
                 decisionKeys: cfg.decisionKeys || '',
@@ -2238,9 +2591,11 @@ async function openCorpusResearch(corpus, cfg, stored) {
 }
 
 async function createCorpusResearch(corpus, canonKey, archive, maxOrder, local, server) {
-    const { openResearchJob, openBatchResearchQueue } = await import('./canon_jobs.js');
+    const { openResearchJob, openBatchResearchQueue, draftWriter } = await import('./canon_jobs.js');
     let research = await openResearchJob({
         key: 'research:' + canonKey, maxOrder, load: idbGetMeta, save: idbSetMeta,
+        onStopped: draftWriter(archive, canonKey, idbSetMeta),
+        draftFor: name => archive.drafts?.find(p => p.name === name),
         request: async (state, signal) => {
             const current = getSettings();
             if (wikiCorpus(current) !== corpus || isUsingLocalEngine(current) !== local ||
@@ -2257,16 +2612,6 @@ async function createCorpusResearch(corpus, canonKey, archive, maxOrder, local, 
     const batchQueue = await openBatchResearchQueue({
         key: 'canon_queue:' + JSON.stringify(corpus), job: research, load: idbGetMeta, save: idbSetMeta,
         getPrior: name => archive.profiles.find(p => p.name === name),
-        onComplete: async ({ name, facts, card, audit, lockedSections }) => {
-            const drafts = archive.drafts || [];
-            if (drafts.some(p => p.name === name)) throw new Error('已有同名待审阅档案，请先处理。');
-            const next = { ...archive, revision: archive.revision + 1,
-                drafts: [...drafts, { name, facts, card, audit, lockedSections }] };
-            if (!await idbSetMeta(canonKey, next, { expectedRevision: archive.revision })) {
-                throw new Error('待审阅档案保存失败，请重新打开。');
-            }
-            Object.assign(archive, next);
-        },
     });
     // Reopened dialogs share the active queue's draft identities and job between requests.
     if (batchQueue) {
@@ -2362,18 +2707,13 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
         const ctx = getContext();
         const chatIdAtStart = ctx?.chatId ?? '';
 
+        const generationType = typeof type === 'string' && type.trim() ? type.trim() : 'unknown';
+        const requestId = nextRequestId();
+        const dataVersionAtStart = dataVersion;
         if (!forPrePlot && isAutoRewriteTurn(ctx, chat)) {
-            if (lastRetrievalCache && lastRetrievalCache.chatId === chatIdAtStart) {
+            if (cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
                 lastRetrievalCache.pendingPlotReuse = false;
-                applyCachedRetrieval(cfg, lastRetrievalCache, clear);
-                console.log('[LoreCodex] Reused current turn retrieval during Auto-Rewrite');
-                return {
-                    ok: true,
-                    reused: true,
-                    skip: Boolean(lastRetrievalCache.skip),
-                    promptText: lastRetrievalCache.promptText || '',
-                    snapshot: lastInjectionSnapshot,
-                };
+                return await replayCachedRetrieval(cfg, lastRetrievalCache, clear, ctrl.signal, type, chat);
             }
             console.log('[LoreCodex] Skipped duplicate search during Auto-Rewrite');
             return { ok: true, reused: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
@@ -2382,22 +2722,13 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
         const msgs = forPrePlot
             ? (Array.isArray(chat) ? chat : [])
             : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []));
+        const floorMeta = resolveTurnFloorMeta(ctx, msgs, generationType);
         const input = buildRetrievalInput(msgs, cfg.stripTags);
         const carry = !forPrePlot && carryScope === carryKey(cfg) ? [...carriedNodes.keys()] : [];
-        if (!forPrePlot && !carry.length && lastRetrievalCache?.pendingPlotReuse && lastRetrievalCache.chatId === chatIdAtStart) {
+        if (!forPrePlot && !carry.length && lastRetrievalCache?.pendingPlotReuse && cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
             if (!input.query || (lastRetrievalCache.cleanQuery && input.query === lastRetrievalCache.cleanQuery)) {
                 lastRetrievalCache.pendingPlotReuse = false;
-                applyCachedRetrieval(cfg, lastRetrievalCache, clear);
-                console.log(input.query
-                    ? '[LoreCodex] Reused pre-plot retrieval for main generation'
-                    : '[LoreCodex] Reused pre-plot retrieval for injected generation');
-                return {
-                    ok: true,
-                    reused: true,
-                    skip: Boolean(lastRetrievalCache.skip),
-                    promptText: lastRetrievalCache.promptText || '',
-                    snapshot: lastInjectionSnapshot,
-                };
+                return await replayCachedRetrieval(cfg, lastRetrievalCache, clear, ctrl.signal, type, chat);
             }
         }
 
@@ -2428,9 +2759,22 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
 
         // Stage 2: Tree Agent unified decision + single prompt assembly.
         timer.mark('world');
+        const turnCtx = {
+            forPrePlot,
+            ctrl,
+            signal: ctrl.signal,
+            requestId,
+            generationType,
+            ...floorMeta,
+            chatIdAtStart,
+            wikiKey: wikiState.wikiKey,
+            corpusAtStart: wikiCorpus(cfg),
+            maxOrderAtStart: normalizeMaxOrder(cfg.maxOrder),
+            dataVersionAtStart,
+        };
         const retrievalRes = await runLoreRetrieval(chat, ctrl.signal, {
             fastRecallBundle,
-            preloaded: { msgs, input, wikiState, carry, timer },
+            preloaded: { msgs, input, wikiState, carry, timer, turnCtx },
             forPrePlot,
             onProgress: onProgressWithKeepalive,
             getTimeoutReason: () => (activeRetrievalAbort === ctrl ? timeoutReason : ''),
@@ -2441,15 +2785,22 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
 
         // Graceful fallback: if Tree Agent failed/skipped due to empty query or network error while LoreSense succeeded, inject worldbook fallback.
         if (!retrievalRes.agentHandled && !ctrl.signal.aborted && fastRecallBundle?.formattedFallback?.text) {
-            loreSenseHadInjection = true;
-            setExtensionPrompt(
-                LORESENSE_PROMPT_TAG,
-                fastRecallBundle.formattedFallback.text,
-                extension_prompt_types.IN_CHAT,
-                fastRecallBundle.formattedFallback.depth,
-                false,
-                extension_prompt_roles.SYSTEM,
-            );
+            const liveCfg = getSettings();
+            const liveChatId = getContext()?.chatId ?? '';
+            if (liveCfg.enabled
+                && liveChatId === chatIdAtStart
+                && wikiCorpus(liveCfg) === turnCtx.corpusAtStart
+                && normalizeMaxOrder(liveCfg.maxOrder) === turnCtx.maxOrderAtStart) {
+                loreSenseHadInjection = true;
+                setExtensionPrompt(
+                    LORESENSE_PROMPT_TAG,
+                    fastRecallBundle.formattedFallback.text,
+                    extension_prompt_types.IN_CHAT,
+                    fastRecallBundle.formattedFallback.depth,
+                    false,
+                    extension_prompt_roles.SYSTEM,
+                );
+            }
         }
 
         if (!forPrePlot && !ctrl.signal.aborted && wikiState.archive?.enabled &&
@@ -3555,7 +3906,20 @@ if (eventSource && typeof eventSource.on === 'function' && event_types?.CHAT_CHA
 }
 
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
-    if (type === 'quiet') return;
+    if (type === 'quiet') {
+        const cfg = getSettings();
+        if (!cfg.enabled) {
+            clearInjection(cfg);
+            return;
+        }
+        const pending = pendingQuietPrompt;
+        if (pending) {
+            pendingQuietPrompt = null;
+            const sameChat = (getContext()?.chatId ?? '') === pending.chatId;
+            setExtensionPrompt(PROMPT_TAG, sameChat ? pending.text : '', extension_prompt_types.IN_CHAT, pending.depth, false, extension_prompt_roles.SYSTEM);
+        }
+        return;
+    }
     await runUnifiedTurnPipeline(chat, { type });
 };
 // 供数据库剧情推进、故事神谕（Story Oracle）及 SillyTavern-Auto-Rewrite 协同调用（纯原著检索与写作风格参考提供方）。
@@ -3684,6 +4048,8 @@ jQuery(async () => {
         $('#lorecodex_loresense_mode').val(validLsModes.has(cfg.loreSenseMode) ? cfg.loreSenseMode : 'auto');
         $('#lorecodex_loresense_max_chars').val(normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS));
         $('#lorecodex_loresense_max_entries').val(normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES));
+        $('#lorecodex_loresense_threshold').val(normalizeLoreSenseThreshold(cfg.loreSenseThreshold, LORESENSE_DEFAULT_THRESHOLD));
+        $('#lorecodex_loresense_crossfire').prop('checked', cfg.loreSenseCrossfire !== false);
         $('#lorecodex_corpus').val(cfg.corpus || '');
         $('#lorecodex_lookahead_steps').val(normalizeLookaheadSteps(cfg.lookaheadSteps, 2));
         const needsApi = !String(cfg.chatBase || '').trim() || (isUsingLocalEngine(cfg) && !String(cfg.chatKey || '').trim());
@@ -3853,19 +4219,62 @@ jQuery(async () => {
         const sel = $('#lorecodex_corpus').empty();
         const entries = [...corporaMap.values()];
         if (!entries.length) {
-            sel.append(`<option value="${escHtml(cfg.corpus || '')}">${escHtml(cfg.corpus || '（暂无书库，点下方打开大面板导入）')}</option>`);
+            const label = isExplicitNoCorpus(cfg) ? '（不使用书库 · 仅世界书/处理器）' : (cfg.corpus || '（暂无书库，点下方打开大面板导入）');
+            sel.append(`<option value="${escHtml(cfg.corpus || '')}">${escHtml(label)}</option>`);
         } else {
             for (const c of entries) {
                 sel.append(`<option value="${escHtml(c.id)}">${escHtml(c.name)} (${Number(c.stats?.arcs) || 0}卷)</option>`);
             }
-            if (cfg.corpus && corporaMap.has(cfg.corpus)) sel.val(cfg.corpus);
+            sel.append(`<option value="${NO_CORPUS_ID}">（不使用书库 · 仅世界书/处理器）</option>`);
+            if (isExplicitNoCorpus(cfg)) sel.val(NO_CORPUS_ID);
+            else if (cfg.corpus && corporaMap.has(cfg.corpus)) sel.val(cfg.corpus);
         }
         renderStaticLlmWidget();
         updateBindingButton();
     };
 
+    const syncActiveCharBindingFields = ({ maxOrder = false, pov = false } = {}) => {
+        const charKey = getActiveCharKey();
+        const b = charKey ? cfg.charBindings?.[charKey] : null;
+        if (!b || b.corpus !== cfg.corpus) return;
+        if (maxOrder) b.maxOrder = normalizeMaxOrder(cfg.maxOrder);
+        if (pov) b.pov = cfg.pov || '';
+    };
+
     let unboundBaseline = null;
+    const applyActiveCharBinding = ({ persist = true } = {}) => {
+        const previous = [cfg.corpus, normalizeMaxOrder(cfg.maxOrder), cfg.pov || ''];
+        const changed = () => previous[0] !== cfg.corpus || previous[1] !== normalizeMaxOrder(cfg.maxOrder) || previous[2] !== (cfg.pov || '');
+        const charKey = getActiveCharKey();
+        const b = charKey ? cfg.charBindings?.[charKey] : null;
+        if (b) {
+            if (!unboundBaseline) {
+                unboundBaseline = { corpus: cfg.corpus, maxOrder: normalizeMaxOrder(cfg.maxOrder), pov: cfg.pov || '' };
+            }
+            if (b.corpus !== undefined && (b.corpus === NO_CORPUS_ID || !corporaMap.size || corporaMap.has(b.corpus))) {
+                cfg.corpus = b.corpus;
+            }
+            if (b.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(b.maxOrder);
+            if (b.pov !== undefined) cfg.pov = b.pov;
+            const didChange = changed();
+            if (persist && didChange) saveSettingsDebounced();
+            return didChange;
+        }
+        if (unboundBaseline) {
+            // Restore pre-binding defaults so a bound character's corpus/gate does not leak into unbound characters.
+            cfg.corpus = unboundBaseline.corpus;
+            cfg.maxOrder = unboundBaseline.maxOrder;
+            cfg.pov = unboundBaseline.pov;
+            unboundBaseline = null;
+            const didChange = changed();
+            if (persist && didChange) saveSettingsDebounced();
+            return didChange;
+        }
+        return false;
+    };
+
     eventSource.on(event_types.CHAT_CHANGED, () => {
+        dataVersion++;
         carriedNodes.clear();
         renderCarry(cfg);
         document.getElementById('lorecodex_wiki_dialog')?.close();
@@ -3882,39 +4291,9 @@ jQuery(async () => {
         oracleBridge.onChatChanged();
         renderLastPreview(cfg);
         renderLoreSensePreview();
-        const charKey = getActiveCharKey();
-        const b = charKey ? cfg.charBindings?.[charKey] : null;
-        if (b) {
-            if (!unboundBaseline) {
-                unboundBaseline = { corpus: cfg.corpus, maxOrder: normalizeMaxOrder(cfg.maxOrder), pov: cfg.pov || '' };
-            }
-            const nextCorpus = b.corpus !== undefined ? b.corpus : cfg.corpus;
-            const nextMaxOrder = b.maxOrder !== undefined ? normalizeMaxOrder(b.maxOrder) : cfg.maxOrder;
-            const nextPov = b.pov !== undefined ? b.pov : cfg.pov;
-            const bindingChanged = nextCorpus !== cfg.corpus || nextMaxOrder !== cfg.maxOrder || nextPov !== cfg.pov;
-            cfg.corpus = nextCorpus;
-            cfg.maxOrder = nextMaxOrder;
-            cfg.pov = nextPov;
-            if (bindingChanged) {
-                saveSettingsDebounced();
-                syncUiFromCfg();
-                renderStaticLlmWidget();
-            }
-        } else if (unboundBaseline) {
-            // Restore pre-binding defaults so a bound character's corpus/gate does not leak into unbound characters.
-            const nextCorpus = unboundBaseline.corpus;
-            const nextMaxOrder = unboundBaseline.maxOrder;
-            const nextPov = unboundBaseline.pov;
-            const restoredChanged = nextCorpus !== cfg.corpus || nextMaxOrder !== cfg.maxOrder || nextPov !== cfg.pov;
-            cfg.corpus = nextCorpus;
-            cfg.maxOrder = nextMaxOrder;
-            cfg.pov = nextPov;
-            unboundBaseline = null;
-            if (restoredChanged) {
-                saveSettingsDebounced();
-                syncUiFromCfg();
-                renderStaticLlmWidget();
-            }
+        if (applyActiveCharBinding()) {
+            syncUiFromCfg();
+            renderStaticLlmWidget();
         }
         updateBindingButton();
     });
@@ -3927,6 +4306,7 @@ jQuery(async () => {
             if (v === 'on' || v === '1' || v === 'true') cfg.enabled = true;
             else if (v === 'off' || v === '0' || v === 'false') cfg.enabled = false;
             else cfg.enabled = !cfg.enabled;
+            if (!cfg.enabled) clearInjection(cfg);
             saveSettingsDebounced();
             $('#lorecodex_enabled').prop('checked', cfg.enabled);
             toastr.info(`LoreCodex 树检索：${cfg.enabled ? '已开启' : '已关闭'}`);
@@ -3967,6 +4347,7 @@ jQuery(async () => {
             cfg.maxOrder = raw === 'default' || raw === 'auto'
                 ? null
                 : (raw === 'off' || raw === 'none' || raw === '0' ? 0 : normalizeMaxOrder(raw));
+            syncActiveCharBindingFields({ maxOrder: true });
             saveSettingsDebounced();
             syncUiFromCfg();
             const label = cfg.maxOrder > 0 ? '序 <= ' + cfg.maxOrder : (cfg.maxOrder === 0 ? '已关闭（全库开放）' : '跟随书库默认');
@@ -3981,6 +4362,7 @@ jQuery(async () => {
         returns: '检索视角角色名',
         callback: (_args, value) => {
             cfg.pov = String(value || '').trim();
+            syncActiveCharBindingFields({ pov: true });
             saveSettingsDebounced();
             syncUiFromCfg();
             toastr.info(`LoreCodex 检索视角：${escHtml(cfg.pov || '（无）')}`);
@@ -4198,10 +4580,23 @@ jQuery(async () => {
                                         <span>条数上限</span>
                                         <input id="lorecodex_loresense_max_entries" type="number" min="0" step="1" class="text_pole" placeholder="0=不限" />
                                     </label>
+                                    <label class="lorecodex-ls-limit-field" title="决策模型语义触发阈值（0~1，搭配同场交火推荐 0.55~0.60）">
+                                        <span>触发阈值</span>
+                                        <input id="lorecodex_loresense_threshold" type="number" min="0" max="1" step="0.05" class="text_pole" placeholder="0.55" />
+                                    </label>
                                 </div>
+                                <label class="lorecodex-row" style="gap:6px;align-items:center;margin-top:4px;cursor:pointer;" title="条目超过单批（16条）时，将初筛高分候选汇合进同一批再打一次分，显著减少误触">
+                                    <input id="lorecodex_loresense_crossfire" type="checkbox" ${cfg.loreSenseCrossfire !== false ? 'checked' : ''} />
+                                    <span>二阶段同场交火精筛</span>
+                                </label>
                                 <div class="lorecodex-muted">每轮上限填 0 表示不限。</div>
                             </details>
                         </div>
+                    </details>
+                    <details id="lorecodex_processors_box" class="lorecodex-adv" style="display:none;">
+                        <summary id="lorecodex_processors_summary">第三方处理器</summary>
+                        <div class="lorecodex-muted">已注册的伴随扩展默认启用，可将本轮允许注入的原幕片段与人物资料传入该扩展及其辅助模型，可随时在此手动关闭（注意：同页扩展共享浏览器运行环境，此开关仅控制 LoreCodex 是否主动传参，并非安全沙箱）。</div>
+                        <div id="lorecodex_processors_list"></div>
                     </details>
                 </div>
 
@@ -4238,6 +4633,7 @@ jQuery(async () => {
             const isCurrent = () => corpus === wikiCorpus(cfg) && key === currentWikiKey(getContext(), cfg) && chatId === getContext()?.chatId;
             if (!isCurrent()) return;
             const invalidate = () => {
+                dataVersion++;
                 activeRetrievalAbort?.abort();
                 lastRetrievalCache = lastInjectionSnapshot = null;
                 clearInjection(cfg);
@@ -4280,10 +4676,10 @@ jQuery(async () => {
                 },
                 archive, corpus, research, batchQueue, maxOrder, readScene,
                 canonDraft: snap?.wikiKey === key && snap.canonRevision === archive?.revision ? snap.canonDraft : null,
-                saveArchive: async (enabled, profiles, resolvedDraft) => {
+                saveArchive: async (enabled, profiles, resolvedDraft, replacement) => {
                     if (!isCurrent()) throw new Error('聊天已切换，请重新打开。');
-                    const next = { enabled, profiles, revision: archive.revision + 1, contentRevision: archive.revision + 1,
-                        drafts: (archive.drafts || []).filter(p => p !== resolvedDraft) };
+                    const next = { lastDraftCheckpoint: archive.lastDraftCheckpoint, enabled, profiles, revision: archive.revision + 1, contentRevision: archive.revision + 1,
+                        drafts: (archive.drafts || []).filter(p => p !== resolvedDraft).concat(replacement ? [replacement] : []) };
                     if (profiles.length > 150 || new TextEncoder().encode(JSON.stringify(profiles)).length > 350000) throw new Error('原作档案容量已满。');
                     if (!await idbSetMeta(canonKey, next, { expectedRevision: archive.revision })) throw new Error('原作档案已变化或保存失败，请重新打开。');
                     Object.assign(archive, next);
@@ -4328,8 +4724,9 @@ jQuery(async () => {
                     if (isCurrent()) invalidate();
                 },
             });
-        } catch (e) { toastr.error(e.message); }
+        } catch (e) { if (typeof toastr !== 'undefined') toastr.error(escHtml(e?.message || String(e))); }
     });
+    applyActiveCharBinding({ persist: false });
     renderConnStatus(initialOk);
     renderCorpusDropdown();
     syncUiFromCfg();
@@ -4455,6 +4852,7 @@ jQuery(async () => {
 
     $('#lorecodex_enabled').on('change', function () {
         cfg.enabled = $(this).prop('checked');
+        if (!cfg.enabled) clearInjection(cfg);
         renderCarry(cfg);
         saveSettingsDebounced();
     });
@@ -4474,6 +4872,60 @@ jQuery(async () => {
         }
         saveSettingsDebounced();
     });
+    const renderProcessorsList = () => {
+        const outer = $('#lorecodex_processors_box');
+        const box = $('#lorecodex_processors_list');
+        const summary = $('#lorecodex_processors_summary');
+        const items = resultProcessorRegistry.list();
+        if (outer.length) outer.toggle(items.length > 0);
+        if (summary.length) {
+            if (!items.length) {
+                summary.text('第三方处理器');
+            } else {
+                const enabledCount = items.filter((i) => i.enabled).length;
+                const disabledCount = items.length - enabledCount;
+                const parts = [];
+                if (enabledCount) parts.push(`${enabledCount} 已启用`);
+                if (disabledCount) parts.push(`${disabledCount} 已停用`);
+                summary.text(`第三方处理器（${parts.join(' · ')}）`);
+            }
+        }
+        if (!box.length) return;
+        if (!items.length) {
+            box.html('<div class="lorecodex-muted">暂无已注册的第三方处理器。</div>');
+            return;
+        }
+        const statusLabels = { ok: '成功', skipped: '跳过', timeout: '超时', error: '错误', aborted: '取消' };
+        box.html(items.map((item) => {
+            const st = item.lastStatus
+                ? `${statusLabels[item.lastStatus.status] || item.lastStatus.status} · ${Number(item.lastStatus.ms) || 0}ms${item.lastStatus.chars ? ` · +${item.lastStatus.chars}字${item.lastStatus.truncated ? '(截断)' : ''}` : ''}`
+                : '尚未运行';
+            const modeTag = (item.runOnEmpty ? ' · 含零命中' : '') + (item.inheritOnQuiet ? '' : ' · 静默不继承');
+            const timeoutLabel = item.timeoutMs > 0 ? `超时 ${item.timeoutMs}ms` : '不限时';
+            return `<div class="lorecodex-conn-bar" style="align-items:flex-start;gap:8px;margin-top:6px;">
+                <div style="min-width:0;flex:1;">
+                    <div><strong>${escHtml(item.label)}</strong> <code>${escHtml(item.id)}</code></div>
+                    <div class="lorecodex-muted">${timeoutLabel} · 优先级 ${item.priority}${modeTag} · 最近：${escHtml(st)}</div>
+                    ${item.canOmitScenes ? `<label><input type="checkbox" class="lorecodex-proc-omit" data-proc-id="${escHtml(item.id)}" ${item.allowOmitScenes ? 'checked' : ''} /> 允许省略已处理原幕（仅自动检索）</label>` : ''}
+                </div>
+                <label class="lorecodex-switch" title="开启后向该处理器传入本轮允许注入的资料">
+                    <input type="checkbox" class="lorecodex-proc-toggle" data-proc-id="${escHtml(item.id)}" ${item.enabled ? 'checked' : ''} />
+                    <span class="lorecodex-switch-track"></span>
+                    <span class="lorecodex-switch-label">${item.enabled ? '已启用' : '已停用'}</span>
+                </label>
+            </div>`;
+        }).join(''));
+        box.find('.lorecodex-proc-omit').on('change', function () {
+            resultProcessorRegistry.setOmissionAllowed(this.dataset.procId, this.checked);
+        });
+        box.find('.lorecodex-proc-toggle').on('change', function () {
+            const id = String(this.dataset.procId || '');
+            const enabled = $(this).prop('checked');
+            resultProcessorRegistry.setEnabled(id, enabled);
+        });
+    };
+    renderProcessorsPanel = renderProcessorsList;
+    renderProcessorsList();
 
     $('#lorecodex_loresense_enabled').on('change', function () {
         cfg.loreSenseEnabled = $(this).prop('checked');
@@ -4505,6 +4957,20 @@ jQuery(async () => {
         cfg.loreSenseMaxEntries = next;
         $(this).val(next);
         saveSettingsDebounced();
+    });
+
+    $('#lorecodex_loresense_threshold').on('change', function () {
+        const next = normalizeLoreSenseThreshold($(this).val(), LORESENSE_DEFAULT_THRESHOLD);
+        cfg.loreSenseThreshold = next;
+        $(this).val(next);
+        saveSettingsDebounced();
+        clearLoreSenseSwipeCache?.();
+    });
+
+    $('#lorecodex_loresense_crossfire').on('change', function () {
+        cfg.loreSenseCrossfire = Boolean($(this).prop('checked'));
+        saveSettingsDebounced();
+        clearLoreSenseSwipeCache?.();
     });
 
     let loreSenseSkillAbort = null;
@@ -4548,6 +5014,7 @@ jQuery(async () => {
                 const res = await generateWorldbookSkillMeta({
                     entries: book.entries,
                     existingCache: book.cachedSkillMap,
+                    skillV2: true,
                     llmCfg: apiCfg,
                     signal: ctrl.signal,
                     onBatchSaved: async (nextCache) => {
@@ -4622,18 +5089,21 @@ jQuery(async () => {
         const cur = cfg.charBindings?.[charKey];
         if (cur && cur.corpus === cfg.corpus) {
             delete cfg.charBindings[charKey];
+            unboundBaseline = null;
             saveSettingsDebounced();
             updateBindingButton();
             if (typeof toastr !== 'undefined') toastr.info(`已解除「${escHtml(charKey)}」的专属书库绑定`);
         } else {
+            const boundCorpus = isExplicitNoCorpus(cfg) ? NO_CORPUS_ID : (cfg.corpus || serverDefaultCorpus || '');
             cfg.charBindings[charKey] = {
-                corpus: cfg.corpus || serverDefaultCorpus || '',
+                corpus: boundCorpus,
                 maxOrder: normalizeMaxOrder(cfg.maxOrder),
                 pov: cfg.pov || '',
             };
             saveSettingsDebounced();
             updateBindingButton();
-            if (typeof toastr !== 'undefined') toastr.success(`已将当前书库绑定给「${escHtml(charKey)}」`);
+            const bindLabel = boundCorpus === NO_CORPUS_ID ? '「不使用书库」' : '当前书库';
+            if (typeof toastr !== 'undefined') toastr.success(`已将${bindLabel}绑定给「${escHtml(charKey)}」`);
         }
     });
 
@@ -4670,7 +5140,9 @@ jQuery(async () => {
             const localCfg = await idbGetMeta('local_api_config', null);
             if (localCfg && typeof localCfg === 'object') {
                 applySharedApiConfig(cfg, localCfg, { overwrite: true });
-                if (localCfg.defaultCorpus && corporaMap.has(localCfg.defaultCorpus)) cfg.corpus = localCfg.defaultCorpus;
+                if (!isExplicitNoCorpus(cfg) && (!cfg.corpus || !corporaMap.has(cfg.corpus)) && localCfg.defaultCorpus && corporaMap.has(localCfg.defaultCorpus)) {
+                    cfg.corpus = localCfg.defaultCorpus;
+                }
             }
         }
         saveSettingsDebounced();
@@ -4687,15 +5159,22 @@ jQuery(async () => {
     window.addEventListener('message', async (ev) => {
         const iframe = document.getElementById('lorecodex_wb_iframe');
         if (!iframe || ev.source !== iframe.contentWindow) return;
+        if (!iframe.src || iframe.src === 'about:blank') return;
+        let expectedOrigin = '';
+        try {
+            expectedOrigin = new URL(iframe.src, window.location?.href || window.location?.origin).origin;
+        } catch {
+            return;
+        }
+        if (!expectedOrigin || expectedOrigin === 'null' || ev.origin !== expectedOrigin) return;
         const msg = ev.data;
         if (!msg || typeof msg !== 'object') return;
-        const targetOrigin = ev.origin && ev.origin !== 'null' ? ev.origin : window.location.origin;
+        const targetOrigin = expectedOrigin;
 
         if (msg.type === 'lorecodex:carry') {
-            if (ev.origin !== new URL(iframe.src).origin) return;
             ev.source.postMessage({ type: 'lorecodex:carry-state', ...updateCarry(cfg, msg) }, targetOrigin);
         } else if (msg.type === 'lorecodex:open-canon') {
-            if (ev.origin !== new URL(iframe.src).origin || msg.corpusId !== wikiCorpus(cfg) ||
+            if (msg.corpusId !== wikiCorpus(cfg) ||
                 typeof msg.name !== 'string' || !msg.name.trim() || msg.name.length > 48) return;
             $('#lorecodex_canon_open').trigger('click', [msg.name]);
         } else if (msg.type === 'lorecodex:st-get-settings') {
@@ -4705,7 +5184,10 @@ jQuery(async () => {
             const prevLocalMode = cfg.localMode;
             const prevStorageMode = normalizeStorageMode(cfg.storageMode);
             const prevServer = cfg.ragServer;
-            if (p.enabled !== undefined) cfg.enabled = Boolean(p.enabled);
+            if (p.enabled !== undefined) {
+                cfg.enabled = Boolean(p.enabled);
+                if (!cfg.enabled) clearInjection(cfg);
+            }
             if (p.localMode !== undefined) cfg.localMode = Boolean(p.localMode);
             if (p.storageMode !== undefined) cfg.storageMode = normalizeStorageMode(p.storageMode);
             applySharedApiConfig(cfg, p, {
@@ -4720,6 +5202,9 @@ jQuery(async () => {
             if (p.recentTurns !== undefined) cfg.recentTurns = Math.max(1, Number(p.recentTurns) || 5);
             if (p.depth !== undefined) cfg.depth = Math.max(0, Number(p.depth) || 0);
             if (p.pov !== undefined) cfg.pov = String(p.pov || '').trim();
+            if (p.maxOrder !== undefined || p.pov !== undefined) {
+                syncActiveCharBindingFields({ maxOrder: p.maxOrder !== undefined, pov: p.pov !== undefined });
+            }
             if (p.reuseOnReroll !== undefined) cfg.reuseOnReroll = Boolean(p.reuseOnReroll);
             if (p.retrieveBeforePlot !== undefined) cfg.retrieveBeforePlot = Boolean(p.retrieveBeforePlot);
             if (p.customXmlTag !== undefined) cfg.customXmlTag = String(p.customXmlTag || '');

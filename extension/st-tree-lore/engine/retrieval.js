@@ -1,5 +1,5 @@
 // ---- Directory-level Obi Vector Index (zero-chunking) + CJK BM25 + RRF ----
-import { mergeRequestHeaders, fetchWithStCorsProxyFallback } from './llm_stream.js';
+import { mergeRequestHeaders, fetchWithStCorsProxyFallback, isPayloadLimitMessage, isSplittableLimitError } from './llm_stream.js';
 
 export function buildSceneObiText(arc, scene) {
     const parts = [];
@@ -618,7 +618,7 @@ export function resolveOptionalLimit(val, fallback) {
     return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
-export async function requestSceneRerank(query, documents, rerankCfg = {}, { signal = null, timeoutMs = 30000, fetchImpl = fetch } = {}) {
+export async function requestSceneRerank(query, documents, rerankCfg = {}, { signal = null, timeoutMs = 0, fetchImpl = fetch } = {}) {
     const q = String(query || '').trim();
     const docCap = resolveOptionalLimit(rerankCfg?.retrievalLimits?.rerankDocMaxChars ?? rerankCfg?.rerankDocMaxChars, 2000);
     const docs = Array.isArray(documents)
@@ -660,7 +660,8 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
     const onAbort = () => controller.abort();
     if (signal?.aborted) throw new Error('检索请求已中止');
     signal?.addEventListener?.('abort', onAbort, { once: true });
-    const timer = setTimeout(() => controller.abort(), Math.max(200, Number(timeoutMs) || 30000));
+    const effTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Math.floor(Number(timeoutMs)) : 0;
+    const timer = effTimeoutMs > 0 ? setTimeout(() => controller.abort(), effTimeoutMs) : null;
     try {
         const res = await fetchWithStCorsProxyFallback(fetchImpl, endpoint, {
             method: 'POST',
@@ -676,7 +677,9 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
         });
         const rawText = await res.text();
         if (!res.ok) {
-            throw new Error(`Rerank API ${res.status}: ${rawText.slice(0, 180)}`);
+            const err = new Error(`Rerank API ${res.status}: ${rawText.slice(0, 180)}`);
+            err.status = res.status;
+            throw err;
         }
         const payload = JSON.parse(rawText);
         const rawList = Array.isArray(payload?.results)
@@ -700,7 +703,7 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
         }
         return out;
     } finally {
-        clearTimeout(timer);
+        if (timer !== null) clearTimeout(timer);
         signal?.removeEventListener?.('abort', onAbort);
     }
 }
@@ -708,23 +711,37 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
 // ---- Zero-Vector High-Concurrency Engines: Gemini Decisions (3-Pool) & Chunked Rerank ----
 
 const DEFAULT_DECISION_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+const DEFAULT_BATCH_CONCURRENCY = 4;
+
+async function mapWithConcurrency(items, concurrency, fn, signal = null) {
+    if (!Array.isArray(items) || !items.length) return [];
+    const limit = Number.isFinite(concurrency) && concurrency > 0
+        ? Math.min(Math.floor(concurrency), items.length)
+        : items.length;
+    const results = new Array(items.length);
+    let nextIdx = 0;
+    let firstErr = null;
+    const worker = async () => {
+        while (!firstErr) {
+            if (signal?.aborted) {
+                throw signal.reason || Object.assign(new Error('检索请求已中止'), { name: 'AbortError' });
+            }
+            const idx = nextIdx++;
+            if (idx >= items.length) break;
+            try {
+                results[idx] = await fn(items[idx], idx);
+            } catch (err) {
+                if (!firstErr) firstErr = err;
+                throw err;
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: limit }, () => worker()));
+    return results;
+}
 const DEFAULT_SYSTEMONE_ENDPOINT = 'https://api.subq.ai/v1/systemone';
 const DEFAULT_DECISION_MODEL = 'gemini-decision-1';
 const DEFAULT_SYSTEMONE_MODEL = 'subq-snap-1.3';
-
-function isSplittableLimitError(err) {
-    const st = Number(err?.status || 0);
-    const msg = String(err?.message || '');
-    if (st === 413) return true;
-    if (st === 429) return Boolean(err?.isTokenLimit) || /token|tpm|too large|exceed/i.test(msg);
-    if (st === 400 || st === 422) {
-        if (/unknown parameter|api.?key|unrecognized|not found|invalid.*model|permission|unauthorized/i.test(msg)) {
-            return false;
-        }
-        return true;
-    }
-    return false;
-}
 
 async function runWithAutoSplit(items, runSingleBatch, signal = null, depth = 0) {
     try {
@@ -732,8 +749,12 @@ async function runWithAutoSplit(items, runSingleBatch, signal = null, depth = 0)
     } catch (err) {
         if (signal?.aborted) throw err;
         const st = Number(err?.status || 0);
-        // Cap 429 splits at depth < 2 (at most 4 chunks) so an exhausted-quota key never triggers a 2N-1 429 storm.
-        const allowedByDepth = st === 429 ? depth < 2 : true;
+        // Cap 429 (depth < 2) and 5xx (depth < 3, batch >= 4) splits so an exhausted or down server never triggers a 2N-1 storm.
+        const allowedByDepth = st === 429
+            ? depth < 2
+            : st >= 500
+                ? (depth < 3 && items.length >= 4)
+                : true;
         if (isSplittableLimitError(err) && allowedByDepth && items.length > 1) {
             const mid = Math.ceil(items.length / 2);
             const [left, right] = await Promise.all([
@@ -1081,7 +1102,7 @@ export async function requestGeminiDecisions(
                 }
                 if (res.status === 429) {
                     const raw429 = await res.text().catch(() => '');
-                    const isTokenLimit = /input token|token.*limit|too large|exceed/i.test(raw429);
+                    const isTokenLimit = isPayloadLimitMessage(raw429);
                     const err429 = new Error(`Gemini Decisions rate limited (429)${raw429 ? ': ' + raw429.slice(0, 140) : ''}`);
                     err429.status = 429;
                     err429.isTokenLimit = isTokenLimit;
@@ -1131,6 +1152,7 @@ export async function runDecisionPoolSearch(
         bm25Hits = [],
         extraSceneIds = [],
         retrievalLimits = null,
+        maxConcurrency = undefined,
         skipArcPrefilter = false,
         limit = 10,
         maxPerArc = 4,
@@ -1146,6 +1168,7 @@ export async function runDecisionPoolSearch(
     }
 
     const lim = retrievalLimits && typeof retrievalLimits === 'object' ? retrievalLimits : {};
+    const effectiveConcurrency = resolveOptionalLimit(lim.maxConcurrency ?? maxConcurrency, DEFAULT_BATCH_CONCURRENCY);
     const effectiveMaxPerArc = lim.maxPerArc !== undefined && lim.maxPerArc !== '' && lim.maxPerArc !== null
         ? resolveOptionalLimit(lim.maxPerArc, maxPerArc)
         : maxPerArc;
@@ -1179,12 +1202,14 @@ export async function runDecisionPoolSearch(
 
     const directFullScene = Boolean(skipArcPrefilter);
 
-    // Shot 1: parallel noul across pools (skipped when caller scoped arc_ids or small catalog on SystemOne)
+    // Shot 1: bounded-concurrency noul across pools (skipped when caller scoped arc_ids or small catalog on SystemOne)
     let splitRot = 0;
     const poolResults = directFullScene
         ? []
-        : await Promise.all(
-        pools.map(async (pool, idx) => {
+        : await mapWithConcurrency(
+        pools,
+        effectiveConcurrency,
+        async (pool, idx) => {
             const subResults = await runWithAutoSplit(
                 pool.entries,
                 async (entries) => {
@@ -1226,7 +1251,8 @@ export async function runDecisionPoolSearch(
             const mergedAnswers = {};
             for (const d of subResults) Object.assign(mergedAnswers, d?.answers || {});
             return { pool, data: { answers: mergedAnswers } };
-        })
+        },
+        signal
     );
 
     const arcEntryMap = new Map(visibleArcs.map((v) => [String(v.arc.arc_id), v]));
@@ -1399,8 +1425,10 @@ export async function runDecisionPoolSearch(
         shot2Batches.push(candidates);
     }
     let shot2SplitRot = 0;
-    const shot2Nested = await Promise.all(
-        shot2Batches.map((batch, bIdx) =>
+    const shot2Nested = await mapWithConcurrency(
+        shot2Batches,
+        effectiveConcurrency,
+        (batch, bIdx) =>
             runWithAutoSplit(
                 batch,
                 async (subBatch) => {
@@ -1430,8 +1458,8 @@ export async function runDecisionPoolSearch(
                     return { batch: subBatch, ans: r2.answers };
                 },
                 signal
-            )
-        )
+            ),
+        signal
     );
     const shot2Results = shot2Nested.flat();
 
@@ -1486,6 +1514,7 @@ export async function runChunkedRerankSearch(
         bm25Hits = [],
         extraSceneIds = [],
         retrievalLimits = null,
+        maxConcurrency = undefined,
         chunkSize = 30,
         limit = 10,
         maxPerArc = 4,
@@ -1501,6 +1530,7 @@ export async function runChunkedRerankSearch(
     }
 
     const lim = retrievalLimits && typeof retrievalLimits === 'object' ? retrievalLimits : {};
+    const effectiveConcurrency = resolveOptionalLimit(lim.maxConcurrency ?? maxConcurrency, DEFAULT_BATCH_CONCURRENCY);
     const effectiveMaxPerArc = lim.maxPerArc !== undefined && lim.maxPerArc !== '' && lim.maxPerArc !== null
         ? resolveOptionalLimit(lim.maxPerArc, maxPerArc)
         : maxPerArc;
@@ -1516,8 +1546,10 @@ export async function runChunkedRerankSearch(
         for (let i = 0; i < items.length; i += step) {
             chunks.push(items.slice(i, i + step));
         }
-        const results = await Promise.all(
-            chunks.map(async (slice) => {
+        const results = await mapWithConcurrency(
+            chunks,
+            effectiveConcurrency,
+            async (slice) => {
                 const docs = slice.map(textFn);
                 const r = await requestSceneRerank(enrichedQuery, docs, rrOpts, { signal });
                 return (r || [])
@@ -1525,7 +1557,8 @@ export async function runChunkedRerankSearch(
                     .filter((x) => x.item)
                     .sort((a, b) => b.score - a.score)
                     .slice(0, Math.min(topPerChunk, docs.length));
-            })
+            },
+            signal
         );
         return results.flat().sort((a, b) => b.score - a.score);
     }

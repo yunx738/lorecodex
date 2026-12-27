@@ -309,6 +309,9 @@ export function assembleUnifiedPrompt({
     cfg = {},
     wikiPages = [],
     worldbookEntries = [],
+    processorSections = [],
+    omittedSceneIds = null,
+    maxPromptChars = 0,
     escapeClosingXmlTag = defaultEscapeClosingTag,
 } = {}) {
     const scenes = Array.isArray(data.scenes) ? data.scenes : [];
@@ -371,8 +374,13 @@ export function assembleUnifiedPrompt({
         ).join('\n\n')
         : '';
 
-    const sceneBlock = scenes.length
-        ? '\n\n' + scenes.map((s, i) => {
+    // Keep the original evidence gate for profiles, relations and progress even if all scenes are omitted.
+    const visibleScenes = omittedSceneIds?.size ? scenes.filter(s => {
+        const id = typeof s.nodeId === 'string' ? s.nodeId : s.node_id;
+        return s._lcSource !== 'retrieved' || typeof id !== 'string' || !omittedSceneIds.has(id.trim());
+    }) : scenes;
+    const sceneBlock = visibleScenes.length
+        ? '\n\n' + visibleScenes.map((s, i) => {
             const povNote = (cfg.pov && s.present === false) ? ` | 注：${cfg.pov}当时不在场，仅作背景或转述记忆` : '';
             const cat = s.category ? ` (${s.category})` : '';
             const st = s.title ? ` | ${s.title}` : '';
@@ -403,6 +411,31 @@ export function assembleUnifiedPrompt({
         ...canonProfileBlocks,
         canonBlock,
     ].filter(Boolean);
+
+    const extraRefItems = [];
+    for (const item of Array.isArray(processorSections) ? processorSections : []) {
+        const rawText = typeof item === 'string' ? item : item?.text;
+        const text = typeof rawText === 'string' ? rawText.trim() : '';
+        if (!text) continue;
+        const label = typeof item === 'object' && typeof item?.label === 'string' && item.label.trim()
+            ? item.label.trim()
+            : '';
+        extraRefItems.push(label ? `### ${label}\n${text}` : text);
+    }
+
+    if (!sections.length && !extraRefItems.length) {
+        return { text: '', hasContent: false, worldbookCount: 0, wikiCount: 0 };
+    }
+
+    if (extraRefItems.length) {
+        const refBlock = `【第三方表演参考 · 仅作表达与演绎补充，优先级低于上文原著证据、人物档案与防剧透边界】\n${extraRefItems.join('\n\n')}`;
+        const budget = Number.isFinite(maxPromptChars) && maxPromptChars > 0 ? Math.floor(maxPromptChars) : 0;
+        const baseLen = sections.join('\n\n').length;
+        const addedLen = sections.length ? (2 + refBlock.length) : refBlock.length;
+        if (!budget || (baseLen + addedLen <= budget)) {
+            sections.push(refBlock);
+        }
+    }
 
     if (!sections.length) {
         return { text: '', hasContent: false, worldbookCount: 0, wikiCount: 0 };

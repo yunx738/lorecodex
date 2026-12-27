@@ -242,7 +242,7 @@ const EXTERNAL_MANAGED_COMMENT_RE = /^(?:TavernDB-|ACU-CustomExport)/i;
 export function isExternalIndexedEntry(entry) {
     if (!entry || typeof entry !== 'object') return false;
     // Entries LoreCodex mirrored into a native lorebook are triggered by SillyTavern; never feed them back to retrieval.
-    if (entry.extensions?.lorecodex) return true;
+    if (entry.extensions?.lorecodex || entry.stPassthrough?.extensions?.lorecodex) return true;
     const rawTitle = String(entry.title || entry.comment || '').trim();
     if (rawTitle && EXTERNAL_MANAGED_COMMENT_RE.test(rawTitle)) return true;
     const keys = normalizeKeyList(entry.keys ?? entry.key);
@@ -726,7 +726,7 @@ export function buildLinkGraph(entries = []) {
  * instead of truncating long entry bodies.
  * Never alters or truncates the original entry content used for final injection.
  */
-export function buildScanCardText(entry, { charName = '', userName = '', maxChars = 2000 } = {}) {
+export function buildScanCardText(entry, { charName = '', userName = '', maxChars = 2000, compactSkill = false } = {}) {
     if (!entry) return '';
     const macroOpts = { charName, userName };
     const rawTitle = String(entry.title || entry.comment || '');
@@ -742,8 +742,22 @@ export function buildScanCardText(entry, { charName = '', userName = '', maxChar
     if (skill && (skill.description || skill.triggerWhen)) {
         const desc = resolveReadOnlyMacros(skill.description || '', macroOpts).replace(/\s+/g, ' ').trim();
         const trig = resolveReadOnlyMacros(skill.triggerWhen || '', macroOpts).replace(/\s+/g, ' ').trim();
-        if (desc) parts.push(`摘要:${desc}`);
-        if (trig) parts.push(`触发时机:${trig}`);
+        if (compactSkill) {
+            if (desc) parts.push(`摘要:${desc}`);
+            else if (trig) parts.push(`触发时机:${trig}`);
+            if (skill.entities?.length) {
+                parts.push(`实体:${resolveReadOnlyMacros(skill.entities.join('、'), macroOpts)}`);
+            }
+        } else {
+            if (desc) parts.push(`摘要:${desc}`);
+            if (trig) parts.push(`触发时机:${trig}`);
+            if (skill.version === 2) {
+                if (skill.knowledgeType) parts.push(`类型:${skill.knowledgeType}`);
+                for (const [field, label] of [['entities', '实体'], ['implicitTriggers', '隐含线索'], ['excludeWhen', '反例']]) {
+                    if (skill[field]?.length) parts.push(`${label}:${resolveReadOnlyMacros(skill[field].join('、'), macroOpts)}`);
+                }
+            }
+        }
     } else {
         const body = resolveReadOnlyMacros(String(entry.content || ''), macroOpts)
             .replace(/\s+/g, ' ')

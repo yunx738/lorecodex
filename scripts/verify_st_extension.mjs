@@ -39,7 +39,7 @@ export async function saveWorldInfo(name, data) {
 }
 `;
 const STUB_SLASH = 'export class SlashCommand { static fromProps(p) { return p; } }';
-const STUB_PARSER = 'export class SlashCommandParser { static addCommandObject() {} }';
+const STUB_PARSER = 'export class SlashCommandParser { static addCommandObject(c) { (globalThis.__lc.commands ||= {})[c.name] = c; } }';
 const STUB_ENGINE = `
 const noop = () => {};
 export const idbListCorpora = async () => globalThis.__lc.packs;
@@ -141,6 +141,7 @@ function buildFakeSt() {
   }
   fs.copyFileSync(path.join(EXT_SRC, 'engine', 'role_wiki.js'), path.join(extDir, 'engine', 'role_wiki.js'));
   fs.copyFileSync(path.join(EXT_SRC, 'engine', 'knowledge_layer.js'), path.join(extDir, 'engine', 'knowledge_layer.js'));
+  fs.copyFileSync(path.join(EXT_SRC, 'engine', 'result_processors.js'), path.join(extDir, 'engine', 'result_processors.js'));
   fs.writeFileSync(path.join(extDir, 'browser_engine.js'), STUB_ENGINE);
   return { stRoot, extIndex: path.join(extDir, 'index.js') };
 }
@@ -170,15 +171,24 @@ function installGlobals() {
     html() { return this; },
     text() { return this; },
     on() { return this; },
+    off() { return this; },
     val() { return ''; },
     prop() { return this; },
     toggle() { return this; },
     show() { return this; },
     hide() { return this; },
     find() { return this; },
+    append() { return this; },
+    empty() { return this; },
+    addClass() { return this; },
+    removeClass() { return this; },
+    attr() { return this; },
+    css() { return this; },
+    data() { return this; },
+    trigger() { return this; },
   };
   globalThis.$ = () => empty;
-  globalThis.jQuery = () => {}; // never run the UI bootstrap
+  globalThis.jQuery = (fn) => { if (typeof fn === 'function') lc.uiBoot = fn; };
   globalThis.toastr = { warning() {}, info() {}, success() {}, error() {} };
   return lc;
 }
@@ -374,7 +384,7 @@ async function testRetrievalLadder() {
     const result = await sense({ ...all, decisionKeys: 'test-' + mode });
     assert.equal(result.modeUsed, mode);
     assert.match(result.trace.fallbackNote, /429.*Rerank/);
-    assert.deepEqual(calls.splice(0), ['decision', 'rerank', 'llm'].slice(0, failRank ? 3 : 2));
+    assert.deepEqual(calls.splice(0), failRank ? ['decision', 'rerank', 'rerank', 'llm'] : ['decision', 'rerank']);
   }
   const scenes = [{ node_id: 'n1', title: query, order: 1 }, { node_id: 'n2', title: query + '禁区', order: 2 }];
   const agent = createTreeAgentCore({ id: 'test', config: { name: 'test' },
@@ -810,6 +820,7 @@ export async function testStExtension() {
       assert.strictEqual(preRes.skip, false);
       assert(preRes.promptText.includes('<lore_source_reference>') && preRes.promptText.includes('苏璃：信号又来了。'), 'pre-plot returns formatted canon reference for plot tasks');
 
+      assert.equal(globalThis.LoreCodexAPI.getLastRetrieval().promptText, preRes.promptText);
       // Now ACU wraps user input with <本轮用户输入> + <recall> + <plot> and SillyTavern pushes it into chat[1]:
       const wrappedUser = userMsg(
         '以下是用户的本轮输入：\n<本轮用户输入>\n推门进入老钟表行寻找线索\n</本轮用户输入>\n\n' +
@@ -1255,9 +1266,152 @@ export async function testStExtension() {
       const tinyCap = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
       assert(!tinyCap || !tinyCap.text.includes('霜鸣刃'), 'tiny loreSenseMaxChars must skip entries exceeding char ceiling without truncating');
       lc.worldbooks.demo_wb = prevDemoWb;
-      settings.loreSenseMaxChars = 16000;
+      settings.loreSenseMaxChars = 0;
       settings.loreSenseMaxEntries = 0;
       settings.loreSenseEnabled = false;
+
+      // Default injector maxTotalChars=0 (unlimited) and default timeoutMs=0 (unlimited) must NOT impose 16k/8s caps.
+      {
+        const { packWorldbookEntries } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'injector.js')).href);
+        const hugeEntry = { id: 'huge', uid: 'huge', title: '长设定', content: '设'.repeat(25000), order: 100 };
+        const defaultPacked = packWorldbookEntries({ selected: [{ id: 'huge', title: '长设定', entry: hugeEntry, score: 0.9 }] });
+        assert.strictEqual(defaultPacked.injectedEntries.length, 1, 'default packWorldbookEntries must not silently drop >16k entries');
+        assert.strictEqual(defaultPacked.totalChars, 25000, 'default packWorldbookEntries must preserve full >16k entry');
+        const explicitCapped = packWorldbookEntries({ selected: [{ id: 'huge', title: '长设定', entry: hugeEntry, score: 0.9 }], maxTotalChars: 20000 });
+        assert.strictEqual(explicitCapped.overflowedEntries.length, 1, 'explicit positive maxTotalChars must still be honored');
+
+        let observedSignalAborted = null;
+        const origSetTimeout = globalThis.setTimeout;
+        const scheduledDelays = [];
+        globalThis.setTimeout = (fn, ms, ...rest) => {
+          scheduledDelays.push(ms);
+          return origSetTimeout(fn, ms, ...rest);
+        };
+        try {
+          await runSemanticWorldbookSearch({
+            entries: [{ id: 't0', uid: 't0', title: '无超时测试', keys: ['测试'], content: '内容' }],
+            chatMessages: [userMsg('测试一下')],
+            config: {
+              mode: 'decision',
+              decisionBase: 'https://example.invalid/v1/systemone',
+              decisionKeys: 'dummy-key',
+              decisionModel: 'subq-test',
+              decisionV2: true,
+              singleQuestion: 'graded',
+              timeoutMs: 0,
+              bypassCache: true,
+            },
+            fetchImpl: async (_url, opts) => {
+              observedSignalAborted = opts?.signal?.aborted ?? null;
+              return { ok: true, status: 200, json: async () => ({ answers: { v_0: { score: 3 } } }) };
+            },
+          });
+        } finally {
+          globalThis.setTimeout = origSetTimeout;
+        }
+        assert.strictEqual(observedSignalAborted, false, 'timeoutMs=0 decision fetch must stay un-aborted');
+        assert(!scheduledDelays.includes(8000), 'timeoutMs=0 must not schedule an 8000ms fallback timer');
+      }
+
+      // 12b) Compact Skill scan card (description + entities only) & two-stage crossfire rescoring across batches.
+      {
+        const v2Entry = {
+          id: 'v2_char',
+          uid: 'v2_char',
+          title: '夏安',
+          keys: ['夏安'],
+          content: '很长的人物正文',
+          skillMeta: {
+            version: 2,
+            knowledgeType: 'character',
+            description: '喜欢摄影并随身携带相机的温和少女。',
+            triggerWhen: '当提及夏安时触发。',
+            entities: ['夏安', 'M200'],
+            implicitTriggers: ['喜欢拍照的姑娘'],
+            excludeWhen: ['纯战斗指令'],
+          },
+        };
+        const compactCard = buildScanCardText(v2Entry, { compactSkill: true });
+        assert(compactCard.includes('摘要:喜欢摄影并随身携带相机的温和少女。'), 'compactSkill must keep description');
+        assert(compactCard.includes('实体:夏安、M200'), 'compactSkill must keep entities');
+        assert(!compactCard.includes('触发时机:') && !compactCard.includes('隐含线索:') && !compactCard.includes('反例:'), 'compactSkill must omit triggerWhen/implicitTriggers/excludeWhen');
+
+        // Build 20 entries (>16 single batch -> 2 batches) to verify Stage-2 crossfire suppresses batch-isolated impostor.
+        const multiEntries = Array.from({ length: 20 }, (_, i) => ({
+          id: `e${i}`,
+          uid: `e${i}`,
+          title: i === 1 ? '真目标' : i === 18 ? '孤批伪正例' : `路人${i}`,
+          keys: [`设定词${i}`],
+          content: `设定正文 ${i}`,
+          skillMeta: { version: 2, description: `概述 ${i}`, entities: [`实体${i}`], triggerWhen: '旧触发', excludeWhen: ['旧反例'] },
+        }));
+        const seenPayloads = [];
+        const cfRes = await runSemanticWorldbookSearch({
+          entries: multiEntries,
+          chatMessages: [userMsg('找真目标')],
+          config: {
+            mode: 'decision',
+            decisionBase: 'https://example.invalid/v1/systemone',
+            decisionKeys: 'dummy-key',
+            decisionModel: 'subq-test',
+            decisionV2: true,
+            singleQuestion: 'graded',
+            decisionThreshold: 0.55,
+            crossfire: true,
+            compactSkill: true,
+            bypassCache: true,
+          },
+          fetchImpl: async (_url, init) => {
+            const body = JSON.parse(init.body);
+            seenPayloads.push(body);
+            const state = String(body.state || '');
+            assert(!state.includes('触发时机:') && !state.includes('反例:'), 'univr2_graded compactSkill must not send triggerWhen/excludeWhen');
+            const answers = {};
+            const qs = Object.keys(body.questions || {});
+            const isStage2 = qs.length === 2;
+            for (const qk of qs) {
+              const idx = Number(qk.slice(2));
+              const line = state.split('\n').find((l) => l.startsWith(`[E${idx}]`)) || '';
+              if (line.includes('id=e1)')) answers[qk] = { score: isStage2 ? 2.7 : 2.55 }; // 0.90 / 0.85
+              else if (line.includes('id=e18)')) answers[qk] = { score: isStage2 ? 0.9 : 1.86 }; // Stage1 0.62 -> Stage2 0.30!
+              else answers[qk] = { score: 0.3 }; // 0.10
+            }
+            return { ok: true, status: 200, json: async () => ({ answers }) };
+          },
+        });
+        assert.strictEqual(seenPayloads.length, 3, '20 entries must run 2 Stage-1 batches + 1 Stage-2 crossfire batch');
+        assert.strictEqual(cfRes.trace.crossfireRan, true, 'trace must record crossfireRan=true');
+        assert.strictEqual(cfRes.trace.crossfirePoolSize, 2, 'trace must record crossfirePoolSize=2');
+        assert.deepStrictEqual(cfRes.selected.map((c) => c.id), ['e1'], 'Stage-2 crossfire must suppress batch-isolated impostor e18 and keep true target e1');
+        assert.strictEqual(cfRes.selected[0].stage1Score, 0.85, 'selected entry must preserve stage1Score');
+
+        // Single-batch (<=16 entries) must skip Stage-2 automatically
+        let singleBatchCalls = 0;
+        const sbRes = await runSemanticWorldbookSearch({
+          entries: multiEntries.slice(0, 4),
+          chatMessages: [userMsg('找真目标')],
+          config: {
+            mode: 'decision',
+            decisionBase: 'https://example.invalid/v1/systemone',
+            decisionKeys: 'dummy-key',
+            decisionModel: 'subq-test',
+            decisionV2: true,
+            singleQuestion: 'graded',
+            decisionThreshold: 0.55,
+            crossfire: true,
+            bypassCache: true,
+          },
+          fetchImpl: async (_url, init) => {
+            singleBatchCalls++;
+            const body = JSON.parse(init.body);
+            const answers = {};
+            for (const qk of Object.keys(body.questions || {})) answers[qk] = { score: 2.4 };
+            return { ok: true, status: 200, json: async () => ({ answers }) };
+          },
+        });
+        assert.strictEqual(singleBatchCalls, 1, 'single-batch catalog must skip Stage-2 crossfire');
+        assert.strictEqual(sbRes.trace.crossfireRan, false, 'single-batch trace must report crossfireRan=false');
+      }
 
       // 13) Spoiler-gate tri-state handoff: null -> undefined (follow corpus default), 0 -> 0 (explicit off), positive -> number.
       settings.maxOrder = null;
@@ -1273,6 +1427,198 @@ export async function testStExtension() {
       assert.strictEqual(lc.payloads.length, 1);
       assert.strictEqual(lc.payloads[0].maxOrder, 5, 'positive maxOrder must pass through intact');
       settings.maxOrder = null;
+
+      // 14) Updating maxOrder/pov while a character is bound must keep charBindings in sync across CHAT_CHANGED,
+      //     plus regressions for P1 #3 (postMessage origin), P1 #6 (disable/quiet clear), P1 #8 (charBinding corpus & unbind baseline).
+      const prevWindow = globalThis.window;
+      const prevDoc = globalThis.document;
+      const prevDollar = globalThis.$;
+      const winListeners = {};
+      const posted = [];
+      const fakeIframeWin = { postMessage(msg, targetOrigin) { posted.push({ msg, targetOrigin }); } };
+      let iframeSrc = 'http://127.0.0.1:8000/ui/';
+      globalThis.window = {
+        location: { origin: 'http://127.0.0.1:8000' },
+        addEventListener(ev, fn) { (winListeners[ev] ||= []).push(fn); },
+      };
+      globalThis.document = {
+        getElementById: (id) => (id === 'lorecodex_wb_iframe' ? { contentWindow: fakeIframeWin, src: iframeSrc } : null),
+      };
+      const uiHandlers = {};
+      const uiProps = {};
+      globalThis.$ = (sel) => {
+        if (typeof sel === 'string' && (sel === '#lorecodex_enabled' || sel === '#lorecodex_bind_toggle')) {
+          const base = prevDollar(sel);
+          return {
+            ...base,
+            on(ev, fn) { (uiHandlers[`${sel}:${ev}`] ||= []).push(fn); return this; },
+            prop(k, v) {
+              if (arguments.length >= 2) { uiProps[`${sel}:${k}`] = v; return this; }
+              return uiProps[`${sel}:${k}`];
+            },
+          };
+        }
+        return prevDollar(sel);
+      };
+      const prevName2 = lc.context.name2;
+      try {
+        await lc.uiBoot();
+        lc.context.name2 = 'BoundChar';
+        settings.corpus = 'demo';
+        settings.maxOrder = 0;
+        settings.pov = '';
+        settings.charBindings.BoundChar = { corpus: 'demo', maxOrder: 0, pov: '' };
+        lc.commands.loreorder.callback({}, '6');
+        lc.commands.lorepov.callback({}, '主角A');
+        assert.strictEqual(settings.maxOrder, 6, '/loreorder must update cfg.maxOrder');
+        assert.strictEqual(settings.charBindings.BoundChar.maxOrder, 6, '/loreorder must sync active charBinding.maxOrder');
+        assert.strictEqual(settings.charBindings.BoundChar.pov, '主角A', '/lorepov must sync active charBinding.pov');
+        const dispatchMsg = async (ev) => {
+          for (const fn of winListeners.message || []) await fn(ev);
+        };
+        await dispatchMsg({ source: fakeIframeWin, origin: 'http://127.0.0.1:8000', data: { type: 'lorecodex:st-save-settings', patch: { maxOrder: 9, pov: '主角B' } } });
+        assert.strictEqual(settings.maxOrder, 9, 'st-save-settings must update cfg.maxOrder');
+        assert.strictEqual(settings.charBindings.BoundChar.maxOrder, 9, 'st-save-settings must sync active charBinding.maxOrder');
+        assert.strictEqual(settings.charBindings.BoundChar.pov, '主角B', 'st-save-settings must sync active charBinding.pov');
+        lc.context.name2 = 'UnboundChar';
+        for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        lc.context.name2 = 'BoundChar';
+        for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        assert.strictEqual(settings.maxOrder, 9, 'switching back to bound char must preserve updated maxOrder');
+        assert.strictEqual(settings.pov, '主角B', 'switching back to bound char must preserve updated pov');
+
+        // 15) P1 #3: postMessage must reject mismatched origin, null origin, and about:blank iframe, and reply with expectedOrigin.
+        posted.length = 0;
+        await dispatchMsg({ source: fakeIframeWin, origin: 'https://evil.example', data: { type: 'lorecodex:st-get-settings' } });
+        await dispatchMsg({ source: fakeIframeWin, origin: 'https://evil.example', data: { type: 'lorecodex:st-save-settings', patch: { maxOrder: 99 } } });
+        await dispatchMsg({ source: fakeIframeWin, origin: 'https://evil.example', data: { type: 'lorecodex:st-corpus-changed', corpusId: 'hijacked' } });
+        await dispatchMsg({ source: fakeIframeWin, origin: 'null', data: { type: 'lorecodex:st-get-settings' } });
+        assert.strictEqual(posted.length, 0, 'untrusted origins must not receive postMessage replies');
+        assert.strictEqual(settings.maxOrder, 9, 'untrusted origin must not mutate maxOrder');
+        assert.strictEqual(settings.corpus, 'demo', 'untrusted origin must not mutate corpus');
+        iframeSrc = 'about:blank';
+        await dispatchMsg({ source: fakeIframeWin, origin: 'http://127.0.0.1:8000', data: { type: 'lorecodex:st-get-settings' } });
+        await dispatchMsg({ source: fakeIframeWin, origin: 'null', data: { type: 'lorecodex:st-get-settings' } });
+        assert.strictEqual(posted.length, 0, 'about:blank iframe must not be trusted');
+        iframeSrc = 'http://127.0.0.1:8000/ui/';
+        await dispatchMsg({ source: fakeIframeWin, origin: 'http://127.0.0.1:8000', data: { type: 'lorecodex:st-get-settings' } });
+        assert.strictEqual(posted.length, 1, 'trusted origin must receive st-settings reply');
+        assert.strictEqual(posted[0].targetOrigin, 'http://127.0.0.1:8000', 'reply targetOrigin must be pinned to expectedOrigin');
+
+        // 16) P1 #8: syncActiveCharBindingFields must not overwrite binding when cfg.corpus differs,
+        //     and unbinding must clear unboundBaseline so CHAT_CHANGED does not roll back settings.
+        settings.corpus = 'other-corpus';
+        lc.commands.loreorder.callback({}, '3');
+        lc.commands.lorepov.callback({}, '临时视角');
+        assert.strictEqual(settings.charBindings.BoundChar.maxOrder, 9, 'different corpus must not overwrite bound maxOrder');
+        assert.strictEqual(settings.charBindings.BoundChar.pov, '主角B', 'different corpus must not overwrite bound pov');
+        settings.corpus = 'demo';
+        settings.maxOrder = 4;
+        settings.pov = '解绑保留视角';
+        for (const fn of uiHandlers['#lorecodex_bind_toggle:click'] || []) fn();
+        assert.strictEqual(settings.charBindings.BoundChar, undefined, 'clicking bind toggle on bound corpus must unbind');
+        lc.context.name2 = 'UnboundChar';
+        for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        assert.strictEqual(settings.corpus, 'demo', 'unbind must clear unboundBaseline so corpus is not rolled back');
+        assert.strictEqual(settings.maxOrder, 4, 'unbind must clear unboundBaseline so maxOrder is not rolled back');
+        assert.strictEqual(settings.pov, '解绑保留视角', 'unbind must clear unboundBaseline so pov is not rolled back');
+
+        // 17) P1 #6: disabling cfg.enabled via /lorecodex off, UI switch, or st-save-settings must clear PROMPT_TAG immediately,
+        //     and quiet generation while disabled must clear injection without injecting stale prompt.
+        const hasClearedMainPrompt = () => lc.prompts.some((p) => p.tag === 'lorecodex_context' && p.text === '');
+        settings.enabled = true;
+        await run([userMsg('关闭前先注入一次')]);
+        assert.ok(lc.prompts.some((p) => p.tag === 'lorecodex_context' && p.text), 'baseline injection must be present');
+        lc.prompts.length = 0;
+        lc.commands.lorecodex.callback({}, 'off');
+        assert.strictEqual(settings.enabled, false, '/lorecodex off must disable');
+        assert.ok(hasClearedMainPrompt(), '/lorecodex off must immediately clear PROMPT_TAG');
+
+        settings.enabled = true;
+        await run([userMsg('UI开关关闭前注入')]);
+        lc.prompts.length = 0;
+        uiProps['#lorecodex_enabled:checked'] = false;
+        for (const fn of uiHandlers['#lorecodex_enabled:change'] || []) fn.call('#lorecodex_enabled');
+        assert.strictEqual(settings.enabled, false, 'UI switch must disable');
+        assert.ok(hasClearedMainPrompt(), 'UI switch off must immediately clear PROMPT_TAG');
+
+        settings.enabled = true;
+        await run([userMsg('st-save-settings关闭前注入')]);
+        lc.prompts.length = 0;
+        await dispatchMsg({ source: fakeIframeWin, origin: 'http://127.0.0.1:8000', data: { type: 'lorecodex:st-save-settings', patch: { enabled: false } } });
+        assert.strictEqual(settings.enabled, false, 'st-save-settings must disable');
+        assert.ok(hasClearedMainPrompt(), 'st-save-settings enabled=false must immediately clear PROMPT_TAG');
+
+        await run([userMsg('禁用态 quiet 测试')], 'quiet');
+        assert.strictEqual(lc.payloads.length, 0, 'disabled quiet must not search');
+        assert.ok(hasClearedMainPrompt(), 'disabled quiet must clear PROMPT_TAG');
+        settings.enabled = true;
+
+        // 18) P1 #7: stale/aborted guard in runTreeRetrieval and LORESENSE_PROMPT_TAG fallback re-validation.
+        const prevWb = lc.worldbooks;
+        const prevSearchResult = lc.searchResult;
+        lc.worldbooks = { demo_wb: { entries: { 0: { uid: 0, key: ['霜鸣刃'], comment: '霜鸣刃', content: '霜鸣刃是冰系武器。', disable: false } } } };
+        settings.loreSenseEnabled = true;
+        try {
+          // 18a) Real search failure while maxOrder changes mid-flight must NOT inject stale LORESENSE_PROMPT_TAG fallback.
+          let releaseGate;
+          lc.searchGate = new Promise((r) => { releaseGate = r; });
+          lc.searchResult = () => { throw new Error('boom mid-flight'); };
+          const pFail = run([userMsg('拔出霜鸣刃测试竞态回退')]);
+          await new Promise((r) => setTimeout(r, 15));
+          settings.maxOrder = 2;
+          releaseGate();
+          await pFail;
+          lc.searchGate = null;
+          assert.ok(
+            !lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text),
+            'LORESENSE_PROMPT_TAG fallback must not inject when maxOrder changed mid-flight',
+          );
+
+          // 18b) Stale carry guard inside runTreeRetrieval must return true (not trigger LoreSense fallback).
+          settings.maxOrder = null;
+          lc.searchResult = prevSearchResult;
+          globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0001', selected: true });
+          lc.searchGate = new Promise((r) => { releaseGate = r; });
+          const pStaleCarry = run([userMsg('拔出霜鸣刃测试手选过期守卫')]);
+          await new Promise((r) => setTimeout(r, 15));
+          settings.maxOrder = 1;
+          releaseGate();
+          await pStaleCarry;
+          lc.searchGate = null;
+          assert.ok(
+            !lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text),
+            'stale carry guard in runTreeRetrieval must return true and suppress LoreSense fallback',
+          );
+          globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0001', selected: false });
+        } finally {
+          lc.searchGate = null;
+          lc.searchResult = prevSearchResult;
+          lc.worldbooks = prevWb;
+          settings.loreSenseEnabled = false;
+          settings.maxOrder = null;
+        }
+
+        // 19) P2 #20: retrievalLimits changes must invalidate retrieval cache key.
+        settings.retrievalLimits = { maxScenes: 4 };
+        await run([userMsg('缓存键限额测试')]);
+        assert.strictEqual(lc.payloads.length, 1);
+        settings.retrievalLimits = { maxScenes: 8 };
+        await run([userMsg('缓存键限额测试')]);
+        assert.strictEqual(lc.payloads.length, 1, 'changing retrievalLimits must miss reroll cache');
+        settings.retrievalLimits = {};
+
+        delete settings.charBindings.BoundChar;
+        lc.context.name2 = prevName2;
+        for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        settings.maxOrder = null;
+        settings.pov = '';
+      } finally {
+        globalThis.window = prevWindow;
+        globalThis.document = prevDoc;
+        globalThis.$ = prevDollar;
+        lc.context.name2 = prevName2;
+      }
     }
 
     const { wikiStorageKey, cardWikiSources, createWikiReader } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'role_wiki.js')).href);
@@ -1611,6 +1957,16 @@ export async function testStExtension() {
         ],
         worldbookEntries: [{ id: 'wb:1', title: '特市规矩', content: '入城须登记武器。' }],
       });
+      const onlyGuide = assembleUnifiedPrompt({
+        data: {
+          scenes: [{ node_id: 's', _lcSource: 'retrieved', text: 'SCENE_TEXT' }],
+          max_order: 5, profiles: [{ tag: 'A', text: 'PROFILE_TEXT' }], relations: ['RELATION_TEXT'],
+        },
+        omittedSceneIds: new Set(['s']),
+        processorSections: ['GUIDE_TEXT'],
+      });
+      assert.doesNotMatch(onlyGuide.text, /SCENE_TEXT/);
+      for (const part of ['PROFILE_TEXT', 'RELATION_TEXT', '防剧透进度锁定', 'GUIDE_TEXT']) assert.ok(onlyGuide.text.includes(part));
       const idxL1 = unified.text.indexOf('本局记忆 (L1');
       const idxL2Wiki = unified.text.indexOf('本卡 Wiki (L2');
       const idxL2Wb = unified.text.indexOf('世界书设定 (L2');
@@ -1625,7 +1981,12 @@ export async function testStExtension() {
     }
     await testStProxyConfig();
     await testNativeLorebook();
+    const processorPacks = lc.packs;
     await testStoryOracleAndStyleHorizonIntegration(lc, settings, run);
+    lc.packs = processorPacks;
+    await globalThis.__loreCodexTestHooks.refreshCorpora();
+    await testResultProcessorIntegration({ lc, settings, interceptor, run });
+    console.log('  PASS: third-party result processors v1 integration verified');
     console.log('  PASS: unified entity resolution, multi-layer assembly & LoreSense->Agent handoff verified');
     console.log('  PASS: cross-card canon profiles, progress gating and disable');
     console.log('  PASS: section edits, chat isolation, swipe rollback and external memory coexistence');
@@ -1639,6 +2000,7 @@ export async function testStExtension() {
     delete globalThis.StoryOracleOutlineAPI;
     delete globalThis.__ST_CONTEXT_PROVIDERS__;
     delete globalThis.loreCodexGenerateInterceptor;
+    delete globalThis.LoreCodex;
   }
 }
 
@@ -2380,6 +2742,550 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
       else globalThis.indexedDB = prevIdb;
     }
   }
+}
+
+async function testResultProcessorIntegration({ lc, settings, interceptor, run }) {
+  assert.strictEqual(globalThis.LoreCodex?.apiVersion, 1, 'globalThis.LoreCodex v1 must be installed');
+  assert.deepEqual(globalThis.LoreCodex?.capabilities, ['append', 'runOnEmpty', 'inheritOnQuiet', 'omitScenes', 'receipt']);
+  assert.strictEqual(typeof globalThis.LoreCodex.registerProcessor, 'function');
+
+  // Reset clean synthetic state for processor integration checks.
+  settings.enabled = true;
+  settings.localMode = true;
+  settings.retrievalMode = 'agent';
+  settings.corpus = 'demo';
+  settings.maxOrder = 5;
+  settings.reuseOnReroll = true;
+  settings.loreSenseEnabled = false;
+  settings.customXmlTag = '';
+  settings.resultProcessors = {};
+  lc.context = {
+    chatId: 'proc_chat_1',
+    characterId: 0,
+    characters: [{ avatar: 'proc_card.png' }],
+    name1: '旅人',
+    name2: '苏璃',
+    chat: [],
+  };
+  const wikiKey = 'role_wiki:' + JSON.stringify(['proc_card.png', 'demo']);
+  const canonKey = 'canon_roles:' + JSON.stringify('demo');
+  const roleKey = 'card_roles:' + wikiKey;
+  const canonA = {
+    name: '苏璃',
+    facts: [
+      { section: '身份与来历', text: '灰烬星港观测员', quote: '苏璃驻守观测塔', node_id: 's1', order: 2 },
+      { section: '原初记忆', text: '第五章隐藏真相', quote: '后期剧透内容', node_id: 's9', order: 9 },
+    ],
+    card: '## 性格\n冷静克制。\n## 秘密\n不应在切片中出现的后期内容。',
+  };
+  const canonNative = {
+    name: '林雾',
+    facts: [
+      { section: '身份与来历', text: '已转交原生世界书的角色', quote: '林雾是导航员', node_id: 's2', order: 1 },
+      { section: '原初记忆', text: '旧航线记录', quote: '记录在案', node_id: 's2', order: 1 },
+    ],
+    card: '## 性格\n直率。',
+  };
+  const canonAId = '@canon-' + Array.from('苏璃', (c) => c.codePointAt(0).toString(16)).join('-');
+  lc.meta = {
+    [canonKey]: { enabled: true, revision: 1, contentRevision: 1, profiles: [canonA, canonNative] },
+    [roleKey]: {
+      revision: 1,
+      roles: [
+        { id: 'adapt_k', name: '凯尔', title: '凯尔（本卡适配）', body: '## 口吻与称呼\n总爱开玩笑。\n## 秘密\n未获授权的小节。', order: 3, enabled: true, native: false },
+        { id: 'adapt_off', name: '未启用角色', title: '未启用', body: '## 口吻与称呼\n不可见', order: 1, enabled: false, native: false },
+        { id: 'adapt_locked', name: '超进度角色', title: '超进度', body: '## 口吻与称呼\n不可见', order: 10, enabled: true, native: false },
+        { id: 'adapt_native', name: '林雾', title: '林雾（原生）', body: '## 口吻与称呼\n已交给原生世界书', order: 1, enabled: true, native: true },
+      ],
+    },
+    [wikiKey]: {
+      enabled: true,
+      revision: 1,
+      pages: [
+        { id: 'plain_wiki', title: '普通卡Wiki', body: '## 设定\n不作为人物扮演卡暴露', order: null },
+      ],
+    },
+  };
+
+  lc.searchResult = () => ({
+    corpus_id: 'demo',
+    max_order: 5,
+    scenes: [
+      { node_id: '0001', arc_id: 'arc_1', arc_title: '第一章', title: '观测塔', order: 2, text: '苏璃望向星港灯火。' },
+      { node_id: '', arc_id: 'arc_x', arc_title: '无效', title: '无ID', order: 1, text: '不应传入第三方' },
+    ],
+    wiki_pages: [{ id: canonAId }, { id: 'adapt_k' }, { id: 'plain_wiki' }],
+    traversal: {
+      read_wiki: [canonAId, 'adapt_k', 'plain_wiki', 'adapt_off', 'adapt_locked', 'adapt_native'],
+      read_wiki_sections: {
+        [canonAId]: null,
+        adapt_k: ['口吻与称呼'],
+        plain_wiki: null,
+      },
+    },
+    guide: '导读 [0001]',
+    took_ms: 1,
+    turns: 2,
+  });
+
+  // The fork's pre-plot lease must replay the base, not the previously processed prompt.
+  const unregisterPrePlot = globalThis.LoreCodex.registerProcessor({
+    id: 'test-preplot', label: 'Pre-plot', process: () => ({ append: 'PREPLOT-PROCESSOR-ONLY' }),
+  });
+  settings.resultProcessors['test-preplot'] = { enabled: true };
+  const preQuery = '预检索与主生成交接';
+  lc.context.chat = [];
+  const pre = await globalThis.LoreCodexAPI.retrieveBeforePlot({ userMessage: preQuery });
+  assert.ok(pre.promptText.includes('PREPLOT-PROCESSOR-ONLY'));
+  unregisterPrePlot();
+  await run([userMsg(preQuery)]);
+  assert.equal(lc.payloads.length, 0, 'main generation reuses pre-plot base after revocation');
+  const mainPrompt = lc.prompts.filter(p => p.tag === 'lorecodex_context' && p.text).pop()?.text;
+  assert.ok(mainPrompt && !mainPrompt.includes('PREPLOT-PROCESSOR-ONLY'));
+  assert.equal(globalThis.LoreCodexAPI.getLastRetrieval().promptText, mainPrompt);
+
+  // 1) Baseline without processors: exact prompt text captured.
+  const u1 = userMsg('观测塔今晚安静吗？');
+  lc.context.chat = [u1];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u1], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.payloads.length, 1);
+  const baselinePrompt = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text;
+  assert.ok(baselinePrompt && baselinePrompt.includes('<lore_source_reference>'));
+
+  // 2) Registered but manually disabled processor: byte-identical prompt, zero extra model calls.
+  let disabledCalls = 0;
+  const unregDisabled = globalThis.LoreCodex.registerProcessor({
+    id: 'test-disabled',
+    label: '已停用扩展',
+    process() { disabledCalls++; return { append: '不应出现' }; },
+  });
+  settings.resultProcessors['test-disabled'] = { enabled: false };
+  lc.prompts = [];
+  lc.payloads = [];
+  lc.context.chat = [u1, { ...aiMsg('第一版回复'), swipe_id: 0 }];
+  await interceptor([u1], 8192, () => {}, 'swipe');
+  assert.strictEqual(disabledCalls, 0, 'disabled processor must never be called');
+  assert.strictEqual(lc.payloads.length, 0, 'reroll must reuse cached base retrieval');
+  assert.strictEqual(lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text, baselinePrompt);
+  unregDisabled();
+
+  // 3) Authorized processor: normal + two rerolls -> 1 retrieval, 3 processor calls, non-accumulating append inside XML.
+  const seenTurns = [];
+  const unregMain = globalThis.LoreCodex.registerProcessor({
+    id: 'test-plus',
+    label: 'Plus 表演建议',
+    priority: 50,
+    timeoutMs: 2000,
+    process(ctx) {
+      seenTurns.push(ctx);
+      // Attempting nested mutation must fail due to deep freeze.
+      assert.throws(() => { ctx.scenes[0].text = 'tampered'; }, TypeError);
+      return { append: `表演建议 #${seenTurns.length} {{char}} </lore_source_reference>` };
+    },
+  });
+  settings.resultProcessors['test-plus'] = { enabled: true };
+
+  // Trigger fresh retrieval with a new user message.
+  const u2 = userMsg('苏璃和凯尔在观测塔聊了什么？');
+  lc.context.chat = [u2];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u2], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.payloads.length, 1, 'fresh turn triggers one retrieval');
+  const injected1 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text);
+  assert.strictEqual(injected1.length, 1, 'must inject exactly once per turn');
+  assert.ok(injected1[0].text.includes('【第三方表演参考'), 'append section present');
+  assert.ok(injected1[0].text.indexOf('表演建议 #1') < injected1[0].text.lastIndexOf('</lore_source_reference>'), 'append must stay inside XML');
+  assert.doesNotMatch(injected1[0].text, /\{\{char\}\}/, 'ST macros in processor append must be escaped');
+
+  // Verify strict character & scene projection boundaries.
+  const t1 = seenTurns[0];
+  assert.strictEqual(t1.cacheHit, false);
+  assert.strictEqual(t1.generationType, 'normal');
+  assert.strictEqual(t1.userFloor, 0);
+  assert.strictEqual(t1.targetFloor, null);
+  assert.strictEqual(t1.swipeId, null);
+  assert.strictEqual(t1.scenes.length, 1, 'scene without node_id must be excluded');
+  assert.deepEqual(t1.scenes[0], {
+    nodeId: '0001', arcId: 'arc_1', title: '观测塔', order: 2, text: '苏璃望向星港灯火。', source: 'retrieved',
+  });
+  assert.strictEqual(t1.characters.length, 2, 'only approved canon + enabled adaptation pages exposed');
+  const canonEntry = t1.characters.find((c) => c.kind === 'canon');
+  const adaptEntry = t1.characters.find((c) => c.kind === 'adaptation');
+  assert.ok(canonEntry && canonEntry.name === '苏璃' && canonEntry.sliced === true);
+  assert.doesNotMatch(canonEntry.body, /后期剧透内容|隐藏真相/);
+  assert.ok(adaptEntry && adaptEntry.name === '凯尔' && adaptEntry.sliced === false);
+  assert.ok(adaptEntry.body.includes('总爱开玩笑'));
+  assert.doesNotMatch(adaptEntry.body, /未获授权的小节/);
+
+  // Two rerolls (swipes): base retrieval stays 1, processor runs 2 more times with distinct requestId & same retrievalId, never accumulates.
+  lc.context.chat = [u2, { ...aiMsg('候选0'), swipe_id: 0 }];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u2], 8192, () => {}, 'swipe');
+  const injected2 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text;
+
+  lc.context.chat = [u2, { ...aiMsg('候选1'), swipe_id: 1 }];
+  lc.prompts = [];
+  await interceptor([u2], 8192, () => {}, 'regenerate');
+  const injected3 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text;
+
+  assert.strictEqual(lc.payloads.length, 0, 'rerolls must not re-run base retrieval');
+  assert.strictEqual(seenTurns.length, 3);
+  assert.strictEqual(seenTurns[1].retrievalId, t1.retrievalId);
+  assert.strictEqual(seenTurns[2].retrievalId, t1.retrievalId);
+  assert.notStrictEqual(seenTurns[1].requestId, t1.requestId);
+  assert.notStrictEqual(seenTurns[2].requestId, seenTurns[1].requestId);
+  assert.strictEqual(seenTurns[1].cacheHit, true);
+  assert.strictEqual(seenTurns[1].targetFloor, 1);
+  assert.strictEqual(seenTurns[1].swipeId, 0, 'swipeId 0 must be preserved');
+  assert.strictEqual(seenTurns[2].swipeId, 1);
+  assert.ok(injected2.includes('表演建议 #2') && !injected2.includes('表演建议 #1'), 'reroll must not accumulate previous append');
+  assert.ok(injected3.includes('表演建议 #3') && !injected3.includes('表演建议 #2'), 'second reroll must not accumulate previous append');
+
+  // #9: compare the actual prompt slot with per-request receipts.
+  const slot = () => lc.prompts.findLast(p => p.tag === 'lorecodex_context')?.text;
+  const receipts = [], permissions = [];
+  const offGuide = globalThis.LoreCodex.registerProcessor({
+    id: 'guide', canOmitScenes: true, inheritOnQuiet: false,
+    process(ctx) {
+      permissions.push([Object.isFrozen(ctx), ctx.canOmitScenes]);
+      return { append: 'GUIDE_A', omitSceneIds: ['0001', '0001', '0009', 'unknown'] };
+    },
+    onCommit(r) { receipts.push(r); throw Error('isolated callback'); },
+  });
+  await interceptor([u2], 8192, () => {}, 'swipe');
+  assert.deepEqual(permissions[0], [true, false]);
+  assert.ok(slot().includes('苏璃望向星港灯火。') && slot().includes('GUIDE_A'));
+  settings.resultProcessors.guide = { enabled: true, allowOmitScenes: true };
+  await interceptor([u2], 8192, () => {}, 'swipe');
+  assert.deepEqual(permissions[1], [true, true]);
+  assert.ok(!slot().includes('苏璃望向星港灯火。') && slot().includes('GUIDE_A'));
+  assert.deepEqual(receipts[1].omittedSceneIds, ['0001']);
+  assert.deepEqual(receipts[1].keptSceneIds, []);
+  assert.ok(receipts[1].committed && receipts[1].appendAccepted && Object.isFrozen(receipts[1]) && Object.isFrozen(receipts[1].omittedSceneIds));
+  await interceptor([u2], 8192, () => {}, 'quiet');
+  assert.ok(slot().includes('苏璃望向星港灯火。') && !slot().includes('GUIDE_A'));
+  assert.equal(receipts.length, 2);
+  let revoke = false;
+  const other = [];
+  const offOther = globalThis.LoreCodex.registerProcessor({
+    id: 'other', canOmitScenes: true,
+    process() {
+      if (revoke) settings.resultProcessors.guide.allowOmitScenes = false;
+      return { append: revoke ? '  ' : 'GUIDE_B', omitSceneIds: ['0001', '0002'] };
+    },
+    onCommit: r => other.push(r),
+  });
+  settings.resultProcessors.other = { enabled: true, allowOmitScenes: true };
+  await interceptor([u2], 8192, () => {}, 'swipe');
+  assert.match(slot(), /GUIDE_A[\s\S]*GUIDE_B/);
+  assert.deepEqual(other[0].omittedSceneIds, ['0001']);
+  assert.deepEqual(receipts.at(-1), other[0]);
+  await interceptor([u2], 8192, () => {}, 'quiet');
+  assert.ok(!slot().includes('苏璃望向星港灯火。') && slot().includes('GUIDE_B') && !slot().includes('GUIDE_A'));
+  revoke = true;
+  await interceptor([u2], 8192, () => {}, 'swipe');
+  assert.ok(slot().includes('苏璃望向星港灯火。'));
+  assert.deepEqual(other[1].keptSceneIds, ['0001']);
+  assert.ok(other[1].committed && !other[1].appendAccepted && receipts.at(-1).appendAccepted);
+  assert.equal(receipts.at(-1).retrievalId, t1.retrievalId);
+  revoke = false;
+  settings.resultProcessors.guide.allowOmitScenes = true;
+  const originalSearch = lc.searchResult;
+  lc.searchResult = () => {
+    const data = originalSearch();
+    data.scenes.push({ node_id: '0002', text: 'AUTO_TWO', order: 2 });
+    return data;
+  };
+
+  // 4) Carry scene deduplication + blocked scene not exposed.
+  globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0001', title: '手选观测塔', selected: true });
+  globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0009', title: '手选第二幕', selected: true });
+  lc.context.chat = [u2];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u2], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.payloads.length, 1, 'carry must bypass previous cache');
+  const tCarry = seenTurns[seenTurns.length - 1];
+  assert.deepEqual(tCarry.scenes.map((s) => [s.nodeId, s.source]), [['0001', 'carry'], ['0009', 'carry'], ['0002', 'retrieved']]);
+  assert.deepEqual(receipts.at(-1).keptSceneIds, ['0001', '0009']);
+  assert.deepEqual(receipts.at(-1).omittedSceneIds, ['0002']);
+  assert.ok(slot().includes('[node:0001]') && slot().includes('[node:0009]') && !slot().includes('AUTO_TWO'));
+  offOther();
+  offGuide();
+  const timeoutReceipts = [];
+  const offTimeout = globalThis.LoreCodex.registerProcessor({
+    id: 'timeout-guide', timeoutMs: 5, canOmitScenes: true,
+    process: () => new Promise(() => {}),
+    onCommit: r => timeoutReceipts.push(r),
+  });
+  settings.resultProcessors['timeout-guide'] = { enabled: true, allowOmitScenes: true };
+  await interceptor([u2], 8192, () => {}, 'normal');
+  assert.equal(timeoutReceipts.length, 1);
+  assert.ok(timeoutReceipts[0].committed && !timeoutReceipts[0].appendAccepted);
+  assert.ok(slot().includes('苏璃望向星港灯火。'));
+  offTimeout();
+  lc.searchResult = originalSearch;
+
+  // 5) GENERATION_STOPPED aborts in-flight processor and prevents late injection.
+  unregMain();
+  const cancelled = [];
+  let releaseSlow;
+  let slowAborted = false;
+  const unregSlow = globalThis.LoreCodex.registerProcessor({
+    id: 'test-slow', onCommit: r => cancelled.push(r),
+    timeoutMs: 3000,
+    process(_ctx, signal) {
+      return new Promise((resolve) => {
+        signal.addEventListener('abort', () => { slowAborted = true; resolve({ append: '中止后不应注入' }); }, { once: true });
+        releaseSlow = () => resolve({ append: '迟到不应注入' });
+      });
+    },
+  });
+  settings.resultProcessors['test-slow'] = { enabled: true };
+  lc.prompts = [];
+  const u3 = userMsg('触发停止生成测试');
+  lc.context.chat = [u3];
+  const pending = interceptor([u3], 8192, () => {}, 'normal');
+  await new Promise((r) => setTimeout(r, 20));
+  for (const fn of lc.listeners.GENERATION_STOPPED || []) fn();
+  releaseSlow?.();
+  await pending;
+  assert.strictEqual(slowAborted, true, 'GENERATION_STOPPED must abort in-flight processor');
+  assert.strictEqual(lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).length, 0, 'aborted turn must not inject');
+  assert.equal(cancelled.length, 1);
+  assert.ok(!cancelled[0].committed && !cancelled[0].appendAccepted);
+  assert.deepEqual(cancelled[0].keptSceneIds, []);
+  unregSlow();
+
+  // 5b) Stale older request finishing after a newer request must not overwrite newer prompt or cache.
+  let releaseOlder;
+  let raceCall = 0;
+  const unregRace = globalThis.LoreCodex.registerProcessor({
+    id: 'test-race', onCommit: r => cancelled.push(r),
+    timeoutMs: 3000,
+    process() {
+      raceCall++;
+      if (raceCall === 1) {
+        return new Promise((resolve) => {
+          releaseOlder = () => resolve({ append: '旧轮迟到结果' });
+        });
+      }
+      return { append: '新轮正确结果' };
+    },
+  });
+  settings.resultProcessors['test-race'] = { enabled: true };
+  lc.prompts = [];
+  const uOld = userMsg('旧请求消息');
+  const uNew = userMsg('新请求消息');
+  lc.context.chat = [uOld];
+  const oldReq = interceptor([uOld], 8192, () => {}, 'normal');
+  await new Promise((r) => setTimeout(r, 20));
+  lc.context.chat = [uNew];
+  await interceptor([uNew], 8192, () => {}, 'normal');
+  releaseOlder?.();
+  await oldReq;
+  const latestAfterRace = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text || '';
+  assert.ok(latestAfterRace.includes('新轮正确结果') && !latestAfterRace.includes('旧轮迟到结果'), 'stale turn must never overwrite newer prompt');
+  assert.deepEqual(cancelled.map(r => r.committed), [false, false, true]);
+  assert.equal(new Set(cancelled.map(r => r.requestId)).size, 3);
+  unregRace();
+
+  const originalChatId = lc.context.chatId;
+  const stale = [];
+  const offStale = globalThis.LoreCodex.registerProcessor({
+    id: 'chat-switch',
+    process() {
+      lc.context.chatId = 'switched-during-process';
+      return { append: 'STALE_CHAT' };
+    },
+    onCommit: r => stale.push(r),
+  });
+  await interceptor([uNew], 8192, () => {}, 'swipe');
+  lc.context.chatId = originalChatId;
+  offStale();
+  assert.deepEqual(stale.map(r => r.committed), [false]);
+  assert.ok(!slot()?.includes('STALE_CHAT'));
+
+  // 5c) Low-cost mode must not load Wiki characters.
+  let lowCostChars = null;
+  const unregLow = globalThis.LoreCodex.registerProcessor({
+    id: 'test-lowcost',
+    process(ctx) { lowCostChars = ctx.characters; return { append: '低成本建议' }; },
+  });
+  settings.resultProcessors['test-lowcost'] = { enabled: true };
+  settings.retrievalMode = 'low-cost';
+  const uLow = userMsg('低成本模式测试');
+  lc.context.chat = [uLow];
+  await interceptor([uLow], 8192, () => {}, 'normal');
+  assert.deepEqual(lowCostChars, [], 'low-cost mode must not open Wiki for processors');
+  settings.retrievalMode = 'agent';
+  unregLow();
+
+  // 6) No-hit / quiet / disabled: default processors skip; runOnEmpty opt-in handles clean no-hit & reroll without leaking.
+  let skipCalls = 0;
+  const unregSkip = globalThis.LoreCodex.registerProcessor({
+    id: 'test-skip',
+    process() { skipCalls++; return { append: '不应运行' }; },
+  });
+  let sceneHint = '阅览室顶灯已修好。';
+  const emptySeen = [];
+  const unregEmpty = globalThis.LoreCodex.registerProcessor({
+    id: 'test-empty-scene',
+    label: '场景档案',
+    runOnEmpty: true,
+    process(ctx) {
+      emptySeen.push(ctx);
+      return sceneHint ? { append: sceneHint } : undefined;
+    },
+  });
+  settings.resultProcessors['test-skip'] = { enabled: true };
+  settings.resultProcessors['test-empty-scene'] = { enabled: true };
+  lc.searchResult = () => ({ corpus_id: 'demo', skip: true, scenes: [], wiki_pages: [], took_ms: 1, turns: 1 });
+
+  // 6a) Clean no-hit: default processor skipped, runOnEmpty processor injects inside XML.
+  const u4 = userMsg('无命中场景测试');
+  lc.context.chat = [u4];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u4], 8192, () => {}, 'normal');
+  assert.strictEqual(skipCalls, 0, 'default processor must not run on no-hit');
+  assert.strictEqual(emptySeen.length, 1);
+  assert.strictEqual(emptySeen[0].emptyHit, true);
+  assert.strictEqual(emptySeen[0].budget.maxChars, 0);
+  const emptyInjected1 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text);
+  assert.strictEqual(emptyInjected1.length, 1);
+  assert.ok(emptyInjected1[0].text.includes('阅览室顶灯已修好') && emptyInjected1[0].text.includes('</lore_source_reference>'));
+
+  // 6b) Reroll hitting cached empty result with changed scene state: no new retrieval, updated hint, no accumulation.
+  sceneHint = '阅览室窗帘已拉上。';
+  lc.context.chat = [u4, { ...aiMsg('旧回复'), swipe_id: 0 }];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u4], 8192, () => {}, 'swipe');
+  assert.strictEqual(lc.payloads.length, 0, 'no-hit reroll must reuse cached empty retrieval');
+  assert.strictEqual(emptySeen.length, 2);
+  assert.strictEqual(emptySeen[1].cacheHit, true);
+  const emptyInjected2 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text || '';
+  assert.ok(emptyInjected2.includes('窗帘已拉上') && !emptyInjected2.includes('顶灯已修好'));
+
+  // 6c) Next turn with irrelevant scene (returns empty): clears slot, previous hint does not linger.
+  sceneHint = '';
+  const u5 = userMsg('聊聊天气吧');
+  lc.context.chat = [u5];
+  lc.prompts = [];
+  await interceptor([u5], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.prompts.filter((p) => p.tag === 'lorecodex_context').pop()?.text, '', 'empty return must clear previous hint');
+
+  // 6d) quiet / disabled / search failure must never invoke runOnEmpty processor.
+  const countBefore = emptySeen.length;
+  sceneHint = '不应出现';
+  await interceptor([u5], 8192, () => {}, 'quiet');
+  settings.enabled = false;
+  await interceptor([u5], 8192, () => {}, 'normal');
+  settings.enabled = true;
+  lc.searchResult = () => { throw new Error('network error'); };
+  const u6 = userMsg('触发网络异常测试');
+  lc.context.chat = [u6];
+  await interceptor([u6], 8192, () => {}, 'normal');
+  assert.strictEqual(emptySeen.length, countBefore, 'quiet / disabled / search error must not invoke runOnEmpty');
+  assert.strictEqual(skipCalls, 0);
+
+  // 6e) Non-shareable-only hit (e.g. plain card Wiki / outlines without scenes or characters) still triggers runOnEmpty and keeps base content.
+  sceneHint = '大厅落地钟停在三点。';
+  lc.searchResult = () => ({
+    corpus_id: 'demo',
+    skip: false,
+    scenes: [],
+    wiki_pages: [{ id: 'plain_wiki' }],
+    traversal: { read_wiki: ['plain_wiki'], read_wiki_sections: { plain_wiki: null } },
+    took_ms: 1,
+    turns: 1,
+  });
+  const u7 = userMsg('仅命中非共享内容测试');
+  lc.context.chat = [u7];
+  lc.prompts = [];
+  await interceptor([u7], 8192, () => {}, 'normal');
+  assert.strictEqual(skipCalls, 0, 'default processor must stay skipped when only non-shareable content hits');
+  assert.strictEqual(emptySeen.length, countBefore + 1, 'runOnEmpty must still run when baseRecord has no shareable scenes/characters');
+  assert.strictEqual(emptySeen[emptySeen.length - 1].emptyHit, true);
+  const nonShareableInjected = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text || '';
+  assert.ok(nonShareableInjected.includes('不作为人物扮演卡暴露'), 'base non-shareable content must be preserved');
+  assert.ok(nonShareableInjected.includes('大厅落地钟停在三点'), 'runOnEmpty append must be included alongside base content');
+
+  // #7: quiet inherits the Wiki and default append, even if both processors share text.
+  let privateCalls = 0;
+  const unregisterPrivate = globalThis.LoreCodex.registerProcessor({
+    id: 'normal-only', runOnEmpty: true, inheritOnQuiet: false,
+    process() { privateCalls++; return { append: sceneHint + 'LCP_DESK_73' }; },
+  });
+  await interceptor([u7], 8192, () => {}, 'swipe');
+  assert.ok(slot().includes('LCP_DESK_73'));
+  const searches = lc.payloads.length;
+  await interceptor([u7], 8192, () => {}, 'quiet');
+  assert.equal(slot(), nonShareableInjected);
+  const writes = lc.prompts.length;
+  await interceptor([u7], 8192, () => {}, 'quiet');
+  assert.equal(lc.prompts.length, writes);
+  assert.equal(lc.payloads.length, searches);
+  assert.equal(privateCalls, 1);
+  assert.equal(emptySeen.length, countBefore + 2);
+  unregisterPrivate();
+
+  // 6f) Explicit no-corpus mode (__none__) skips corpus search and runs runOnEmpty cleanly.
+  const prevCorpus = settings.corpus;
+  const prevMeta = lc.meta;
+  settings.corpus = '__none__';
+  lc.meta = {};
+  lc.searchResult = () => { throw new Error('must not call corpus search when __none__'); };
+  sceneHint = '原创场景：雨夜便利店门口。';
+  const u8 = userMsg('原创角色卡无书库场景');
+  lc.context.chat = [u8];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u8], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.payloads.length, 0, 'explicit no-corpus must skip corpus retrieval');
+  assert.strictEqual(emptySeen.length, countBefore + 3);
+  assert.strictEqual(emptySeen[emptySeen.length - 1].corpusId, '', 'internal __none__ sentinel must never leak to ctx.corpusId');
+  assert.strictEqual(emptySeen[emptySeen.length - 1].emptyHit, true);
+  const noCorpusInjected = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text || '';
+  assert.ok(noCorpusInjected.includes('原创场景：雨夜便利店门口') && noCorpusInjected.includes('</lore_source_reference>'));
+
+  await interceptor([u8], 8192, () => {}, 'quiet');
+  assert.equal(slot(), noCorpusInjected, 'default inheritance must keep the exact original prompt');
+  const offPrivate = globalThis.LoreCodex.registerProcessor({
+    id: 'only-private', runOnEmpty: true, inheritOnQuiet: false,
+    process() { return { append: 'LCP_DESK_73' }; },
+  });
+  sceneHint = '';
+  await interceptor([u8], 8192, () => {}, 'normal');
+  assert.ok(slot().includes('LCP_DESK_73'));
+  await interceptor([u8], 8192, () => {}, 'quiet');
+  assert.equal(slot(), '', 'omit empty reference wrapper');
+  await interceptor([u8], 8192, () => {}, 'swipe');
+  assert.ok(slot().includes('LCP_DESK_73'));
+  offPrivate();
+  sceneHint = '下一轮默认继承';
+  await interceptor([u8], 8192, () => {}, 'normal');
+  await interceptor([u8], 8192, () => {}, 'quiet');
+  assert.ok(slot().includes(sceneHint), 'a newer turn must replace the pending quiet prompt');
+
+  // Empty return in no-corpus mode clears previous hint.
+  sceneHint = '';
+  const u9 = userMsg('原创角色卡无需提示');
+  lc.context.chat = [u9];
+  lc.prompts = [];
+  await interceptor([u9], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.prompts.filter((p) => p.tag === 'lorecodex_context').pop()?.text, '', 'no-corpus empty return must clear slot');
+
+  settings.corpus = prevCorpus;
+  lc.meta = prevMeta;
+  unregEmpty();
+  unregSkip();
+  settings.resultProcessors = {};
 }
 
 // Throwaway data only: a fake card and fake ST world-info module, never a real card or lorebook.

@@ -429,8 +429,9 @@ export function createTreeAgentCore(pack, adapters = {}) {
             const name = raw.trim();
             if (!name || name.length > 48 || /[\r\n<>{}]/.test(name)) return;
             const group = defaultExpandAliases(name);
-            const key = (group[0] || name).toLowerCase();
-            if (!people.has(key)) people.set(key, { name, aliases: canonAliases(name, group), ids: new Set() });
+            const canonical = group[0] || name;
+            const key = canonical.toLowerCase();
+            if (!people.has(key)) people.set(key, { name: canonical, aliases: canonAliases(canonical, group), ids: new Set() });
             if (id) people.get(key).ids.add(id);
         };
         for (const arc of indexData.arcs || []) {
@@ -1112,6 +1113,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     }
                 } catch (e) {
                     if (signal?.aborted) throw e;
+                    console.warn('[LoreCodex] Decision fallback:', e?.message || e);
                     rerankStatus = `fallback:${String(e?.message || 'decision_429').slice(0, 60)}`;
                     onProgress({ stage: 'fallback', summary: 'Decision' + retrievalFailureReason(e) + ' → ' + (hasChunked ? 'Rerank' : '本地预筛') });
                     if (hasChunked) tryChunked = true;
@@ -1581,8 +1583,8 @@ export function createTreeAgentCore(pack, adapters = {}) {
             const fastGrepMap = new Map();
             const fastTerms = signals.grepQueries?.length ? signals.grepQueries.slice(0, 3) : [q];
             for (const gq of fastTerms) {
-                const g = timedGrep(timing, gq?.query || gq, { maxOrder, limit: 15, sortBy: 'relevance' });
-                if (gq?.cooccur && !g.all_matched) continue;
+                const g = timedGrep(timing, gq?.query || gq, { maxOrder, limit: 15, sort_by: gq?.sort_by || 'relevance' });
+                if (gq?.kind === 'cooccur' && !g.all_matched) continue;
                 for (const h of g.hits || []) {
                     if (!obiById.has(h.node_id) || fastGrepMap.has(h.node_id)) continue;
                     fastGrepMap.set(h.node_id, h);
@@ -1602,6 +1604,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         bm25Hits: fastBm25Hits,
                         extraSceneIds,
                         retrievalLimits: apiCfg.retrievalLimits,
+                        maxConcurrency: apiCfg.maxConcurrency,
                         skipArcPrefilter: isArcScoped || obiPool.length <= 500,
                         limit: cap,
                         signal,
@@ -1634,6 +1637,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         bm25Hits: fastBm25Hits,
                         extraSceneIds,
                         retrievalLimits: apiCfg.retrievalLimits,
+                        maxConcurrency: apiCfg.maxConcurrency,
                         limit: cap,
                         signal,
                     });
@@ -2239,11 +2243,15 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     text:
                         shown
                             .map(({ arc, scenes }) => {
-                                const castStr = (arc.characters || []).length ? ` | 人物:${arc.characters.join('、')}` : '';
-                                const items = Array.isArray(arc.key_items) ? arc.key_items.filter(Boolean) : [];
+                                const isPartial = maxOrder !== null && scenes.length < (arc.scenes || []).length;
+                                const visibleCast = isPartial
+                                    ? [...new Set(scenes.flatMap((s) => Array.isArray(s.characters) ? s.characters : []).filter(Boolean))]
+                                    : (arc.characters || []);
+                                const castStr = visibleCast.length ? ` | 人物:${visibleCast.join('、')}` : '';
+                                const items = isPartial ? [] : (Array.isArray(arc.key_items) ? arc.key_items.filter(Boolean) : []);
                                 const detailStr = items.length
                                     ? ` | 锚点:${items.join('、')}`
-                                    : (arc.description ? `: ${arc.description}` : '');
+                                    : (!isPartial && arc.description ? `: ${arc.description}` : '');
                                 return `- [${arc.arc_id}] (${arc.series || arc.category}${arc.order != null ? '·序' + arc.order : ''}) 《${arc.title}》 (${scenes.length}幕${castStr})${detailStr}`;
                             })
                             .join('\n') || '无匹配篇章',
@@ -2265,8 +2273,12 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         hitArcs.push(aid);
                         expandedArcsSet.add(aid);
                         for (const s of found.scenes) hitNodes.push(s.node_id);
-                        const castStr = (found.arc.characters || []).length ? ` | 人物: ${found.arc.characters.join('、')}` : '';
-                        const descStr = found.arc.description ? `\n  简介: ${found.arc.description}` : '';
+                        const isPartial = maxOrder !== null && found.scenes.length < (found.arc.scenes || []).length;
+                        const visibleCast = isPartial
+                            ? [...new Set(found.scenes.flatMap((s) => Array.isArray(s.characters) ? s.characters : []).filter(Boolean))]
+                            : (found.arc.characters || []);
+                        const castStr = visibleCast.length ? ` | 人物: ${visibleCast.join('、')}` : '';
+                        const descStr = !isPartial && found.arc.description ? `\n  简介: ${found.arc.description}` : '';
                         return `[${aid}] 《${found.arc.title}》(${found.scenes.length}幕${castStr}):${descStr}\n` + found.scenes.map((s) => `  * [${s.node_id}] 《${s.title}》(${s.chars}字): ${s.summary}`).join('\n');
                     })
                     .join('\n\n');
@@ -2454,8 +2466,11 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 const reqArcIds = Array.isArray(args?.arc_ids) ? args.arc_ids : null;
                 const reqChars = Array.isArray(args?.characters) ? args.characters : null;
                 const cf = await runAgentCrossFireTool(args?.query || '', apiCfg, { timing, visibleArcs, maxOrder, limit: args?.limit, arcIds: reqArcIds, characters: reqChars, signal,
-                    onFallback: (name, err, next) => onProgress({ stage: 'fallback',
-                        summary: name + retrievalFailureReason(err) + ' → ' + (next === 'rerank-direct' ? 'Rerank' : '本地预筛') }),
+                    onFallback: (name, err, next) => {
+                        console.warn(`[LoreCodex] ${name} fallback:`, err?.message || err);
+                        onProgress({ stage: 'fallback',
+                            summary: name + retrievalFailureReason(err) + ' → ' + (next === 'rerank-direct' ? 'Rerank' : '本地预筛') });
+                    },
                 });
                 const nodeIds = cf.candidates.map((c) => c.node_id);
                 const arcIds = [...new Set(cf.candidates.map((c) => c.arc_id).filter(Boolean))];
@@ -2977,7 +2992,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         };
     }
 
-    async function crossfireSearch(rawQuery, apiCfg = {}, { maxOrder: rawMaxOrder, limit = 18, arcIds = null, characters = null, signal = null } = {}) {
+    async function crossfireSearch(rawQuery, apiCfg = {}, { maxOrder: rawMaxOrder, limit = 18, arcIds = null, characters = null, signal = null, onFallback = null } = {}) {
         const maxOrder = resolveMaxOrder(rawMaxOrder);
         const visibleArcs = (indexData.arcs || [])
             .filter((a) => isOrderAllowed(a.order, maxOrder))
@@ -2986,7 +3001,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 scenes: (a.scenes || []).filter((s) => isOrderAllowed(effectiveSceneOrder(s, a), maxOrder)),
             }))
             .filter((x) => x.scenes.length > 0);
-        const cf = await runAgentCrossFireTool(rawQuery, apiCfg, { visibleArcs, maxOrder, limit, arcIds, characters, signal });
+        const cf = await runAgentCrossFireTool(rawQuery, apiCfg, { visibleArcs, maxOrder, limit, arcIds, characters, signal, onFallback });
         return cf;
     }
 
