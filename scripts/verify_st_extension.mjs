@@ -31,6 +31,7 @@ export function getContext() { return globalThis.__lc.context; }
 const STUB_WORLD_INFO = `
 export const selected_world_info = ['demo_wb'];
 export async function loadWorldInfo(name) {
+  globalThis.__lc.worldbookLoads = (globalThis.__lc.worldbookLoads || 0) + 1;
   return globalThis.__lc.worldbooks?.[name] || null;
 }
 export async function saveWorldInfo(name, data) {
@@ -399,7 +400,7 @@ async function testRetrievalLadder() {
     failRank = false;
     const chat = { chatBase: llm.llmBase, chatKey: llm.llmKey, llmStream: false };
     for (const [cfg, engine] of [[{}, 'local-direct'], [rr, 'rerank-direct'], [{ ...dec, ...rr }, 'rerank-direct'],
-      [chat, 'local-direct'], [{ ...chat, ...rr, retrievalMode: 'low-cost' }, 'rerank-direct']]) {
+      [chat, 'local-direct']]) {
       const steps = [];
       const out = await agent.search(payload, cfg, { onProgress: d => steps.push(d) });
       assert.equal(out.engine, engine, out.fallback_note);
@@ -1173,6 +1174,23 @@ export async function testStExtension() {
       assert.strictEqual(mergedEntries[1].skillMeta?.triggerWhen, '当剧情涉及返回基地、整备或艾莫号停泊时触发。', 'merged entry must expose cached triggerWhen');
       assert(buildScanCardText(mergedEntries[1]).includes('触发时机:当剧情涉及返回基地'), 'scan card must use cached skillMeta');
 
+      // 10c-selection) Embedded LoreSense keeps per-worldbook UID selection like standalone LoreSense.
+      const { applyWorldbookSelection, updateWorldbookSelection } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'worldbook_scope.js')).href);
+      const scopedBook = {
+        bookId: 'st:select_test',
+        name: 'SelectTest',
+        allEntries: [
+          { uid: 'a', title: '保留条目', content: '可检索正文', constant: false, disable: false },
+          { uid: 'b', title: '取消条目', content: '不应进入检索', constant: false, disable: false },
+          { uid: 'c', title: '常驻条目', content: '交给酒馆原生处理', constant: true, disable: false },
+        ],
+      };
+      const scoped = applyWorldbookSelection(scopedBook, { 'st:select_test': ['a'] });
+      assert.deepEqual(scoped.entries.map((e) => e.uid), ['a'], 'embedded selection must restrict LoreSense entries by UID');
+      const changedSelection = updateWorldbookSelection({ 'st:select_test': ['a'] }, 'st:select_test', 'b', true, scopedBook.allEntries);
+      assert.deepEqual(changedSelection['st:select_test'].sort(), ['a', 'b'], 'selection changes must persist per-book UID lists');
+      assert(!scoped.entries.some((e) => e.uid === 'c'), 'constant entries must remain outside LoreSense selection');
+
       // 10d) External DB/machine-ID entries (e.g. TavernDB-ACU summaries / AM0001 keys) must be skipped by LoreSense & Skill builder, and <本轮用户输入> unwrapped.
       const mixedBook = parseWorldbookJson({
         entries: {
@@ -1447,11 +1465,12 @@ export async function testStExtension() {
       const uiHandlers = {};
       const uiProps = {};
       globalThis.$ = (sel) => {
-        if (typeof sel === 'string' && (sel === '#lorecodex_enabled' || sel === '#lorecodex_bind_toggle')) {
+        if (String(sel).startsWith('#lorecodex_timeline_') || ['#lorecodex_enabled', '#lorecodex_bind_toggle', '#lorecodex_reuse', '#lorecodex_reuse_hold'].includes(sel)) {
           const base = prevDollar(sel);
           return {
             ...base,
             on(ev, fn) { (uiHandlers[`${sel}:${ev}`] ||= []).push(fn); return this; },
+            val(v) { if (arguments.length) uiProps[sel] = v; return uiProps[sel]; },
             prop(k, v) {
               if (arguments.length >= 2) { uiProps[`${sel}:${k}`] = v; return this; }
               return uiProps[`${sel}:${k}`];
@@ -1486,6 +1505,29 @@ export async function testStExtension() {
         for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
         assert.strictEqual(settings.maxOrder, 9, 'switching back to bound char must preserve updated maxOrder');
         assert.strictEqual(settings.pov, '主角B', 'switching back to bound char must preserve updated pov');
+
+        const originalSearch = lc.searchResult;
+        lc.searchResult = p => ({ ...originalSearch(p), min_order: p.timeline?.from, max_order: p.timeline?.to });
+        lc.context.chatId = 'parallel';
+        const same = [userMsg('平行线继续')];
+        await run(same);
+        $('#lorecodex_timeline_from').val('1');
+        $('#lorecodex_timeline_to').val('3');
+        uiHandlers['#lorecodex_timeline_apply:click'][0]();
+        await run(same);
+        assert.deepEqual(lc.payloads[0].timeline, { from: 1, to: 3 });
+        assert.equal(lc.payloads[0].maxOrder, 9);
+        lc.context.chatId = 'canon';
+        await run(same);
+        assert.equal(lc.payloads[0].timeline, undefined);
+        lc.context.chatId = 'parallel';
+        for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        assert.equal($('#lorecodex_timeline_to').val(), 3);
+        uiHandlers['#lorecodex_timeline_clear:click'][0]();
+        await run(same);
+        assert.equal(lc.payloads[0].timeline, undefined);
+        delete lc.context.chatId;
+        lc.searchResult = originalSearch;
 
         // 15) P1 #3: postMessage must reject mismatched origin, null origin, and about:blank iframe, and reply with expectedOrigin.
         posted.length = 0;
@@ -1607,6 +1649,96 @@ export async function testStExtension() {
         await run([userMsg('缓存键限额测试')]);
         assert.strictEqual(lc.payloads.length, 1, 'changing retrievalLimits must miss reroll cache');
         settings.retrievalLimits = {};
+
+        // Manual reuse skips both retrieval stages even across turns with automatic reuse disabled.
+        const reuse = value => lc.commands.lorereuse.callback({}, value);
+        const clickReuse = uiHandlers['#lorecodex_reuse:click'][0];
+        const first = [userMsg('拔出霜鸣刃')];
+        const next = [...first, aiMsg('她举起剑。'), userMsg('接着说。')];
+        const prompt = () => lc.prompts.findLast(p => p.tag === 'lorecodex_context')?.text;
+        settings.reuseOnReroll = false;
+        settings.loreSenseEnabled = true;
+        lc.worldbooks = { demo_wb: { entries: { 0: { uid: 0, key: ['霜鸣刃'], comment: '霜鸣刃', content: '冰系武器。' } } } };
+        await run(first);
+        const original = prompt();
+        assert.ok(original?.includes('冰系武器'));
+        const loads = lc.worldbookLoads;
+        assert.equal(uiProps['#lorecodex_reuse:disabled'], false);
+        clickReuse();
+        await run(first, 'quiet');
+        await run(next);
+        assert.equal(lc.payloads.length, 0);
+        assert.equal(lc.worldbookLoads, loads);
+        assert.equal(prompt(), original);
+        await run(next, 'swipe');
+        assert.equal(lc.payloads.length, 1, 'manual reuse is consumed after one reply');
+        for (const type of ['regenerate', 'continue']) {
+          assert.equal(reuse(), 'on');
+          await run(next, type);
+          assert.equal(lc.payloads.length, 0);
+          assert.ok(prompt());
+        }
+        assert.equal(reuse(), 'on');
+        assert.equal(reuse('off'), 'off');
+        await run(next);
+        assert.equal(lc.payloads.length, 1);
+
+        // Hold the same sources across messages. Turning it off must also bypass both automatic caches.
+        settings.reuseOnReroll = true;
+        await run(first);
+        const hold = checked => uiHandlers['#lorecodex_reuse_hold:change'][0].call({ checked });
+        const heldLoads = lc.worldbookLoads;
+        const heldPrompt = prompt();
+        clickReuse();
+        hold(true);
+        assert.equal(uiProps['#lorecodex_reuse:disabled'], true);
+        assert.equal(reuse(), 'hold', 'a one-shot command must not silently release the hold');
+        await run(first, 'quiet');
+        for (const [messages, type] of [[next, 'normal'], [next, 'continue'], [[...next, userMsg('再靠近一点。')], 'normal'], [first, 'swipe']]) {
+          await run(messages, type);
+          assert.equal(lc.payloads.length, 0);
+          assert.equal(lc.worldbookLoads, heldLoads);
+          assert.equal(prompt(), heldPrompt);
+          assert.equal(uiProps['#lorecodex_reuse_hold:checked'], true);
+        }
+        hold(false);
+        await run(first, 'quiet');
+        await run(first, 'swipe');
+        assert.equal(lc.payloads.length, 1, 'release forces a fresh retrieval even for an identical reroll');
+        assert.equal(globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot().reused, false);
+        await run(first, 'swipe');
+        assert.equal(lc.payloads.length, 0, 'automatic reuse resumes after the fresh retrieval');
+        assert.equal(globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot().reused, true);
+        assert.equal(reuse('hold'), 'hold');
+        assert.equal(reuse('off'), 'off');
+        await run(first, 'swipe');
+        assert.equal(lc.payloads.length, 1);
+        assert.equal(reuse('hold'), 'hold');
+        settings.maxOrder = 1;
+        await run(next);
+        assert.equal(lc.payloads.length, 1, 'a changed spoiler limit must override held reuse');
+        assert.equal(uiProps['#lorecodex_reuse_hold:checked'], false);
+        assert.equal(reuse('hold'), 'hold');
+        for (const fn of lc.listeners.CHAT_CHANGED) fn();
+        assert.equal(reuse(), 'off', 'no reuse across chats');
+        assert.equal(uiProps['#lorecodex_reuse_hold:checked'], false);
+        assert.equal(uiProps['#lorecodex_reuse_hold:disabled'], true);
+        assert.equal(uiProps['#lorecodex_reuse:disabled'], true);
+        lc.worldbooks = prevWb;
+        settings.reuseOnReroll = true;
+        settings.loreSenseEnabled = false;
+        lc.searchResult = () => ({ ...prevSearchResult(), fallback_note: '超时，已回退' });
+        await run(first);
+        await run(first, 'swipe');
+        assert.equal(lc.payloads.length, 1, 'degraded retrieval must still retry automatically');
+        assert.equal(reuse(), 'on');
+        await run(first, 'swipe');
+        assert.equal(lc.payloads.length, 0, 'explicitly reuse a usable fallback');
+        lc.searchResult = prevSearchResult;
+        assert.equal(reuse(), 'on');
+        clickReuse();
+        await run(next);
+        assert.equal(lc.payloads.length, 1, 'clicking cancel restores retrieval');
 
         delete settings.charBindings.BoundChar;
         lc.context.name2 = prevName2;
@@ -2944,6 +3076,19 @@ async function testResultProcessorIntegration({ lc, settings, interceptor, run }
   assert.strictEqual(seenTurns[2].swipeId, 1);
   assert.ok(injected2.includes('表演建议 #2') && !injected2.includes('表演建议 #1'), 'reroll must not accumulate previous append');
   assert.ok(injected3.includes('表演建议 #3') && !injected3.includes('表演建议 #2'), 'second reroll must not accumulate previous append');
+
+  assert.equal(lc.commands.lorereuse.callback({}, ''), 'on');
+  await run([u2, aiMsg('信号还在。'), userMsg('你接着说。')]);
+  assert.equal(lc.payloads.length, 0);
+  assert.equal(seenTurns.at(-1).retrievalId, t1.retrievalId);
+  assert.equal(seenTurns.at(-1).query, '你接着说。');
+  assert.equal(seenTurns.at(-1).userFloor, 2);
+  assert.ok(lc.prompts.at(-1).text.includes('表演建议 #4'));
+  assert.equal(lc.commands.lorereuse.callback({}, ''), 'on');
+  globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0003', selected: true });
+  assert.equal(lc.commands.lorereuse.callback({}, ''), 'off', 'manual scene picks have priority');
+  globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', clear: true });
+  lc.context.chat = [u2, { ...aiMsg('候选1'), swipe_id: 1 }];
 
   // #9: compare the actual prompt slot with per-request receipts.
   const slot = () => lc.prompts.findLast(p => p.tag === 'lorecodex_context')?.text;

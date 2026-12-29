@@ -1,3 +1,5 @@
+**English** | [简体中文](./README.md)
+
 # LoreCodex (`st-tree-lore`)
 
 [![CI](https://github.com/lena13144/lorecodex/actions/workflows/ci.yml/badge.svg)](https://github.com/lena13144/lorecodex/actions/workflows/ci.yml)
@@ -23,7 +25,7 @@ Import a novel or a script. Talk to a character, or try writing the scene where 
 
 You can follow the Librarian’s trail and read the pages it opened. It might be looking for the day those two parted. You might stop along the way and spend a rainy afternoon in their company.
 
-[Get started](#start) · [Download v4.3.0](https://github.com/lena13144/lorecodex/releases/tag/v4.3.0) · [Reuse a scene](#history) · [简体中文](./README.md)
+[Get started](#start) · [Download v4.3.0](https://github.com/lena13144/lorecodex/releases/tag/v4.3.0) · [Reuse a scene](#history)
 
 ### Which mode should I use?
 
@@ -57,10 +59,37 @@ LoreCodex bundles a pure-frontend engine (`browser_engine.js`) and workbench UI.
    ```
 3. Refresh the page and expand **LoreCodex 树形典籍检索** in the right sidebar (or run `/loreui` anytime to open the embedded workbench). A built-in sample corpus is preloaded so you can try it right away.
 
+### Which installation should regular players use?
+
+- **SillyTavern / TauriTavern extension**: follow the steps above and install from the repository URL. This is the recommended option with the full extension UI.
+- **Tavern Helper script**: download the [LoreCodex Tavern Helper JSON](https://github.com/lena13144/lorecodex/releases/download/v4.4.0/LoreCodex-v4.4.0-tavern-helper.json), import it in Tavern Helper's script library, enable the global script, and refresh the Tavern page. Use this option if you already manage your extensions through Tavern Helper scripts.
+
+Enable only one of these two installation methods. Running the original extension and the Tavern Helper version together will perform duplicate retrieval and injection.
+
+### For character-card authors
+
+To bundle LoreCodex with a character card, avoid putting the full 1.5 MB script in the card. Add this line as the Tavern Helper script content:
+
+```js
+await import('https://cdn.jsdelivr.net/gh/lena13144/lorecodex@main/examples/lorecodex-tavern-helper-loader.js');
+```
+
+The stable loader downloads the versioned main script from GitHub Releases and hands it to the Tavern page. Card authors only need to embed this line, so a new LoreCodex release does not require republishing the character card. See [`docs/TAVERN-HELPER-CARD-AUTHOR.md`](./docs/TAVERN-HELPER-CARD-AUTHOR.md) for the full guide.
+
 ### 2. Configure the Retrieval Model
 1. Click **去配置** in the sidebar, or **模型** in the top-right corner of the workbench;
 2. Enter any OpenAI-compatible **API Base URL** and **API Key** (DeepSeek, Gemini, OpenRouter, SiliconFlow, etc.), click **拉取模型** to fetch the model list, and save (leave `Max Tokens` blank to use the model's native limit).
 3. **CORS Request Mode (`跨域请求`)**: defaults to **Auto Fallback (`自动回退`)**—tries a direct browser request first and falls back to SillyTavern's proxy on network/CORS errors. You can also switch to **Always Proxy** or **Direct Only** under `模型 → 跨域请求`. Using the Tavern proxy requires `enableCorsProxy: true` in a trusted server's `config.yaml`.
+
+### Configure the Decision API
+
+**Low-cost Decision two-hop** requires a Decision API. It never silently falls back to BM25 or ordinary Chat. Open `模型 → 检索模式与零向量高速引擎` and fill in:
+
+- **Decision API Keys**: one key per line, or multiple keys separated by commas;
+- **Decision model**: for example `gemini-decision-1` or `subq-snap-1.3`;
+- **Decision Endpoint**: leave blank for the default endpoint, or enter a compatible relay endpoint.
+
+This mode performs one Crossfire retrieval flow. Decision first filters the relevant arcs, then scores candidate scenes, and the selected original text is injected directly. If the Decision API is unavailable, LoreCodex reports an error instead of silently using BM25, local-only retrieval, or ordinary Chat.
 
 > **Privacy**　Remote models may receive chat and source text. The Tavern proxy also receives the request body and API key when forwarding a request. Select **仅浏览器直连** and save to prevent proxy fallback.
 
@@ -72,6 +101,10 @@ Click **导入** in the workbench top bar (or open **书库管理**):
 ### 4. Start Roleplaying (Recommended Daily Setup)
 
 Keep the top **启用** toggle on in the sidebar, select your corpus, and set your **spoiler limit (`防剧透上限`)** and **character binding (`绑角色`)**.
+
+For alternate storylines, open **手动时间线** in the sidebar, enter the first and last corpus order numbers (e.g. 1 and 3), then click **应用**. Both ends are included. The Librarian uses recent dialogue to find relevant background within this range and respects any earlier spoiler limit. Scenes inherit their arc's order if needed. Scenes with neither order are excluded.
+
+The range stays fixed for this chat and corpus until you change it or click **解除**. Applying or clearing it resets pending reuse and manually queued scenes. Native Tavern worldbooks remain under Tavern's control. If you use an external LoreCodex server, update it alongside the extension.
 
 **Try the demo.** Select 《苍穹残响·灰烬星港编年史》 and allow chapter one. Ask “Who said 欢迎回到泥潭 to Zero-7 at the spaceport?” Open **上次检索** in the sidebar and check the scene with Su Li (苏璃) by the ship’s gangway.
 
@@ -99,6 +132,10 @@ Keep the top **启用** toggle on in the sidebar, select your corpus, and set yo
 3. Send your message as usual. Retrieval still runs. Your picks follow the current spoiler limit and are deduplicated. The earlier guide stays behind.
 
 You can pick scenes **previously selected** in this corpus. They use context space and clear after injection. Pick them again before regenerating. Reloading or switching chats or corpora also clears your picks.
+
+**Still in the same scene?** Turn on **持续复用** or type `/lorereuse hold` to keep the same guide and sources across messages, continuations, and rerolls. Switching it off or typing `/lorereuse off` forces a fresh search on the next reply, even on a reroll.
+
+For one reply, click **下次复用** or type `/lorereuse`. Click **取消复用** to cancel. Both modes skip worldbook and corpus searches, even with automatic reroll reuse off. Reloading, switching chats or corpora, or changing spoiler limits clears the request. Hand-picked scenes take priority and stay single-use.
 
 **Inspect timing.** Open **上次检索 → 耗时明细** for the stages before writing starts. **检索耗时明细** in a saved run shows individual requests and retry delays. Cache usage appears when the provider reports it.
 
@@ -153,7 +190,7 @@ Current message + recent N turns (+ optional external # 记忆召回 hints)
 
 For low-RPM APIs, relays without Function Calling, or rapid full-corpus scans, the fast engine requires **zero pre-built embeddings**:
 - **Deterministic hard-pruning**: when `characters` or `arc_ids` are specified, it filters directly to matching scenes with `±1` neighbor continuity and reports scanned vs. remaining coverage so the agent never stops blindly.
-- **Candidate search** can use Decision, chunked reranking or local BM25F and alias search. Single-pass mode sends candidates for a final chat review. In multi-turn mode the Librarian can call crossfire_search as needed.
+- **Candidate search** can use Decision, chunked reranking or local BM25F and alias search. Low-cost Decision two-hop uses Decision for both arc filtering and scene scoring. In multi-turn mode the Librarian can call crossfire_search as needed.
 
 ### 3. Living Librarian Notebook (`Loria`) & Cross-Device Storage
 - **Librarian Notebook**: after verified `read_scene` lookups, Loria records pointer-only notes and exponentially decaying co-access links locally (zero vectors, strictly spoiler-gated), letting follow-up turns jump straight to the source text.
@@ -162,6 +199,7 @@ For low-RPM APIs, relays without Function Calling, or rapid full-corpus scans, t
 ### 4. Slash Commands
 - `/loreui` — Open the embedded workbench
 - `/lorecodex [on|off]` — Toggle LoreCodex retrieval
+- `/lorereuse` — Reuse once. Use `/lorereuse hold` for ongoing reuse and `/lorereuse off` to stop.
 - `/lorecorpus <corpus_id>` — Switch active corpus
 - `/loreorder <n|off>` — Set or clear the spoiler chapter limit
 - `/lorepov <character>` — Set active POV (scenes where the POV character is absent are marked as background/hearsay)
@@ -170,10 +208,12 @@ For low-RPM APIs, relays without Function Calling, or rapid full-corpus scans, t
 
 ## Release Packages & Agent Integrations (`dsh` / MCP / CLI)
 
-[**GitHub Releases**](https://github.com/lena13144/lorecodex/releases) provides **4 standalone packages**:
+[**GitHub Releases**](https://github.com/lena13144/lorecodex/releases) provides **5 standalone packages**:
 
 | Package | Target Use Case | Contents |
 | :--- | :--- | :--- |
+| [`LoreCodex-v4.4.0-tavern-helper.json`](https://github.com/lena13144/lorecodex/releases/download/v4.4.0/LoreCodex-v4.4.0-tavern-helper.json) | Players who already use Tavern Helper | One global script containing the retrieval engine, settings panel, workbench, and local corpus support |
+| [`lorecodex-tavern-helper-v4.4.0.js`](https://github.com/lena13144/lorecodex/releases/download/v4.4.0/lorecodex-tavern-helper-v4.4.0.js) | Character-card authors embedding the script remotely | Versioned main script downloaded by the stable card loader and executed by the Tavern page |
 | [`lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip) | SillyTavern & TauriTavern users (no backend) | `st-tree-lore` extension, `IndexedDB` / `st-files` frontend engine, embedded workbench UI, in-browser builders & sample corpus |
 | [`lorecodex-cloud-builder-kit-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-cloud-builder-kit-v4.3.0.zip) | Build corpora with cloud web AIs (Gemini / Claude / Grok, etc.) | Zero-dependency Python split/pack scripts & `AGENT_INSTRUCTIONS.md` to generate `.lorepack.json` without an external API key |
 | [`lorecodex-agent-dsh-mcp-plugin-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-agent-dsh-mcp-plugin-v4.3.0.zip) | AI Agents (DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity) | Cordis (`dsh`) plugin, MCP stdio server, Agent Skill & core tree engine |

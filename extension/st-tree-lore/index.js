@@ -1,6 +1,7 @@
 import { wikiStorageKey, canonStorageKey, canonPage, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles } from './engine/role_wiki.js';
 import { createStoryOracleBridge, executeLocalBookTool, formatTimelineTag, normalizeLookaheadSteps } from './oracle_bridge.js';
 import { createResultProcessorRegistry, deepFreeze, installGlobalApi, normalizeProcessorSettings, projectTurnSnapshot, runResultProcessors } from './engine/result_processors.js';
+import { applyWorldbookSelection, isLoreSenseSelectableEntry, updateWorldbookSelection } from './engine/loresense/worldbook_scope.js';
 
 const stRootUrl = new URL(
     import.meta.url.includes('/scripts/extensions/')
@@ -83,7 +84,7 @@ const defaultSettings = {
     ragServer: 'http://127.0.0.1:5240',
     corpus: '',
     maxOrder: null,
-    recentTurns: 5,
+    recentTurns: 2,
     maxScenes: 0,
     maxTurns: 8,
     pov: '',
@@ -122,6 +123,7 @@ const defaultSettings = {
     loreSenseTimeoutMs: 0,
     loreSenseThreshold: 0.55,
     loreSenseCrossfire: true,
+    loreSenseWorldbookSelection: {},
     resultProcessors: {},
 };
 
@@ -232,7 +234,7 @@ function isAutoRewriteTurn(ctx, chat) {
     return hasMarker(ctx?.chat) || hasMarker(chat);
 }
 
-function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision, plotGuidance = '') {
+function retrievalCacheKey(cfg, msgs, recentChat, scope, revisions, plotGuidance = '') {
     const effective = filterEffectiveMessages(msgs);
     let idx = -1;
     for (let i = effective.length - 1; i >= 0; i--) {
@@ -243,13 +245,24 @@ function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision, pl
     const cleanedMes = cleanMessage(effective[idx].mes, cfg.stripTags);
     if (!cleanedMes) return '';
     return JSON.stringify([
-        ctx?.chatId ?? '',
-        wikiKey, wikiRevision,
-        ctx?.name1 ?? '',
-        ctx?.name2 ?? '',
+        scope, revisions,
         idx,
         String(effective[idx].mes),
         idx === effective.length - 1 ? recentChat : collectRecentChat(effective.slice(0, idx + 1), cfg.recentTurns, cfg.stripTags),
+        plotGuidance || '',
+    ]);
+}
+
+// 手动复用可以跨楼层，但不能跨聊天、角色、书库或防剧透范围。
+function retrievalScope(cfg, ctx) {
+    return JSON.stringify([
+        ctx?.chatId, ctx?.groupId, ctx?.characterId, ctx?.name1, ctx?.name2, currentWikiKey(ctx, cfg),
+        isUsingLocalEngine(cfg) ? cfg.storageMode : getServerBase(cfg), historyLimit(cfg), chatTimeline(cfg),
+        cfg.loreSenseEnabled ? [worldInfoMod?.selected_world_info, ctx?.characters?.[ctx.characterId]?.data?.extensions?.world,
+            cfg.loreSenseMode, cfg.loreSenseMaxChars, cfg.loreSenseMaxEntries, cfg.loreSenseThreshold, cfg.loreSenseCrossfire,
+            cfg.loreSenseWorldbookSelection && typeof cfg.loreSenseWorldbookSelection === 'object'
+                ? Object.keys(cfg.loreSenseWorldbookSelection).sort().map((k) => [k, cfg.loreSenseWorldbookSelection[k]])
+                : null] : null,
         isExplicitNoCorpus(cfg) ? NO_CORPUS_ID : resolveActiveCorpusId(cfg),
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
@@ -263,13 +276,12 @@ function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision, pl
         normalizeMaxOrder(cfg.maxOrder),
         normalizeMaxScenes(cfg.maxScenes),
         normalizeMaxTurns(cfg.maxTurns),
-        Math.max(1, Number(cfg.recentTurns) || 5),
+        Math.max(1, Number(cfg.recentTurns) || 2),
         cfg.pov || '',
         cfg.customXmlTag || '',
         cfg.customHeader || '',
         cfg.customPriorityRule || '',
         cfg.stripTags || '',
-        plotGuidance || '',
         cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object'
             ? Object.keys(cfg.retrievalLimits).sort().map(k => [k, cfg.retrievalLimits[k]])
             : null,
@@ -552,7 +564,7 @@ function collectRecentChat(chat, maxTurns, stripTags = '') {
             return {
                 role: m.is_user ? 'user' : 'assistant',
                 name: m.name || '',
-                text: t.length <= 3500 ? t : (t.slice(0, 1200) + '\n…\n' + t.slice(-2300)),
+                text: t,
             };
         })
         .filter(m => m.text);
@@ -1065,8 +1077,26 @@ function carryKey(cfg) {
         isUsingLocalEngine(cfg) ? cfg.storageMode : getServerBase(cfg)]);
 }
 
+function chatTimeline(cfg) {
+    return cfg.timelineByChat?.[carryKey(cfg)];
+}
+
+function renderTimeline(cfg) {
+    const range = chatTimeline(cfg);
+    const available = Boolean(getContext()?.chatId && wikiCorpus(cfg));
+    const end = historyLimit(cfg);
+    $('#lorecodex_timeline_from').val(range?.from ?? '');
+    $('#lorecodex_timeline_to').val(range?.to ?? '');
+    $('#lorecodex_timeline_apply').prop('disabled', !available);
+    $('#lorecodex_timeline_clear').prop('disabled', !range);
+    $('#lorecodex_timeline_status').text(!available ? '请先打开聊天并选择书库' : !range ? '未限定'
+        : end < range.from ? '起点超过防剧透上限' : `序 ${range.from}–${end}${end < range.to ? '（受防剧透限制）' : ''}`);
+}
+
 function renderCarry(cfg) {
+    renderTimeline(cfg);
     if (carryScope !== carryKey(cfg)) carriedNodes.clear();
+    renderReuse(cfg);
     const box = $('#lorecodex_carry');
     box.toggle(!!carriedNodes.size);
     box.find('span').text((cfg.enabled ? '下次回复会参考 ' : '请先启用 LoreCodex，已选 ') + carriedNodes.size + ' 段原文');
@@ -1083,15 +1113,17 @@ function renderCarry(cfg) {
 function historyLimit(cfg) {
     const gate = corporaMap.get(wikiCorpus(cfg))?.spoiler_gate;
     const requested = normalizeMaxOrder(cfg.maxOrder) ?? (gate?.enabled ? gate.default_max_order : 0);
-    return Math.min(requested > 0 ? requested : Infinity, gate?.hard_cap > 0 ? gate.hard_cap : Infinity);
+    return Math.min(requested > 0 ? requested : Infinity, gate?.hard_cap > 0 ? gate.hard_cap : Infinity,
+        chatTimeline(cfg)?.to ?? Infinity);
 }
 
-function historyOptions(runs, corpus, limit) {
+function historyOptions(runs, corpus, limit, from) {
     return runs.filter(r => r.corpus_id === corpus && !r.output?.skip && Array.isArray(r.output?.scenes))
         .map(r => ({
             time: new Date(r.ts || r.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
             query: String(r.input?.query || r.input?.onDemand || '根据对话找到的原文').slice(0, 80),
             scenes: r.output.scenes.filter(s => s?.node_id && s.text &&
+                (!from || s.order >= from) &&
                 (!Number.isFinite(limit) || s.order == null || (s.order > 0 && s.order <= limit))),
         })).filter(r => r.scenes.length);
 }
@@ -1116,7 +1148,7 @@ async function showHistory(picker, cfg) {
             runs = (await response.json()).runs;
         }
         if (!picker.open || scope !== carryKey(cfg) || limit !== historyLimit(cfg)) return;
-        const options = historyOptions(runs, corpus, limit);
+        const options = historyOptions(runs, corpus, limit, chatTimeline(cfg)?.from);
         if (!options.length) {
             list.textContent = '当前书库和进度下还没有可选的原文。聊天中找到并保存原文后，就能在这里选。开启本局记忆便签的对话不会保存检索记录。';
             return;
@@ -1208,7 +1240,47 @@ function timingPreview(snap) {
         <div>送入正文的参考资料 ${snap.prompt_chars || 0} 字符</div></details>`;
 }
 
+function reuseUnavailable(cfg) {
+    if (!cfg.enabled) return '请先启用 LoreCodex';
+    if (carriedNodes.size && carryScope === carryKey(cfg)) return '已手选原文，本轮照常检索';
+    if (!lastRetrievalCache?.base.baseHasContent || lastRetrievalCache.scope !== retrievalScope(cfg, getContext())) {
+        return '暂无可复用的检索结果';
+    }
+    return '';
+}
+
+function renderReuse(cfg) {
+    const reason = reuseUnavailable(cfg);
+    if (reason && lastRetrievalCache) lastRetrievalCache.reuseMode = '';
+    const once = lastRetrievalCache?.reuseMode === 'once';
+    const held = lastRetrievalCache?.reuseMode === 'hold';
+    $('#lorecodex_reuse_hold').prop('disabled', Boolean(reason)).prop('checked', held);
+    $('#lorecodex_reuse').prop('disabled', Boolean(reason) || held).attr('aria-pressed', String(once))
+        .text(once ? '取消复用' : '下次复用');
+    $('#lorecodex_reuse_status').text(reason || (held ? '持续沿用上次资料，关闭后下次回复重新检索'
+        : once ? '下次回复将沿用上次资料，跳过检索'
+        : lastRetrievalCache?.forceFresh ? '下次回复将重新检索' : '可沿用上次资料，跳过检索'));
+}
+
+function setReuseMode(cfg, mode) {
+    const reason = mode && (activeRetrievalAbort ? '请等本轮检索完成' : reuseUnavailable(cfg));
+    if (reason) toastr.warning(reason);
+    else {
+        const released = !mode && lastRetrievalCache?.reuseMode === 'hold';
+        if (lastRetrievalCache) {
+            if (released) lastRetrievalCache.forceFresh = true;
+            lastRetrievalCache.reuseMode = mode;
+        }
+        toastr.info(mode === 'hold' ? '已开启持续复用，关闭后重新检索'
+            : mode === 'once' ? '下次回复将复用上次检索，仅一次'
+            : released ? '已关闭持续复用，下次回复重新检索' : '已取消手动复用');
+    }
+    renderReuse(cfg);
+    return lastRetrievalCache?.reuseMode === 'once' ? 'on' : lastRetrievalCache?.reuseMode || 'off';
+}
+
 function renderLastPreview(cfg) {
+    renderReuse(cfg);
     $('#lorecodex_wiki_open').text(lastInjectionSnapshot?.wikiDraft ? '审阅改稿' : '打开 Wiki');
     $('#lorecodex_canon_open').text(lastInjectionSnapshot?.canonDraft ? '审阅档案' : '打开图鉴');
     const box = $('#lorecodex_last_preview');
@@ -1222,8 +1294,8 @@ function renderLastPreview(cfg) {
     const lmMatched = Array.isArray(lm.matched) ? lm.matched : [];
     const lmSaved = lm.saved || null;
     const statusPill = snap.skip
-        ? `<span class="lorecodex-pill skip">跳过注入</span>${snap.reused ? '<span class="lorecodex-pill" title="用户消息未变，沿用上次检索结果">复用</span>' : ''}`
-        : `<span class="lorecodex-pill ok">命中 ${snap.scenes.length} 幕${snap.outlines?.length ? ` · ${snap.outlines.length}大纲` : ''}</span>${snap.reused ? '<span class="lorecodex-pill" title="用户消息未变，沿用上次检索结果">复用</span>' : ''}`;
+        ? '<span class="lorecodex-pill skip">跳过注入</span>'
+        : `<span class="lorecodex-pill ok">命中 ${snap.scenes.length} 幕${snap.outlines?.length ? ` · ${snap.outlines.length}大纲` : ''}</span>`;
     const memPill = lmMatched.length
         ? `<span class="lorecodex-pill accent" title="司书笺语直达索引命中">笺语×${lmMatched.length}</span>`
         : (lmSaved?.action === 'created' ? `<span class="lorecodex-pill accent" title="司书笺语记入新条目">新录笺语</span>` : '');
@@ -1271,6 +1343,7 @@ function renderLastPreview(cfg) {
                     <span class="lorecodex-muted" style="flex-shrink:0;">上次检索</span>
                     ${engineLabels[snap.engine] ? `<span class="lorecodex-pill accent">${escHtml(engineLabels[snap.engine])}</span>` : ''}
                     ${statusPill}
+                    ${snap.reused ? `<span class="lorecodex-pill">${snap.manualReuse === 'hold' ? '持续复用' : snap.manualReuse ? '手动复用' : '复用'}</span>` : ''}
                     ${memPill}
                     ${orderPill}
                     ${snap.fallback_note ? `<span class="lorecodex-ls-warn">已回退 · ${escHtml(snap.fallback_note)}</span>` : ''}
@@ -1403,6 +1476,7 @@ async function commitTurnResult({
         if (wikiCorpus(liveCfg) !== corpusAtStart) return false;
         if (normalizeMaxOrder(liveCfg.maxOrder) !== maxOrderAtStart) return false;
         if (dataVersion !== dataVersionAtStart) return false;
+        if (turnCtx.manualReuse && (turnCtx.scope !== retrievalScope(liveCfg, liveCtx) || lastRetrievalCache?.base !== base)) return false;
         return true;
     };
 
@@ -1425,7 +1499,7 @@ async function commitTurnResult({
                 targetFloor,
                 swipeId,
                 cacheHit,
-                query: base.query,
+                query: turnCtx.query ?? base.query,
                 maxOrder: base.maxOrder,
                 scenes: base.baseScenes,
                 characters: base.baseCharacters,
@@ -1489,15 +1563,19 @@ async function commitTurnResult({
             ...base.snapshot,
             skip: !finalPromptText,
             reused: cacheHit,
+            manualReuse: turnCtx.manualReuse,
             timing: cacheHit ? null : base.snapshot.timing,
             prompt_chars: finalPromptText.length,
             omittedCount: omitted.size,
             processorReports: procResult.reports,
         };
 
-        if (!cacheHit && cacheKey && !searchFailed) {
+        if (!cacheHit && cacheKey && (!searchFailed || base.baseHasContent) && (!dataFallbackNote || base.baseHasContent)) {
             lastRetrievalCache = {
-                key: cacheKey,
+                // 回退后仍有可用资料时允许手动沿用，自动重试仍会重新检索。
+                key: dataFallbackNote ? '' : cacheKey,
+                scope: turnCtx.scope,
+                sourceRevision: turnCtx.sourceRevision,
                 snapshot: base.snapshot,
                 chatId: chatIdAtStart,
                 cleanQuery: base.query,
@@ -1546,6 +1624,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
     const corpusId = resolveActiveCorpusId(cfg);
     const corpusMeta = corpusId ? (corporaMap.get(corpusId) || null) : null;
     const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+    const timeline = chatTimeline(cfg);
     const fastRecall = fastRecallBundle?.fastRecall || null;
     const rawFastWorldbookEntries = Array.isArray(fastRecallBundle?.worldbookEntries) ? fastRecallBundle.worldbookEntries : [];
     const lookaheadSteps = normalizeLookaheadSteps(cfg.lookaheadSteps, 2);
@@ -1583,6 +1662,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
                 maxScenes: normalizeMaxScenes(cfg.maxScenes),
                 maxTurns: normalizeMaxTurns(cfg.maxTurns),
                 maxOrder: maxOrder === null ? undefined : maxOrder,
+                timeline,
                 pov: cfg.pov || '',
                 apiConfig: buildApiConfig(cfg),
                 includeHorizon: true,
@@ -1594,6 +1674,9 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
                 ...((forPrePlot || sessionRecall?.length) ? { disableMemoryWrite: true } : {}),
             }, { onProgress: (d) => { if (!signal?.aborted) onProgress({ ...d, ms: (d.ms || 0) + (fastRecallBundle?.senseMs || 0) }); }, signal, timer });
             if (!data && signal?.aborted) throw signal.reason || new Error('检索已中止');
+            if (timeline && (data.min_order !== timeline.from || !(data.max_order <= timeline.to && data.max_order >= timeline.from))) {
+                throw new Error('检索服务未确认手动时间线，请同步更新 LoreCodex 服务端');
+            }
             if (timer && timer.phases.book == null) timer.mark('remote');
         } catch (err) {
             const timeoutReason = getTimeoutReason?.() || '';
@@ -1700,7 +1783,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         const local = isUsingLocalEngine(cfg);
         const server = getServerBase(cfg);
         // Zero explicitly disables the default cutoff. The engine still enforces its hard cap.
-        const gate = limit ?? maxOrder;
+        const gate = timeline ? Math.min(historyLimit(cfg), limit || Infinity) : limit ?? maxOrder;
         const reads = await Promise.allSettled(carry.map(id => readOriginalScene(corpusId, id, gate, local, server, signal)));
         if (signal?.aborted || currentChatId !== getContext()?.chatId) {
             return { agentHandled: true, ok: false, skip: true, promptText: '' };
@@ -1714,6 +1797,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         for (const [i, result] of reads.entries()) {
             const sc = result.value;
             if (!carriedNodes.has(carry[i]) || !sc?.text || sc.blocked || sc.node_id !== carry[i] ||
+                (timeline && !(sc.order >= timeline.from)) ||
                 (gate > 0 && sc.order != null && !(sc.order > 0 && sc.order <= gate))) continue;
             const text = [sc.text, ...(sc.characters || [])].join('\n').toLowerCase();
             extra.push({ ...sc, present: terms.some(t => text.includes(t.toLowerCase())) });
@@ -1869,7 +1953,7 @@ function clearInjection(cfg) {
 function cachedTurnMatches(cached, cfg, ctx) {
     return cached && cached.chatId === (ctx?.chatId ?? '') && cached.wikiKey === currentWikiKey(ctx, cfg)
         && cached.corpusAtStart === wikiCorpus(cfg) && cached.maxOrderAtStart === normalizeMaxOrder(cfg.maxOrder)
-        && cached.dataVersionAtStart === dataVersion;
+        && cached.dataVersionAtStart === dataVersion && cached.scope === retrievalScope(cfg, ctx);
 }
 
 async function replayCachedRetrieval(cfg, cached, clear, signal, generationType, msgs) {
@@ -1913,7 +1997,7 @@ async function loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall) 
     ]);
     const memory = session?.enabled ? { key: sessionKey, stored: session, state: sessionState(msgs, session) } : null;
     const cardWiki = stored?.enabled && (stored.pages?.length || stored.allowDraft) ? stored : null;
-    const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+    const maxOrder = chatTimeline(cfg) ? historyLimit(cfg) : normalizeMaxOrder(cfg.maxOrder);
     const roles = activeCardRoles(adapted, maxOrder);
     // People handed to the native lorebook must not be injected a second time from the shared original.
     const handed = new Set((adapted?.roles || []).filter(p => p.native).map(p => p.name));
@@ -2030,7 +2114,7 @@ async function runLoreRetrieval(chat, signal, {
             : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : [])));
         const { query, onDemand, sessionRecall, externalRecall } = preloaded?.input || buildRetrievalInput(msgs, cfg.stripTags);
         if (!query) {
-            if (!forPrePlot && lastRetrievalCache?.pendingPlotReuse && cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
+            if (!forPrePlot && !lastRetrievalCache?.forceFresh && !lastRetrievalCache?.reuseMode && lastRetrievalCache?.pendingPlotReuse && cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
                 lastRetrievalCache.pendingPlotReuse = false;
                 return await replayCachedRetrieval(cfg, lastRetrievalCache, clear, signal, preloaded?.turnCtx?.generationType || 'unknown', chat);
             }
@@ -2060,13 +2144,14 @@ async function runLoreRetrieval(chat, signal, {
         };
         const plotGuidance = collectActivePlotGuidanceString(ctx);
         const wikiRevTuple = [wiki?.revision, wiki?.adaptationRevision, archive?.contentRevision ?? wiki?.canonRevision, memory?.state.hash, wiki?.session, externalRecall, fastWbSig];
-        const cacheKey = carry.length ? '' : retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevTuple, plotGuidance);
+        const cacheKey = carry.length || turnCtx.manualReuse ? '' : retrievalCacheKey(cfg, msgs, recentChat, turnCtx.scope, wikiRevTuple, plotGuidance);
         const fallbackCoreKey = (!forPrePlot && !carry.length && Array.isArray(chat) && chat !== msgs)
-            ? retrievalCacheKey(cfg, ctx, chat, collectRecentChat(chat, cfg.recentTurns, cfg.stripTags), wikiKey, wikiRevTuple, plotGuidance)
+            ? retrievalCacheKey(cfg, chat, collectRecentChat(chat, cfg.recentTurns, cfg.stripTags), turnCtx.scope, wikiRevTuple, plotGuidance)
             : '';
         const matchedPrePlot = Boolean(
             !forPrePlot
             && !carry.length
+            && !lastRetrievalCache?.forceFresh
             && lastRetrievalCache?.pendingPlotReuse
             && cachedTurnMatches(lastRetrievalCache, cfg, ctx)
             && (
@@ -2075,7 +2160,7 @@ async function runLoreRetrieval(chat, signal, {
                 || (lastRetrievalCache.cleanQuery && query === lastRetrievalCache.cleanQuery)
             )
         );
-        if (matchedPrePlot || (cfg.reuseOnReroll !== false && !lastRetrievalCache?.fallback && cacheKey && lastRetrievalCache?.key === cacheKey)) {
+        if (turnCtx.manualReuse || matchedPrePlot || (cfg.reuseOnReroll !== false && !lastRetrievalCache?.fallback && !lastRetrievalCache?.forceFresh && cacheKey && lastRetrievalCache?.key === cacheKey)) {
             lastRetrievalCache.pendingPlotReuse = Boolean(forPrePlot);
             return await commitTurnResult({ base: lastRetrievalCache.base, cfg, turnCtx, cacheHit: true,
                 cacheKey, carry: [], clear });
@@ -2302,6 +2387,95 @@ function renderLoreSensePreview() {
     `);
 }
 
+let loreSenseShelfOpen = false;
+let loreSenseShelfRenderSeq = 0;
+
+async function renderLoreSenseShelf() {
+    const box = $('#lorecodex_loresense_shelf');
+    if (!box || !box.length) return;
+    const seq = ++loreSenseShelfRenderSeq;
+    if (!loreSenseShelfOpen) {
+        box.empty().attr('hidden', true).hide();
+        return;
+    }
+    const prevScroll = box[0]?.scrollTop || 0;
+    const prevOpen = new Map();
+    box.find('details.lorecodex-ls-book[data-ls-book-id]').each(function () {
+        prevOpen.set(this.dataset.lsBookId, this.open);
+    });
+    if (!box.children().length) {
+        box.removeAttr('hidden').html('<div class="lorecodex-muted">正在读取当前启用的世界书…</div>').show();
+    } else {
+        box.removeAttr('hidden').show();
+    }
+    const books = await loadActiveStWorldbookBooks(getContext());
+    if (seq !== loreSenseShelfRenderSeq || !loreSenseShelfOpen) return;
+    if (!books.length) {
+        box.html('<div class="lorecodex-muted">当前没有启用的世界书。</div>');
+        return;
+    }
+    const unavailableReason = (entry) => {
+        if (entry.disabled || entry.disable) return '已禁用';
+        if (entry.constant) return '常驻条目由酒馆处理';
+        if (!isLoreSenseSelectableEntry(entry)) return '外部索引条目';
+        return '';
+    };
+    box.html(books.map((book) => {
+        const all = Array.isArray(book.allEntries) ? book.allEntries : [];
+        const selectable = all.filter(isLoreSenseSelectableEntry);
+        const selected = book.selectedUids || new Set();
+        const bookLabel = `${book.name || book.bookId} · 已选 ${selected.size}/${selectable.length}`;
+        const isOpen = prevOpen.has(book.bookId) ? prevOpen.get(book.bookId) : true;
+        const rows = all.map((entry) => {
+            const uid = String(entry.uid ?? entry.id ?? '');
+            const reason = unavailableReason(entry);
+            const checked = !reason && selected.has(uid);
+            return `<label class="lorecodex-ls-book-entry${reason ? ' is-blocked' : ''}">
+                <input type="checkbox" data-ls-book-id="${escHtml(book.bookId)}" data-ls-entry-uid="${escHtml(uid)}" ${checked ? 'checked' : ''} ${reason ? 'disabled' : ''} />
+                <span><strong>${escHtml(entry.title || entry.comment || uid)}</strong><small>${escHtml(reason || (entry.keys || []).slice(0, 4).join('、') || '无关键词')}</small></span>
+            </label>`;
+        }).join('');
+        return `<details class="lorecodex-ls-book" data-ls-book-id="${escHtml(book.bookId)}"${isOpen ? ' open' : ''}><summary>${escHtml(bookLabel)} <button type="button" class="lorecodex-ghost-btn sm" data-ls-book-id="${escHtml(book.bookId)}" data-ls-book-action="select">全选</button> <button type="button" class="lorecodex-ghost-btn sm" data-ls-book-id="${escHtml(book.bookId)}" data-ls-book-action="clear">清空</button></summary><div class="lorecodex-ls-book-entries">${rows || '<div class="lorecodex-muted">没有可供 LoreSense 选择的条目。</div>'}</div></details>`;
+    }).join(''));
+    if (box[0]) box[0].scrollTop = prevScroll;
+    box.find('button[data-ls-book-action]').on('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        const book = books.find((b) => b.bookId === this.dataset.lsBookId);
+        if (!book) return;
+        const cfg = getSettings();
+        const selectable = (book.allEntries || []).filter(isLoreSenseSelectableEntry);
+        cfg.loreSenseWorldbookSelection = {
+            ...(cfg.loreSenseWorldbookSelection && typeof cfg.loreSenseWorldbookSelection === 'object' ? cfg.loreSenseWorldbookSelection : {}),
+            [book.bookId]: this.dataset.lsBookAction === 'select'
+                ? selectable.map((entry) => String(entry.uid ?? entry.id ?? ''))
+                : [],
+        };
+        saveSettingsDebounced();
+        lastRetrievalCache = null;
+        clearLoreSenseSwipeCache?.();
+        renderLoreSenseShelf();
+        renderLoreSensePreview();
+    });
+    box.find('input[data-ls-book-id]').on('change', function () {
+        const book = books.find((b) => b.bookId === this.dataset.lsBookId);
+        if (!book) return;
+        const cfg = getSettings();
+        cfg.loreSenseWorldbookSelection = updateWorldbookSelection(
+            cfg.loreSenseWorldbookSelection,
+            book.bookId,
+            this.dataset.lsEntryUid,
+            this.checked,
+            book.allEntries,
+        );
+        saveSettingsDebounced();
+        lastRetrievalCache = null;
+        clearLoreSenseSwipeCache?.();
+        renderLoreSenseShelf();
+        renderLoreSensePreview();
+    });
+}
+
 function clearLoreSenseInjection() {
     if (!loreSenseHadInjection) return;
     loreSenseHadInjection = false;
@@ -2319,6 +2493,7 @@ async function loadActiveStWorldbookBooks(ctx) {
     const charWorld = ctx?.characters?.[ctx?.characterId]?.data?.extensions?.world;
     if (charWorld) names.add(String(charWorld));
     const books = [];
+    const selection = getSettings()?.loreSenseWorldbookSelection;
     for (const name of names) {
         try {
             const raw = await worldInfoMod.loadWorldInfo(name);
@@ -2329,12 +2504,14 @@ async function loadActiveStWorldbookBooks(ctx) {
             const mergedEntries = typeof mergeCachedSkillMeta === 'function'
                 ? mergeCachedSkillMeta(parsed.entries || [], cachedSkillMap, { skillV2: true })
                 : (parsed.entries || []);
-            books.push({
+            const book = {
                 name,
+                bookId: `st:${name}`,
                 skillCacheKey,
                 cachedSkillMap: cachedSkillMap && typeof cachedSkillMap === 'object' ? cachedSkillMap : {},
-                entries: mergedEntries.map((e) => ({ ...e, _bookSource: 'st' })),
-            });
+                allEntries: mergedEntries.map((e) => ({ ...e, _bookSource: 'st' })),
+            };
+            books.push(applyWorldbookSelection(book, selection));
         } catch (err) {
             console.warn(`[LoreCodex/LoreSense] Failed loading ST World Info "${name}":`, err);
         }
@@ -2372,7 +2549,7 @@ function resolveRawMessagesForTurn(ctx, chat, type) {
     return raw;
 }
 
-async function runLoreSenseWorldbook(chat, type, signal, { wiki = null, maxOrder = null, aliases = {}, deferInjection = false, onProgress = updateRetrievalProgress } = {}) {
+async function runLoreSenseWorldbook(chat, type, signal, { wiki = null, maxOrder = null, aliases = {}, deferInjection = false, forceFresh = false, onProgress = updateRetrievalProgress } = {}) {
     const cfg = getSettings();
     const wikiOnlyLocal = !cfg.loreSenseEnabled && deferInjection && Boolean(wiki);
     if (!cfg.loreSenseEnabled && !wikiOnlyLocal) {
@@ -2428,7 +2605,8 @@ async function runLoreSenseWorldbook(chat, type, signal, { wiki = null, maxOrder
                 aliases,
                 vibeFloor: LORESENSE_DEFAULT_VIBE_FLOOR,
                 timeoutMs: normalizeNonNegInt(cfg.loreSenseTimeoutMs, LORESENSE_DEFAULT_TIMEOUT_MS),
-                bypassCache: cfg.reuseOnReroll === false,
+                bypassCache: !forceFresh && cfg.reuseOnReroll === false,
+                refreshCache: forceFresh,
                 decisionBase: cfg.decisionBase || '',
                 decisionKeys: cfg.decisionKeys || '',
                 decisionModel: cfg.decisionModel || '',
@@ -2723,9 +2901,10 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
             ? (Array.isArray(chat) ? chat : [])
             : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []));
         const floorMeta = resolveTurnFloorMeta(ctx, msgs, generationType);
+        const scope = retrievalScope(cfg, ctx);
         const input = buildRetrievalInput(msgs, cfg.stripTags);
         const carry = !forPrePlot && carryScope === carryKey(cfg) ? [...carriedNodes.keys()] : [];
-        if (!forPrePlot && !carry.length && lastRetrievalCache?.pendingPlotReuse && cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
+        if (!forPrePlot && !carry.length && !lastRetrievalCache?.forceFresh && !lastRetrievalCache?.reuseMode && lastRetrievalCache?.pendingPlotReuse && cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
             if (!input.query || (lastRetrievalCache.cleanQuery && input.query === lastRetrievalCache.cleanQuery)) {
                 lastRetrievalCache.pendingPlotReuse = false;
                 return await replayCachedRetrieval(cfg, lastRetrievalCache, clear, ctrl.signal, type, chat);
@@ -2736,19 +2915,31 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
             input.query
                 ? loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, input.externalRecall)
                 : Promise.resolve({ wikiKey: '', wiki: null, memory: null, archive: null }),
-            !forPrePlot && input.query
-                ? oracleBridge.readActivePlotGuide(ctx).catch(() => null)
-                : Promise.resolve(null),
         ]);
         if (ctrl.signal.aborted && !timeoutReason) {
             return { ok: false, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
         }
 
+        const { wiki, archive } = wikiState;
+        const sourceRevision = JSON.stringify([wiki?.revision, wiki?.adaptationRevision, archive?.contentRevision ?? wiki?.canonRevision]);
+        let manualReuse = '';
+        if (input.query && lastRetrievalCache?.reuseMode) {
+            if (!carry.length && !reuseUnavailable(cfg) && lastRetrievalCache.sourceRevision === sourceRevision) {
+                manualReuse = lastRetrievalCache.reuseMode;
+            }
+            if (manualReuse !== 'hold') lastRetrievalCache.reuseMode = '';
+            renderReuse(cfg);
+            if (!manualReuse) toastr.info('资料或设置已变化，本轮恢复正常检索');
+        }
+
+        if (!manualReuse && !forPrePlot && input.query) await oracleBridge.readActivePlotGuide(ctx).catch(() => null);
+
         // Stage 1: Unified LoreSense fast recall across ST worldbooks, card Wiki, and canon profiles.
         timer.mark('prepare');
-        const fastRecallBundle = ctrl.signal.aborted ? null : await runLoreSenseWorldbook(chat, type, ctrl.signal, {
+        const fastRecallBundle = (manualReuse || ctrl.signal.aborted) ? null : await runLoreSenseWorldbook(chat, type, ctrl.signal, {
+            forceFresh: lastRetrievalCache?.forceFresh,
             wiki: wikiState.wiki,
-            maxOrder: normalizeMaxOrder(cfg.maxOrder),
+            maxOrder: chatTimeline(cfg) ? historyLimit(cfg) : normalizeMaxOrder(cfg.maxOrder),
             aliases: getActiveCorpusAliases(cfg),
             deferInjection: true,
             onProgress: onProgressWithKeepalive,
@@ -2758,7 +2949,7 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
         }
 
         // Stage 2: Tree Agent unified decision + single prompt assembly.
-        timer.mark('world');
+        if (!manualReuse) timer.mark('world');
         const turnCtx = {
             forPrePlot,
             ctrl,
@@ -2767,6 +2958,7 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
             generationType,
             ...floorMeta,
             chatIdAtStart,
+            scope, sourceRevision, manualReuse, query: input.query,
             wikiKey: wikiState.wikiKey,
             corpusAtStart: wikiCorpus(cfg),
             maxOrderAtStart: normalizeMaxOrder(cfg.maxOrder),
@@ -2803,7 +2995,7 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
             }
         }
 
-        if (!forPrePlot && !ctrl.signal.aborted && wikiState.archive?.enabled &&
+        if (!forPrePlot && !manualReuse && !ctrl.signal.aborted && wikiState.archive?.enabled &&
             (cfg.autoQueueMissingCanon === 'queue' || cfg.autoQueueMissingCanon === 'auto')) {
             const corpus = wikiCorpus(cfg);
             if (corpus) setTimeout(() => {
@@ -4023,7 +4215,7 @@ jQuery(async () => {
             maxOrder: normalizeMaxOrder(cfg.maxOrder),
             maxScenes: normalizeMaxScenes(cfg.maxScenes),
             maxTurns: normalizeMaxTurns(cfg.maxTurns),
-            recentTurns: Math.max(1, Number(cfg.recentTurns) || 5),
+            recentTurns: Math.max(1, Number(cfg.recentTurns) || 2),
             depth: normalizeDepth(cfg.depth),
             pov: cfg.pov || '',
             reuseOnReroll: cfg.reuseOnReroll !== false,
@@ -4216,6 +4408,7 @@ jQuery(async () => {
     };
 
     const renderCorpusDropdown = () => {
+        renderTimeline(cfg);
         const sel = $('#lorecodex_corpus').empty();
         const entries = [...corporaMap.values()];
         if (!entries.length) {
@@ -4298,6 +4491,12 @@ jQuery(async () => {
         updateBindingButton();
     });
 
+    if (event_types.WORLDINFO_UPDATED) eventSource.on(event_types.WORLDINFO_UPDATED, () => {
+        if (!cfg.loreSenseEnabled) return;
+        lastRetrievalCache = null;
+        renderReuse(cfg);
+    });
+
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'lorecodex',
         returns: 'LoreCodex 检索开关状态',
@@ -4309,10 +4508,23 @@ jQuery(async () => {
             if (!cfg.enabled) clearInjection(cfg);
             saveSettingsDebounced();
             $('#lorecodex_enabled').prop('checked', cfg.enabled);
+            renderReuse(cfg);
             toastr.info(`LoreCodex 树检索：${cfg.enabled ? '已开启' : '已关闭'}`);
             return cfg.enabled ? 'on' : 'off';
         },
         helpString: 'LoreCodex 检索开关：/lorecodex on|off（不带参数切换）',
+    }));
+
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'lorereuse',
+        returns: '检索复用状态（on / hold / off）',
+        callback: (_args, value) => {
+            const action = String(value || '').trim().toLowerCase();
+            if (action === 'off') return setReuseMode(cfg, '');
+            if (lastRetrievalCache?.reuseMode === 'hold') return 'hold';
+            return setReuseMode(cfg, action === 'hold' ? 'hold' : 'once');
+        },
+        helpString: '/lorereuse 复用一次，/lorereuse hold 持续复用，/lorereuse off 取消。',
     }));
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
@@ -4471,6 +4683,17 @@ jQuery(async () => {
                     </div>
 
                     <div id="lorecodex_active_badges" class="lorecodex-row" style="gap:5px;display:none;"></div>
+                    <details class="lorecodex-resources lorecodex-adv">
+                        <summary><strong>手动时间线</strong> · <span id="lorecodex_timeline_status" role="status"></span></summary>
+                        <div class="lorecodex-muted">仅对这段聊天和当前书库生效。按目录序数查找原文，包含两端，仍遵守防剧透上限。</div>
+                        <div class="lorecodex-row">
+                            <input class="text_pole" id="lorecodex_timeline_from" aria-label="起始序数" type="number" min="1" placeholder="起始序" style="flex:1;min-width:0;">
+                            <span>至</span>
+                            <input class="text_pole" id="lorecodex_timeline_to" aria-label="结束序数" type="number" min="1" placeholder="结束序" style="flex:1;min-width:0;">
+                            <button type="button" id="lorecodex_timeline_apply" class="lorecodex-ghost-btn sm">应用</button>
+                            <button type="button" id="lorecodex_timeline_clear" class="lorecodex-ghost-btn sm">解除</button>
+                        </div>
+                    </details>
                 </div>
 
                 <div id="lorecodex_llm_box" class="lorecodex-sec">
@@ -4503,6 +4726,15 @@ jQuery(async () => {
                 </div>
 
                 <div class="lorecodex-sec lorecodex-resources">
+                    <div class="lorecodex-conn-bar">
+                        <label class="lorecodex-switch">
+                            <input id="lorecodex_reuse_hold" type="checkbox" aria-describedby="lorecodex_reuse_status" disabled />
+                            <span class="lorecodex-switch-track"></span>
+                            <span class="lorecodex-switch-label">持续复用</span>
+                        </label>
+                        <button type="button" id="lorecodex_reuse" class="lorecodex-ghost-btn" aria-describedby="lorecodex_reuse_status" disabled>下次复用</button>
+                    </div>
+                    <span id="lorecodex_reuse_status" role="status" class="lorecodex-muted"></span>
                     <div id="lorecodex_carry" style="display:none">
                         <div class="lorecodex-conn-bar"><span role="status"></span>
                             <button type="button" class="lorecodex-ghost-btn sm">清空选择</button></div>
@@ -4561,6 +4793,10 @@ jQuery(async () => {
                                 </label>
                             </div>
                             <div id="lorecodex_loresense_status"></div>
+                            <div class="lorecodex-row" style="justify-content:flex-end;margin-top:5px;">
+                                <button type="button" id="lorecodex_loresense_shelf_toggle" class="lorecodex-ghost-btn sm">选择世界书条目</button>
+                            </div>
+                            <div id="lorecodex_loresense_shelf" class="lorecodex-ls-shelf" hidden></div>
                             <details class="lorecodex-adv">
                                 <summary>感知模式与上限</summary>
                                 <div class="lorecodex-row">
@@ -4929,9 +5165,16 @@ jQuery(async () => {
 
     $('#lorecodex_loresense_enabled').on('change', function () {
         cfg.loreSenseEnabled = $(this).prop('checked');
+        renderReuse(cfg);
         saveSettingsDebounced();
         clearLoreSenseSwipeCache?.();
         if (!cfg.loreSenseEnabled) clearLoreSenseInjection();
+    });
+
+    $('#lorecodex_loresense_shelf_toggle').on('click', async function () {
+        loreSenseShelfOpen = !loreSenseShelfOpen;
+        $(this).text(loreSenseShelfOpen ? '收起世界书条目' : '选择世界书条目');
+        await renderLoreSenseShelf();
     });
 
     $('#lorecodex_missing_canon').on('change', function () {
@@ -4941,6 +5184,7 @@ jQuery(async () => {
 
     $('#lorecodex_loresense_mode').on('change', function () {
         cfg.loreSenseMode = String($(this).val() || 'auto');
+        renderReuse(cfg);
         saveSettingsDebounced();
         clearLoreSenseSwipeCache?.();
     });
@@ -4948,6 +5192,7 @@ jQuery(async () => {
     $('#lorecodex_loresense_max_chars').on('change', function () {
         const next = normalizeNonNegInt($(this).val(), LORESENSE_DEFAULT_MAX_CHARS);
         cfg.loreSenseMaxChars = next;
+        renderReuse(cfg);
         $(this).val(next);
         saveSettingsDebounced();
     });
@@ -4955,6 +5200,7 @@ jQuery(async () => {
     $('#lorecodex_loresense_max_entries').on('change', function () {
         const next = normalizeNonNegInt($(this).val(), LORESENSE_DEFAULT_MAX_ENTRIES);
         cfg.loreSenseMaxEntries = next;
+        renderReuse(cfg);
         $(this).val(next);
         saveSettingsDebounced();
     });
@@ -4962,6 +5208,7 @@ jQuery(async () => {
     $('#lorecodex_loresense_threshold').on('change', function () {
         const next = normalizeLoreSenseThreshold($(this).val(), LORESENSE_DEFAULT_THRESHOLD);
         cfg.loreSenseThreshold = next;
+        renderReuse(cfg);
         $(this).val(next);
         saveSettingsDebounced();
         clearLoreSenseSwipeCache?.();
@@ -4969,6 +5216,7 @@ jQuery(async () => {
 
     $('#lorecodex_loresense_crossfire').on('change', function () {
         cfg.loreSenseCrossfire = Boolean($(this).prop('checked'));
+        renderReuse(cfg);
         saveSettingsDebounced();
         clearLoreSenseSwipeCache?.();
     });
@@ -5072,6 +5320,34 @@ jQuery(async () => {
             .attr('title', cfg.uiTheme === 'paper' ? '切换到墨灯深色模式' : '切换到素笺浅色模式');
     });
 
+    const setTimeline = (range) => {
+        if (!getContext()?.chatId || !wikiCorpus(cfg)) return;
+        const key = carryKey(cfg);
+        if (range) (cfg.timelineByChat ??= {})[key] = range;
+        else delete cfg.timelineByChat?.[key];
+        saveSettingsDebounced();
+        dataVersion++;
+        activeRetrievalAbort?.abort();
+        clearInjection(cfg);
+        clearLoreSenseInjection();
+        clearLoreSenseSwipeCache?.();
+        lastRetrievalCache = lastInjectionSnapshot = lastLoreSenseSnapshot = null;
+        carriedNodes.clear();
+        $('#lorecodex_history').prop('open', false);
+        renderCarry(cfg);
+        renderLastPreview(cfg);
+        renderLoreSensePreview();
+    };
+    $('#lorecodex_timeline_apply').on('click', () => {
+        const from = Number($('#lorecodex_timeline_from').val());
+        const to = Number($('#lorecodex_timeline_to').val());
+        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 1 || to < from) {
+            return toastr.warning('请输入正整数，起始序不能大于结束序');
+        }
+        setTimeline({ from, to });
+    });
+    $('#lorecodex_timeline_clear').on('click', () => setTimeline(null));
+
     $('#lorecodex_corpus').on('change', function () {
         cfg.corpus = $(this).val();
         renderCarry(cfg);
@@ -5151,6 +5427,8 @@ jQuery(async () => {
         syncUiFromCfg();
     };
 
+    $('#lorecodex_reuse_hold').on('change', function () { setReuseMode(cfg, this.checked ? 'hold' : ''); });
+    $('#lorecodex_reuse').on('click', () => setReuseMode(cfg, lastRetrievalCache?.reuseMode === 'once' ? '' : 'once'));
     $('#lorecodex_history').on('toggle', function () { showHistory(this, cfg); });
     $('#lorecodex_carry button').on('click', () => {
         carriedNodes.clear();
@@ -5199,7 +5477,7 @@ jQuery(async () => {
             if (p.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(p.maxOrder);
             if (p.maxScenes !== undefined) cfg.maxScenes = normalizeMaxScenes(p.maxScenes);
             if (p.maxTurns !== undefined) cfg.maxTurns = normalizeMaxTurns(p.maxTurns);
-            if (p.recentTurns !== undefined) cfg.recentTurns = Math.max(1, Number(p.recentTurns) || 5);
+            if (p.recentTurns !== undefined) cfg.recentTurns = Math.max(1, Number(p.recentTurns) || 2);
             if (p.depth !== undefined) cfg.depth = Math.max(0, Number(p.depth) || 0);
             if (p.pov !== undefined) cfg.pov = String(p.pov || '').trim();
             if (p.maxOrder !== undefined || p.pov !== undefined) {

@@ -1,3 +1,5 @@
+[English](./README.en.md) | **简体中文**
+
 # LoreCodex (`st-tree-lore`)
 
 [![CI](https://github.com/lena13144/lorecodex/actions/workflows/ci.yml/badge.svg)](https://github.com/lena13144/lorecodex/actions/workflows/ci.yml)
@@ -9,7 +11,7 @@
 
 **LoreCodex 是为同人创作与角色扮演而生的 AI 司书。** 给它一部小说、一套游戏剧情或一本剧本，它会顺着你们的话题翻阅原作，把选中的场景和导读交给写回复的模型。你也可以跟着它一起读。
 
-[安装与试用](#start) · [下载酒馆插件](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip) · [从历史里挑选原幕](#history) · [性能实测](#performance) · [其他发行包](#packages) · [English](./README.en.md)
+[安装与试用](#start) · [下载酒馆插件](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip) · [从历史里挑选原幕](#history) · [性能实测](#performance) · [其他发行包](#packages)
 
 支持 SillyTavern 和 TauriTavern。酒馆扩展无需另开后台，无需向量数据库。检索模型需自行配置。
 
@@ -148,10 +150,41 @@
    ```
 3. 刷新页面，展开右侧扩展栏的 **LoreCodex 树形典籍检索**（也可随时输入 `/loreui` 打开内嵌工作台）。插件内置《苍穹残响·灰烬星港编年史》示例书库供直接体验。
 
+### 普通玩家怎么装
+
+- **SillyTavern / TauriTavern 扩展**：按上面的步骤，在「扩展 → 安装扩展」里填入仓库地址，安装后刷新页面即可。这是功能最完整、最推荐的方式。
+- **酒馆助手脚本**：从 [GitHub Release 下载 LoreCodex 酒馆助手版](https://github.com/lena13144/lorecodex/releases/download/v4.4.0/LoreCodex-v4.4.0-tavern-helper.json)，在酒馆助手的「脚本库」中导入 JSON，启用全局脚本后刷新酒馆。它适合已经使用酒馆助手脚本体系的玩家。
+
+两种安装方式只能启用一种。不要同时启用原版扩展和酒馆助手版，否则会重复检索和注入。
+
+### 选择世界书条目
+
+开启 **高级选项 → 世界书智能感知** 后，点击 **选择世界书条目**，可以按书逐条勾选交给 LoreSense 检索的普通条目，也可以使用每本书旁的 **全选** 或 **清空**。原版扩展和酒馆助手版都支持这套选择。选择会按世界书和条目 UID 保存。首次使用时默认全选可检索条目，之后新加入的条目需要手动勾选。禁用条目、常驻条目和外部索引条目会显示为不可选。未勾选条目仍由酒馆原生世界书机制处理。
+
+### 给角色卡作者的内置方式
+
+如果要把 LoreCodex 随角色卡一起分发，不要把完整 1.5 MB 脚本塞进卡里。把下面这一行作为酒馆助手脚本内容内置到卡中：
+
+```js
+await import('https://cdn.jsdelivr.net/gh/lena13144/lorecodex@main/examples/lorecodex-tavern-helper-loader.js');
+```
+
+它会从 GitHub Release 下载版本化主脚本，并交给酒馆主页面执行。卡作者只需要内置这一行，LoreCodex 后续发布新版本时不必重新制作角色卡。完整说明见 [`docs/TAVERN-HELPER-CARD-AUTHOR.md`](./docs/TAVERN-HELPER-CARD-AUTHOR.md)。
+
 ### 2. 配置检索模型
 1. 点击侧边栏的 **去配置**，或在工作台右上角点击 **模型**；
 2. 填入任意 OpenAI 兼容接口的 **API Base URL** 与 **API Key**（如 DeepSeek、Gemini、OpenRouter、硅基流动等），点击 **拉取模型** 并选择模型保存（`Max Tokens` 留空即可沿用模型原生上限）。
 3. **跨域请求（CORS）**：默认开启 **自动回退**（浏览器直连遇到网络或跨域错误时，自动尝试通过酒馆代理转发）；也可在「模型 → 跨域请求」中切换为 **始终通过酒馆转发** 或 **仅浏览器直连**。使用酒馆转发需在可信酒馆的 `config.yaml` 中设置 `enableCorsProxy: true`。
+
+### Decision API 配置
+
+如果选择 **低成本决策二跳**，必须配置 Decision API，不能依赖 BM25 或普通 Chat 降级。打开「模型 → 检索模式与零向量高速引擎」，填写：
+
+- **Decision API Keys**：每行一个 Key，也支持逗号分隔多个 Key；
+- **Decision 模型名**：例如 `gemini-decision-1` 或 `subq-snap-1.3`；
+- **Decision Endpoint**：留空使用默认端点，也可以填写兼容的中转地址。
+
+该模式只执行一次 Crossfire 逻辑，由 Decision 先筛篇章，再筛候选幕，最后直接注入原文。没有可用 Decision API 时会明确报错，不会静默退回 BM25、纯本地或普通 Chat。
 
 > **数据去向**　使用远程模型时，对话和相关原文可能发往所选接口。通过酒馆代理时，酒馆服务器也会收到请求内容和 API Key。需要避免转发时，请选择「仅浏览器直连」并保存。
 
@@ -163,6 +196,10 @@
 ### 4. 开始扮演与日常推荐配置
 
 保持侧边栏顶部「启用」打开，选中当前原作书库，按需设置**防剧透上限**与**角色绑定**即可开始对话。
+
+**平行线或原创剧情**可以在侧栏展开「手动时间线」，填起始序和结束序后点「应用」。例如填 1 和 3，司书会结合近期对话，在第 1–3 序内查找能支持本轮的人物关系、称呼和处境。没有相关原文可以不选。序数以书库目录为准，原幕没有独立序数时沿用篇章序，二者都没有序数的原幕不参与范围检索。防剧透上限更早时，以更早的进度为准。
+
+范围按聊天和书库保存，不自动推进，不修改角色绑定的防剧透进度。点「解除」可恢复常规检索。应用或解除会清空待复用资料和待携带原文。时间线约束原作检索，酒馆原生世界书仍由酒馆管理。使用外部服务时需同步更新服务端。
 
 **先用示例试一次。** 选择《苍穹残响·灰烬星港编年史》，确保进度允许阅读第一章，然后问「在灰烬星港，是谁对 Zero-7 说了‘欢迎回到泥潭’？」展开侧栏的 **上次检索**，核对第一章里苏璃站在货船舷梯旁的那一幕。
 
@@ -190,6 +227,12 @@
 3. 照常发消息。下一次正常生成仍会检索，手选原幕按当前防剧透进度追加，同一幕只放一次。旧导读不会一起带入。
 
 可勾选的范围是当前书库历史结果里**曾经入选的原幕**。手选内容会占用上下文，注入后清空。重生成前请重新勾选。刷新页面、切换聊天或书库也会清空选择。
+
+**同一幕还没演完？** 在酒馆侧栏打开 **持续复用**，或输入 `/lorereuse hold`。之后每次重 roll、续写或发新消息，LoreCodex 都沿用同一份导读和资料，跳过世界书快检和典籍检索。关掉开关或输入 `/lorereuse off` 后，下一次回复会重新检索，即使是重 roll。
+
+只需要一次时，点 **下次复用** 或输入 `/lorereuse`，用完自动恢复，也可以提前点 **取消复用**。关闭自动重 roll 复用后仍可手动使用这两种模式。
+
+只在当前聊天有可用结果时生效。刷新页面、换聊天、换书库或调整防剧透进度后，请先重新检索。手选历史原文优先，带手选原文的结果只用一次。
 
 **想知道时间花在哪儿？** 侧栏「上次检索 → 耗时明细」显示正文生成前各阶段的用时。工作台历史记录中的「检索耗时明细」还可查看每轮模型请求和重试等待。缓存用量以接口返回为准。
 
@@ -246,7 +289,7 @@
 
 面对低 RPM 接口、不支持 Function Calling 的渠道或需要快速扫描全书的场景，快速引擎**无需预建任何向量库**：
 - **确定性硬剪枝**：当指定人物（`characters`）或篇章范围（`arc_ids`）时，直接按别名表过滤目标幕并包含 `±1` 邻幕脉络，同时输出已扫/未扫覆盖率统计，防止盲目早停。
-- **候选筛选**可使用 Decision、分块重排或本地 BM25F 与别名搜索。单轮终审模式再由聊天模型选幕。多轮模式下，司书可按需调用 crossfire_search 继续查证。
+- **候选筛选**可使用 Decision、分块重排或本地 BM25F 与别名搜索。低成本决策二跳模式由 Decision 完成篇章和幕次筛选。多轮模式下，司书可按需调用 crossfire_search 继续查证。
 
 <a id="notebook"></a>
 
@@ -257,6 +300,7 @@
 ### 4. 酒馆斜杠命令
 - `/loreui` — 打开内嵌书阁工作台
 - `/lorecodex [on|off]` — 开关 LoreCodex 检索
+- `/lorereuse` — 复用一次，`/lorereuse hold` 持续复用，`/lorereuse off` 关闭
 - `/lorecorpus <corpus_id>` — 切换当前书库
 - `/loreorder <n|off>` — 设置或解除防剧透章节上限
 - `/lorepov <角色名>` — 设置当前视角（角色不在场的原幕会自动标注为背景或转述）
@@ -285,10 +329,12 @@
 
 ## GitHub Releases 分包
 
-除了在酒馆中通过 GitHub URL 直接安装，[**GitHub Releases**](https://github.com/lena13144/lorecodex/releases) 还提供 4 个按场景拆分的独立发行包：
+除了在酒馆中通过 GitHub URL 直接安装，[**GitHub Releases**](https://github.com/lena13144/lorecodex/releases) 还提供 5 个按场景拆分的独立发行包：
 
 | 发行包 | 适用场景 | 包含内容 |
 | :--- | :--- | :--- |
+| [`LoreCodex-v4.4.0-tavern-helper.json`](https://github.com/lena13144/lorecodex/releases/download/v4.4.0/LoreCodex-v4.4.0-tavern-helper.json) | 已使用酒馆助手的玩家 | 单文件全局脚本，包含检索引擎、设置面板、工作台与本地书库支持 |
+| [`lorecodex-tavern-helper-v4.4.0.js`](https://github.com/lena13144/lorecodex/releases/download/v4.4.0/lorecodex-tavern-helper-v4.4.0.js) | 角色卡作者的远程内置版本 | 由稳定加载器下载并交给酒馆主页面执行的版本化主脚本 |
 | [`lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip) | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、`IndexedDB` / `st-files` 双模前端引擎、内嵌工作台 UI、前端建库器与示例书库 |
 | [`lorecodex-cloud-builder-kit-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-cloud-builder-kit-v4.3.0.zip) | 用云端网页 AI 免费建库（Gemini / Claude / Grok 等） | 零依赖 Python 切分与打包脚本及 `AGENT_INSTRUCTIONS.md`，连同小说发给网页版 AI 即可生成 `.lorepack.json` |
 | [`lorecodex-agent-dsh-mcp-plugin-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-agent-dsh-mcp-plugin-v4.3.0.zip) | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | Cordis (`dsh`) 插件、MCP stdio 服务端、Agent Skill 与核心树检索引擎 |
