@@ -780,6 +780,23 @@ export async function testStExtension() {
       await run([u]);
       await run([u]);
       assert.strictEqual(lc.payloads.length, 1, 'reuseOnReroll=false searches every time');
+      const draft = aiMsg('初稿');
+      lc.context.extensionPrompts = { auto_rewrite_job_draft: {}, auto_rewrite_job_feedback: {} };
+      for (const type of ['swipe', 'normal']) {
+        await run([u, draft], type);
+        assert.equal(lc.payloads.length, 0, 'Auto Rewrite and tool continuations skip retrieval');
+        assert.equal(lc.prompts.length, 0, 'keep the existing injection untouched');
+      }
+      delete lc.context.extensionPrompts.auto_rewrite_job_feedback;
+      await run([u, draft], 'swipe');
+      assert.equal(lc.payloads.length, 1, 'an unpaired prompt must not suppress ordinary swipes');
+      delete lc.context.extensionPrompts;
+      const feedback = { ...userMsg('重写'), extra: { auto_rewrite_temporary: { id: 'job', sourceIndex: 1 } } };
+      await run([u, draft, feedback]);
+      assert.equal(lc.payloads.length, 0, 'legacy temporary feedback skips retrieval');
+      assert.equal(lc.prompts.length, 0);
+      await run([u, draft, feedback, aiMsg('新稿'), userMsg('重写')]);
+      assert.equal(lc.payloads.length, 1, 'real user input resumes retrieval');
       settings.reuseOnReroll = true;
       // A skipped (no-hit) retrieval should also be reused on reroll instead of searching again.
       const okResult = lc.searchResult;
@@ -885,6 +902,33 @@ export async function testStExtension() {
       ], 'normal');
       assert.strictEqual(lc.payloads.length, 0, 'Auto-Rewrite fallback feedback turn must not search the rewrite instruction');
       assert.strictEqual(lc.prompts.filter((x) => x.text).pop()?.text, round1Prompt, 'Auto-Rewrite fallback preserves round 1 canon injection');
+
+      const fallback = lc.context.chat;
+      lc.context.extensionPrompts = { lorecodex_context: { value: round1Prompt } };
+      await run(fallback);
+      assert.equal(lc.payloads.length, 0);
+      assert.equal(lc.prompts.length, 0, 'temporary feedback leaves an existing prompt untouched');
+      delete lc.context.extensionPrompts;
+      await run([...fallback, { is_system: true, mes: '工具结果' }]);
+      assert.equal(lc.payloads.length, 0);
+      assert.equal(lc.prompts.length, 0, 'tool continuations do not replay the prompt');
+      lc.context.chat = [uHit, fallback[1], userMsg(fallback[2].mes)];
+      await interceptor(fallback, 8192, () => {}, 'normal');
+      assert.equal(lc.payloads.length, 0);
+      assert.equal(lc.prompts.at(-1)?.text, round1Prompt, 'feedback marked only on the prompt copy still restores the first round');
+
+      const marked = { ...aiMsg('新稿'), swipe_id: 0, swipe_info: [{ extra: { auto_rewrite_inplace: { id: 'rw_2' } } }, {}] };
+      await run([uHit, marked], 'swipe');
+      assert.equal(lc.payloads.length, 0, 'the active in-place swipe reuses the first round');
+      assert.equal(lc.prompts.at(-1)?.text, round1Prompt);
+      lc.context.chat = [uHit, aiMsg('新稿')];
+      await interceptor([uHit, marked], 8192, () => {}, 'swipe');
+      assert.equal(lc.payloads.length, 0, 'an in-place marker on the interceptor copy also skips retrieval');
+      await run([uHit, { ...marked, swipe_id: 1 }], 'swipe');
+      assert.equal(lc.payloads.length, 1, 'an inactive swipe marker must not suppress a normal swipe');
+      const next = userMsg('追问接头地点');
+      await run([...fallback, marked, next]);
+      assert.deepEqual(lc.payloads.map(p => p.query), [next.mes], 'old rewrite markers must not suppress new input');
 
       // 11c) Round 1 returned skip:true (no canon hit) -> Auto-Rewrite must ALSO reuse the skip and not search again:
       const okResult = lc.searchResult;

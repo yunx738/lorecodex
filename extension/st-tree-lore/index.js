@@ -225,13 +225,28 @@ function filterEffectiveMessages(msgs) {
     return Array.isArray(msgs) ? msgs.filter((m) => m && !isIgnoredSyntheticMessage(m)) : [];
 }
 
-function isAutoRewriteTurn(ctx, chat) {
-    const hasMarker = (arr) => Array.isArray(arr) && arr.some((m) =>
-        m?.extra?.auto_rewrite_inplace
-        || m?.extra?.auto_rewrite_temporary
-        || (Array.isArray(m?.swipe_info) && m.swipe_info.some((s) => s?.extra?.auto_rewrite_inplace))
-    );
-    return hasMarker(ctx?.chat) || hasMarker(chat);
+function autoRewriteAction(ctx, messages, chat, type) {
+    if (type !== 'swipe' && type !== 'normal') return;
+    const prompts = ctx?.extensionPrompts ?? {};
+    for (const key of Object.keys(prompts)) {
+        const match = /^auto_rewrite_(.+)_draft$/.exec(key);
+        if (match && Object.hasOwn(prompts, `auto_rewrite_${match[1]}_feedback`)) return 'keep';
+    }
+    // An interceptor may have tagged only the prompt copy of the current message.
+    const copy = chat !== messages && chat?.length === messages.length ? chat : null;
+    if (type === 'normal') {
+        // Older hosts append temporary feedback, possibly followed by tool messages.
+        const i = messages.findLastIndex(m => m?.is_user);
+        const temp = messages[i]?.extra?.auto_rewrite_temporary ?? copy?.[i]?.extra?.auto_rewrite_temporary;
+        if (i > 0 && temp?.id && temp.sourceIndex === i - 1) {
+            // Only restore a missing first-round prompt in an identified chat, never on tool continuations.
+            if (i !== messages.length - 1 || prompts[PROMPT_TAG]?.value || !ctx?.chatId || !lastRetrievalCache?.promptText) return 'keep';
+            return 'replay';
+        }
+    }
+    const inPlace = m => m?.extra?.auto_rewrite_inplace || m?.swipe_info?.[m.swipe_id ?? 0]?.extra?.auto_rewrite_inplace;
+    const target = messages.at(-1);
+    if (!target?.is_user && (inPlace(target) || inPlace(copy?.at(-1)))) return 'replay';
 }
 
 function retrievalCacheKey(cfg, msgs, recentChat, scope, revisions, plotGuidance = '') {
@@ -2100,14 +2115,6 @@ async function runLoreRetrieval(chat, signal, {
     try {
         const ctx = getContext();
         const chatIdAtStart = ctx?.chatId ?? '';
-        if (!forPrePlot && isAutoRewriteTurn(ctx, chat)) {
-            if (cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
-                lastRetrievalCache.pendingPlotReuse = false;
-                return await replayCachedRetrieval(cfg, lastRetrievalCache, clear, signal, preloaded?.turnCtx?.generationType || 'unknown', chat);
-            }
-            console.log('[LoreCodex] Skipped duplicate search during Auto-Rewrite');
-            return { ok: true, agentHandled: true, reused: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
-        }
         // 读原始聊天记录：interceptor 传入的 chat 已套用仅作用于提示词的正则并拼入附件，内容和用户原话不一定一致。
         const msgs = preloaded?.msgs || (forPrePlot
             ? (Array.isArray(chat) ? chat : [])
@@ -2825,6 +2832,19 @@ async function queueMissingCanon(cfg, corpus, archive, query, fastRecall) {
 }
 
 async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = null, forPrePlot = false } = {}) {
+    const ctx = getContext();
+    const msgs = forPrePlot
+        ? (Array.isArray(chat) ? chat : [])
+        : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []));
+    const rewrite = !forPrePlot && autoRewriteAction(ctx, msgs, chat, type);
+    if (rewrite === 'keep') return;
+    const cfg = getSettings();
+    if (rewrite === 'replay') {
+        if (!cfg.enabled || !cachedTurnMatches(lastRetrievalCache, cfg, ctx)) return;
+        // Exclude the draft or temporary feedback even when only the prompt copy carries the marker.
+        if (lastRetrievalCache.cleanQuery !== buildRetrievalInput(msgs.slice(0, -1), cfg.stripTags).query) return;
+    }
+
     const timer = startTurnTimer();
     // Unified pipeline owns the same generation. Late completions must not clear a newer prompt.
     activeRetrievalAbort?.abort();
@@ -2832,7 +2852,6 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
     activeRetrievalAbort = ctrl;
     ctrl.signal.addEventListener('abort', stopRetrievalProgress, { once: true });
 
-    const cfg = getSettings();
     let timeoutReason = '';
     let idleTimeoutId = null;
     const cidForMode = (cfg.corpus || serverDefaultCorpus || '').trim();
@@ -2882,24 +2901,15 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
             return { ok: true, skip: true, promptText: '', snapshot: null };
         }
 
-        const ctx = getContext();
         const chatIdAtStart = ctx?.chatId ?? '';
 
         const generationType = typeof type === 'string' && type.trim() ? type.trim() : 'unknown';
         const requestId = nextRequestId();
         const dataVersionAtStart = dataVersion;
-        if (!forPrePlot && isAutoRewriteTurn(ctx, chat)) {
-            if (cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
-                lastRetrievalCache.pendingPlotReuse = false;
-                return await replayCachedRetrieval(cfg, lastRetrievalCache, clear, ctrl.signal, type, chat);
-            }
-            console.log('[LoreCodex] Skipped duplicate search during Auto-Rewrite');
-            return { ok: true, reused: true, skip: true, promptText: '', snapshot: lastInjectionSnapshot };
+        if (rewrite === 'replay') {
+            return await replayCachedRetrieval(cfg, lastRetrievalCache, clear, ctrl.signal, type, chat);
         }
 
-        const msgs = forPrePlot
-            ? (Array.isArray(chat) ? chat : [])
-            : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []));
         const floorMeta = resolveTurnFloorMeta(ctx, msgs, generationType);
         const scope = retrievalScope(cfg, ctx);
         const input = buildRetrievalInput(msgs, cfg.stripTags);
