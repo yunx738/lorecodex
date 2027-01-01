@@ -3009,6 +3009,229 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
       }
     }
 
+    // (i) External askLibrarian visibility: maxOrder/currentOrder dual-timeline compatibility,
+    //     callerLabel, showUiFeedback, getLastExternalLibrarianRun(), prompt isolation, and mock DOM UI feedback.
+    {
+      const prevPromptsLen = lc.prompts.length;
+      const prevInfo = console.info;
+      const infoLogs = [];
+      console.info = (...args) => { infoLogs.push(args); };
+      try {
+        lc.searchResult = (pl) => ({
+          corpus_id: pl.corpus,
+          engine: 'agent',
+          guide: '侍奉部日常导读',
+          scenes: [
+            { node_id: 'o_001', arc_title: '第一卷', title: '活动室红茶', order: 1, text: '雪乃泡了一杯红茶。' },
+            { node_id: 'o_002', arc_title: '第二卷', title: '修学旅行前夕', order: 2, text: '京都的行程渐渐敲定。' },
+          ],
+          outlines: [{ arc_id: 'a1', title: '第一卷大纲', outline_text: '侍奉部的开端与初次委托。' }],
+          took_ms: 12,
+          turns: 1,
+        });
+
+        // 1. maxOrder alias works when currentOrder is omitted (no DOM env -> must not throw)
+        const byMaxOrder = await globalThis.LoreCodexAPI.askLibrarian({
+          role: 'canon',
+          queries: ['双态时间轴测试-maxOrder'],
+          maxOrder: 1,
+          callerLabel: '初月·典籍',
+          bypassCache: true,
+        });
+        assert.strictEqual(byMaxOrder.ok, true);
+        assert.strictEqual(byMaxOrder.currentOrder, 1, 'maxOrder must be honored when currentOrder is omitted');
+        assert.strictEqual(byMaxOrder.results[0].scenes.find((s) => s.node_id === 'o_001').isFuture, false);
+        assert.strictEqual(byMaxOrder.results[0].scenes.find((s) => s.node_id === 'o_002').isFuture, true);
+
+        // 2. currentOrder takes precedence over maxOrder when both are supplied
+        const byCurrentOrderWins = await globalThis.LoreCodexAPI.askLibrarian({
+          role: 'canon',
+          queries: ['双态时间轴测试-precedence'],
+          currentOrder: 0,
+          maxOrder: 1,
+          callerLabel: '初月·典籍',
+          bypassCache: true,
+        });
+        assert.strictEqual(byCurrentOrderWins.currentOrder, null, 'explicit currentOrder=0 must override maxOrder');
+        assert.strictEqual(byCurrentOrderWins.results[0].scenes.find((s) => s.node_id === 'o_002').isFuture, false);
+
+        // 3. getLastExternalLibrarianRun() contract, cloning safety, and cache-hit update
+        const lastLive = globalThis.LoreCodexAPI.getLastExternalLibrarianRun();
+        assert(lastLive && typeof lastLive.ts === 'number' && lastLive.ts > 0);
+        assert.strictEqual(lastLive.callerLabel, '初月·典籍');
+        assert.strictEqual(lastLive.corpusId, 'oregairu-mock');
+        assert.strictEqual(typeof lastLive.corpusName, 'string');
+        assert.deepStrictEqual(lastLive.queries, ['双态时间轴测试-precedence']);
+        assert(String(lastLive.engineUsed).includes('agent'));
+        assert.strictEqual(lastLive.cached, false);
+        assert(typeof lastLive.tookMs === 'number' && lastLive.tookMs >= 0);
+        assert.strictEqual(lastLive.sceneCount, 2);
+        assert.deepStrictEqual(lastLive.sceneTitles, ['活动室红茶', '修学旅行前夕']);
+        // Mutating returned arrays must not corrupt internal state
+        lastLive.queries.push('MUTATED');
+        lastLive.sceneTitles.push('MUTATED');
+        assert.deepStrictEqual(globalThis.LoreCodexAPI.getLastExternalLibrarianRun().queries, ['双态时间轴测试-precedence']);
+        assert.deepStrictEqual(globalThis.LoreCodexAPI.getLastExternalLibrarianRun().sceneTitles, ['活动室红茶', '修学旅行前夕']);
+
+        // Cache hit must also update getLastExternalLibrarianRun() with cached: true and log info
+        const cachedHit = await globalThis.LoreCodexAPI.askLibrarian({
+          role: 'canon',
+          queries: ['双态时间轴测试-precedence'],
+          currentOrder: 0,
+          callerLabel: '初月·典籍',
+        });
+        assert.strictEqual(cachedHit.cached, true);
+        const lastCached = globalThis.LoreCodexAPI.getLastExternalLibrarianRun();
+        assert.strictEqual(lastCached.cached, true);
+        assert.strictEqual(lastCached.callerLabel, '初月·典籍');
+        assert(infoLogs.some((args) => String(args[0] || '').includes('[LoreCodex/askLibrarian]') && String(args[0] || '').includes('初月·典籍')));
+
+        // 4. Never touches main-chat setExtensionPrompt injection
+        assert.strictEqual(lc.prompts.length, prevPromptsLen, 'askLibrarian must never call setExtensionPrompt');
+
+        // 5. Mock DOM test: floating progress bar prefix, preview panel update, concurrent ref-count & abort cleanup
+        const prevDoc = globalThis.document;
+        const prevDollar = globalThis.$;
+        const previewState = { html: '' };
+        const createdEls = [];
+        const makeNode = () => ({
+          hidden: true,
+          textContent: '',
+          scrollTop: 0,
+          scrollHeight: 0,
+          onclick: null,
+          setAttribute() {},
+          insertAdjacentHTML(_pos, chunk) { this._html = (this._html || '') + chunk; },
+        });
+        const formHost = {
+          children: [],
+          classList: { add() {}, remove() {} },
+          appendChild(el) { el.parentNode = formHost; formHost.children.push(el); },
+          removeChild(el) { formHost.children = formHost.children.filter((x) => x !== el); el.parentNode = null; },
+        };
+        globalThis.document = {
+          getElementById: (id) => (id === 'form_sheld' ? formHost : null),
+          createElement: () => {
+            const parts = {
+              '.lorecodex-progress-text': makeNode(),
+              '.lorecodex-progress-time': makeNode(),
+              '.lorecodex-trace-toggle': makeNode(),
+              '.lorecodex-timeline': makeNode(),
+            };
+            const el = {
+              className: '',
+              style: {},
+              innerHTML: '',
+              parentNode: null,
+              setAttribute() {},
+              querySelector: (sel) => parts[sel] || null,
+            };
+            createdEls.push({ el, parts });
+            return el;
+          },
+          body: formHost,
+        };
+        globalThis.$ = (sel) => ({
+          length: sel === '#lorecodex_last_preview' ? 1 : 0,
+          html(val) { if (sel === '#lorecodex_last_preview' && val !== undefined) previewState.html = String(val); return previewState.html; },
+          text() { return this; },
+          prop() { return this; },
+          attr() { return this; },
+          on() { return this; },
+        });
+        try {
+          // Concurrent external calls share progress bar and tear down only after the last finishes
+          let releaseSlowA;
+          let releaseSlowB;
+          lc.searchGate = new Promise((r) => { releaseSlowA = r; });
+          const extA = globalThis.LoreCodexAPI.askLibrarian({
+            role: 'canon',
+            queries: ['UI进度条测试-A'],
+            maxOrder: 1,
+            callerLabel: '初月·典籍',
+            bypassCache: true,
+          });
+          await new Promise((r) => setImmediate(r));
+          assert.strictEqual(formHost.children.length, 1, 'external askLibrarian must mount progress floating bar');
+          const barText = formHost.children[0].querySelector('.lorecodex-progress-text').textContent;
+          assert(barText.includes('[初月·典籍] 司书检索中…'), `progress bar text must carry caller prefix, got: ${barText}`);
+
+          lc.searchGate = new Promise((r) => { releaseSlowB = r; });
+          const extB = globalThis.LoreCodexAPI.askLibrarian({
+            role: 'canon',
+            queries: ['UI进度条测试-B'],
+            maxOrder: 1,
+            callerLabel: '初月·典籍',
+            bypassCache: true,
+          });
+          await new Promise((r) => setImmediate(r));
+          assert.strictEqual(formHost.children.length, 1, 'concurrent external calls must reuse single progress bar');
+
+          lc.searchGate = null;
+          releaseSlowA();
+          await extA;
+          assert.strictEqual(formHost.children.length, 1, 'progress bar must stay up while second concurrent call runs');
+
+          releaseSlowB();
+          await extB;
+          assert.strictEqual(formHost.children.length, 0, 'progress bar must unmount once all external calls finish');
+          assert(previewState.html.includes('初月·典籍 司书协同'), 'preview panel must render external caller label');
+          assert(previewState.html.includes('UI进度条测试-B'), 'preview panel must render latest query');
+          assert(previewState.html.includes('活动室红茶'), 'preview panel must render matched scene title');
+          assert(previewState.html.includes('第一卷大纲'), 'preview panel must render matched outline');
+
+          // Cache hit updates preview panel with cache badge
+          await globalThis.LoreCodexAPI.askLibrarian({
+            role: 'canon',
+            queries: ['UI进度条测试-B'],
+            maxOrder: 1,
+            callerLabel: '初月·典籍',
+          });
+          assert(previewState.html.includes('缓存命中'), 'preview panel must indicate cache hit');
+
+          // showUiFeedback: false leaves DOM untouched while still updating getLastExternalLibrarianRun()
+          const htmlBeforeSilent = previewState.html;
+          await globalThis.LoreCodexAPI.askLibrarian({
+            role: 'canon',
+            queries: ['静默调用测试'],
+            maxOrder: 1,
+            callerLabel: '静默调用方',
+            showUiFeedback: false,
+            bypassCache: true,
+          });
+          assert.strictEqual(formHost.children.length, 0, 'showUiFeedback=false must not mount progress bar');
+          assert.strictEqual(previewState.html, htmlBeforeSilent, 'showUiFeedback=false must not overwrite preview HTML');
+          assert.strictEqual(globalThis.LoreCodexAPI.getLastExternalLibrarianRun().callerLabel, '静默调用方');
+
+          // Abort tears down progress bar cleanly
+          let releaseAbort;
+          lc.searchGate = new Promise((r) => { releaseAbort = r; });
+          const abortCtrl = new AbortController();
+          const pExtAbort = globalThis.LoreCodexAPI.askLibrarian({
+            role: 'canon',
+            queries: ['中止收起进度条测试'],
+            maxOrder: 1,
+            callerLabel: '初月·典籍',
+            bypassCache: true,
+            signal: abortCtrl.signal,
+          });
+          await new Promise((r) => setImmediate(r));
+          assert.strictEqual(formHost.children.length, 1);
+          abortCtrl.abort();
+          lc.searchGate = null;
+          releaseAbort();
+          await assert.rejects(pExtAbort, (e) => e?.name === 'AbortError' || /中止|abort/i.test(String(e?.message || '')));
+          assert.strictEqual(formHost.children.length, 0, 'aborted external call must unmount progress bar in finally');
+          assert.strictEqual(lc.prompts.length, prevPromptsLen, 'askLibrarian with DOM must never call setExtensionPrompt');
+        } finally {
+          if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+          if (prevDollar === undefined) delete globalThis.$; else globalThis.$ = prevDollar;
+        }
+      } finally {
+        console.info = prevInfo;
+      }
+    }
+
     delete globalThis.StoryOracleOutlineAPI;
   } finally {
     lc.searchResult = prevSr;
