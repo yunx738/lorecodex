@@ -2181,12 +2181,13 @@ export async function testStExtension() {
 }
 
 async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
-  const { deriveCorpusAuthorStyle, extractLookaheadHorizon } = await import(
+  const { deriveCorpusAuthorStyle, extractLookaheadHorizon, isLoreWorldbookArc } = await import(
     pathToFileURL(path.join(EXT_SRC, 'engine', 'author_style.js')).href
   );
   const {
     parsePlotGuideContent,
     mergeStackedPlotGuides,
+    executeLocalBookTool,
   } = await import(pathToFileURL(path.join(EXT_SRC, 'oracle_bridge.js')).href);
   const { createTreeAgentCore } = await import(
     pathToFileURL(path.join(EXT_SRC, 'engine', 'tree_agent.js')).href
@@ -2752,6 +2753,260 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
       globalThis.LoreCodexAPI.setBindingState({ corpusId: 'oregairu-mock', maxOrder: 1, bindToCurrentChar: true });
       lc.packs = [oregairuCorpus, inspireCorpus];
       await globalThis.__loreCodexTestHooks.refreshCorpora();
+    }
+
+    // (h) Cross-plugin read-only enhancements: isLoreWorldbookArc export, lore_get_overview enrichment & loreArcs[],
+    //     lore_get_window (no 25-chapter truncation + directorBrief), strictSpoilerGate separation,
+    //     LoreCodexAPI.getCorpusMeta (deep-copy & no_active_corpus), capabilities flags, and lorecodex:binding-changed.
+    {
+      // 1. Exported isLoreWorldbookArc
+      assert.strictEqual(typeof isLoreWorldbookArc, 'function');
+      assert.strictEqual(isLoreWorldbookArc({ arc_key: 'lore_world_001', category: '正文' }), true);
+      assert.strictEqual(isLoreWorldbookArc({ arc_key: 'ch_0001', category: '档案设定' }), true);
+      assert.strictEqual(isLoreWorldbookArc({ arc_key: 'ch_0001', category: '世界书补充' }), true);
+      assert.strictEqual(isLoreWorldbookArc({ arc_key: 'ch_0001', category: '正文', order: 1 }), false);
+
+      // 2. New capability flags on LoreCodexAPI
+      const caps = globalThis.LoreCodexAPI.capabilities;
+      assert.strictEqual(caps.supportsStructuredTimeline, true);
+      assert.strictEqual(caps.supportsCorpusMeta, true);
+      assert.strictEqual(caps.supportsLoreWindow, true);
+      assert.strictEqual(caps.supportsStrictSpoilerGate, true);
+
+      // 3. Build a 32-chapter corpus with lore arc, graphData, glossary, tone_routing_hints, prompt_framing, and long future text
+      const manyArcs = [];
+      const manyTexts = {};
+      for (let i = 1; i <= 32; i++) {
+        const nid = `m_${String(i).padStart(3, '0')}`;
+        manyArcs.push({
+          arc_id: `arc_${String(i).padStart(2, '0')}`,
+          arc_key: `ch_${String(i).padStart(4, '0')}`,
+          series: i <= 16 ? '第一卷' : '第二卷',
+          category: '正文',
+          order: i,
+          title: `第${i}章 章节标题${i}`,
+          description: `第${i}章梗概：林渊与苏璃的推进节点${i}`,
+          characters: i % 2 === 0 ? ['林渊', '苏璃'] : ['林渊'],
+          tone_tags: i % 3 === 0 ? ['战斗/危机'] : ['温情/日常'],
+          key_items: [`关键物件${i}`],
+          scenes: [
+            {
+              node_id: nid,
+              order: i,
+              title: `第${i}章主幕`,
+              summary: `摘要_${i}_内容`,
+              characters: i % 2 === 0 ? ['林渊', '苏璃'] : ['林渊'],
+              tone_tags: i % 3 === 0 ? ['战斗/危机'] : ['温情/日常'],
+              key_items: [`幕道具${i}`],
+            },
+          ],
+        });
+        manyTexts[nid] = {
+          text: `开头锚点_${i}_` + '正文填充段落。'.repeat(60) + `_结尾锚点_${i}`,
+        };
+      }
+      manyArcs.push({
+        arc_id: 'arc_lore_1',
+        arc_key: 'lore_setting_001',
+        series: '设定卷',
+        category: '档案设定',
+        order: null,
+        title: '世界观档案',
+        description: '星港重力锚与义体设定。',
+        characters: ['星港', '霜刃'],
+        tone_tags: ['设定/档案'],
+        key_items: ['重力锚'],
+        scenes: [{ node_id: 'ml_001', order: null, title: '重力锚协议', summary: '星港人工重力锚协议。', characters: ['星港'], tone_tags: ['设定/档案'] }],
+      });
+      const richCorpus = {
+        id: 'rich-red-mock',
+        config: {
+          name: '典籍增强测试库',
+          world_premise: '轨道星港的雨夜与暗流',
+          aliases: [['林渊', '霜刃']],
+          glossary: ['灰烬星港：近地轨道自由港', '守望者：初代遗迹护卫'],
+          tone_routing_hints: '日常回第2章茶馆；战斗回第3章密令',
+          spoiler_gate: { enabled: true, order_label: '章节进度', default_max_order: 2, hard_cap: 32 },
+          prompt_framing: { xml_tag: 'canon_ref', header: '原典参考', priority_rule: '以本局正文为准' },
+        },
+        indexData: { arcs: manyArcs },
+        textsData: manyTexts,
+        graphData: [{ s: '林渊', r: '搭档', o: '苏璃', w: 3 }],
+      };
+      const richWiki = {
+        canon: [
+          {
+            name: '林渊',
+            facts: [
+              { section: '身份与来历', text: '旧舰队特种兵_PAST_FACT', order: 1 },
+              { section: '原初记忆', text: '未来星门真相_FUTURE_FACT', order: 5 },
+            ],
+          },
+        ],
+        pages: [
+          { title: '林渊当前页', order: 2, body: '当前阶段状态_PAGE_PAST' },
+          { title: '林渊未来页', order: 10, body: '未来黑化形态_PAGE_FUTURE' },
+        ],
+      };
+
+      // 3a. lore_get_overview enriched fields + loreArcs[] + no 25-chapter truncation
+      const ovRich = executeLocalBookTool('lore_get_overview', {}, { pack: richCorpus, maxOrder: 2, lookaheadSteps: 3, wiki: richWiki });
+      assert.strictEqual(ovRich.ok, true);
+      assert.strictEqual(ovRich.unlockedArcs.length, 3, '2 story arcs + 1 lore arc in unlockedArcs (backward compatible)');
+      assert.strictEqual(ovRich.upcomingArcs.length, 30, 'all 30 future arcs returned without 25-chapter truncation');
+      assert.strictEqual(ovRich.loreArcs.length, 1);
+      assert.strictEqual(ovRich.loreArcs[0].arc_key, 'lore_setting_001');
+      assert.strictEqual(ovRich.loreArcs[0].isLore, true);
+      const ch2 = ovRich.unlockedArcs.find((a) => a.arc_id === 'arc_02');
+      assert.strictEqual(ch2.arc_key, 'ch_0002');
+      assert.strictEqual(ch2.category, '正文');
+      assert.strictEqual(ch2.isLore, false);
+      assert.deepStrictEqual(ch2.characters, ['林渊', '苏璃']);
+      assert.deepStrictEqual(ch2.tone_tags, ['温情/日常']);
+      assert.deepStrictEqual(ch2.key_items, ['关键物件2']);
+
+      // 3b. lore_get_arc_scenes returns series & tone_tags
+      const arcSc = executeLocalBookTool('lore_get_arc_scenes', { arc_id: 'arc_03' }, { pack: richCorpus, maxOrder: 2 });
+      assert.strictEqual(arcSc.ok, true);
+      assert.strictEqual(arcSc.series, '第一卷');
+      assert.deepStrictEqual(arcSc.tone_tags, ['战斗/危机']);
+      assert.deepStrictEqual(arcSc.scenes[0].tone_tags, ['战斗/危机']);
+
+      // 3c. lore_get_window filtering, lore toggle, scenes toggle, and directorBrief
+      const winNoLore = executeLocalBookTool('lore_get_window', {
+        fromOrder: 2,
+        toOrder: 30,
+        includeLore: false,
+        includeScenes: true,
+        includeFutureExcerpts: true,
+        maxExcerptChars: 180,
+      }, { pack: richCorpus, maxOrder: 2 });
+      assert.strictEqual(winNoLore.ok, true);
+      assert.strictEqual(winNoLore.arcs.length, 29, 'must return all 29 arcs in [2..30] without 25-chapter truncation');
+      assert(winNoLore.arcs.every((a) => !a.isLore), 'includeLore:false must exclude lore_* arcs');
+      const pastSc = winNoLore.scenes.find((s) => s.node_id === 'm_002');
+      const futSc = winNoLore.scenes.find((s) => s.node_id === 'm_003');
+      assert.strictEqual(pastSc.unlocked, true);
+      assert.strictEqual(pastSc.isFuture, false);
+      assert.strictEqual(pastSc.directorBrief, undefined, 'past scenes must not attach future directorBrief');
+      for (const k of ['node_id', 'arc_id', 'arc_key', 'series', 'order', 'title', 'summary', 'characters', 'tone_tags', 'key_items', 'unlocked', 'isFuture', 'timelineTag']) {
+        assert(k in futSc, `window scene missing ${k}`);
+        assert(k in winNoLore.arcs[0], `window arc missing ${k}`);
+      }
+      assert.strictEqual(futSc.isFuture, true);
+      assert.strictEqual(futSc.directorBrief?.forDirectorOnly, true);
+      assert(futSc.directorBrief.excerpt.length <= 180, 'directorBrief must respect maxExcerptChars');
+      assert(futSc.directorBrief.excerpt.includes('开头锚点_3') && futSc.directorBrief.excerpt.includes('结尾锚点_3'), 'directorBrief keeps head & tail');
+
+      const winWithLoreNoScenes = executeLocalBookTool('lore_get_window', {
+        fromOrder: 0,
+        toOrder: 2,
+        includeLore: true,
+        includeScenes: false,
+      }, { pack: richCorpus, maxOrder: 2 });
+      assert.strictEqual(winWithLoreNoScenes.arcs.length, 3, 'fromOrder:0..2 + includeLore:true returns arcs 1,2 and lore arc');
+      assert.strictEqual(winWithLoreNoScenes.scenes.length, 0);
+      assert(winWithLoreNoScenes.arcs.some((a) => a.isLore && a.arc_id === 'arc_lore_1'));
+
+      // 3d. strictSpoilerGate on lore_get_character, lore_grep, and lore_read_scene (opts & args)
+      const charOpen = executeLocalBookTool('lore_get_character', { name: '林渊' }, { pack: richCorpus, maxOrder: 2, wiki: richWiki });
+      assert(charOpen.canonProfiles[0].body.includes('未来星门真相_FUTURE_FACT'), 'default strictSpoilerGate:false keeps backward compatibility');
+      const charStrict = executeLocalBookTool('lore_get_character', { name: '林渊' }, { pack: richCorpus, maxOrder: 2, wiki: richWiki, strictSpoilerGate: true });
+      assert.strictEqual(charStrict.strictSpoilerGate, true);
+      assert(charStrict.canonProfiles[0].body.includes('旧舰队特种兵_PAST_FACT'));
+      assert(!charStrict.canonProfiles[0].body.includes('未来星门真相_FUTURE_FACT'), 'strictSpoilerGate must strip future facts from canonProfiles');
+      assert(charStrict.futureAppearances.length > 0 && charStrict.futureAppearances[0].arc_id, 'futureAppearances retains arc_id for director foresight');
+      assert(charStrict.hiddenFutureNotes.some((n) => n.includes('已从角色当前考据档案中剥离')));
+      const futWikiPg = charStrict.wikiPages.find((p) => p.title === '林渊未来页');
+      assert.strictEqual(futWikiPg?.blocked, true);
+      assert.strictEqual(futWikiPg?.body, '');
+
+      const grepStrict = executeLocalBookTool('lore_grep', { query: '结尾锚点_5', strictSpoilerGate: true }, { pack: richCorpus, maxOrder: 2 });
+      assert(grepStrict.hits.length > 0);
+      assert.strictEqual(grepStrict.hits[0].isFuture, true);
+      assert.strictEqual(grepStrict.hits[0].blocked, true);
+      assert.strictEqual(grepStrict.hits[0].excerpt, '');
+      assert(grepStrict.hits.filter((h) => h.isFuture).every((h) => h.blocked === true && h.excerpt === ''),
+        'every future hit under strictSpoilerGate must be marked blocked with empty excerpt');
+      const futLine = grepStrict.text.split('\n').find((l) => l.includes('[m_005]')) || '';
+      assert(futLine.includes('严格防剧透隐藏') && !futLine.includes('正文填充段落'));
+
+      const readStrict = executeLocalBookTool('lore_read_scene', { node_id: 'm_005' }, { pack: richCorpus, maxOrder: 2, strictSpoilerGate: true });
+      assert.strictEqual(readStrict.ok, true);
+      assert.strictEqual(readStrict.blocked, true);
+      assert.strictEqual(readStrict.isFuture, true);
+      assert.strictEqual(readStrict.prose, '');
+
+      // 4. LoreCodexAPI.getCorpusMeta (sync <5ms, safe clone, no_active_corpus) & lorecodex:binding-changed event
+      lc.packs = [oregairuCorpus, inspireCorpus, richCorpus];
+      await globalThis.__loreCodexTestHooks.refreshCorpora();
+      const dispatched = [];
+      const prevWin = globalThis.window;
+      const prevCE = globalThis.CustomEvent;
+      globalThis.CustomEvent = class MockCustomEvent { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } };
+      globalThis.window = { dispatchEvent(ev) { dispatched.push(ev); } };
+      try {
+        // Test no_active_corpus when __none__ or unknown corpusId
+        assert.deepStrictEqual(globalThis.LoreCodexAPI.getCorpusMeta({ corpusId: '__none__' }), { ok: false, reason: 'no_active_corpus' });
+        assert.deepStrictEqual(globalThis.LoreCodexAPI.getCorpusMeta({ corpusId: 'missing-id' }), { ok: false, reason: 'no_active_corpus' });
+
+        // Test setBindingState emits lorecodex:binding-changed
+        globalThis.LoreCodexAPI.setBindingState({ corpusId: 'rich-red-mock', maxOrder: 2 });
+        assert(dispatched.some((e) => e.type === 'lorecodex:binding-changed' && e.detail?.activeCorpusId === 'rich-red-mock' && e.detail?.source === 'setBindingState'));
+
+        // Test getCorpusMeta returns cloned rich metadata synchronously
+        const metaRes = globalThis.LoreCodexAPI.getCorpusMeta();
+        assert.strictEqual(metaRes.ok, true);
+        assert.strictEqual(metaRes.corpusId, 'rich-red-mock');
+        assert.strictEqual(metaRes.corpusName, '典籍增强测试库');
+        assert.strictEqual(metaRes.worldPremise, '轨道星港的雨夜与暗流');
+        assert.deepStrictEqual(metaRes.aliases, [['林渊', '霜刃']]);
+        assert.deepStrictEqual(metaRes.glossary, ['灰烬星港：近地轨道自由港', '守望者：初代遗迹护卫']);
+        assert.strictEqual(metaRes.toneRoutingHints, '日常回第2章茶馆；战斗回第3章密令');
+        assert.strictEqual(metaRes.spoilerGate?.default_max_order, 2);
+        assert.strictEqual(metaRes.promptFraming?.xml_tag, 'canon_ref');
+        assert.deepStrictEqual(metaRes.graphData, [{ s: '林渊', r: '搭档', o: '苏璃', w: 3 }]);
+        // Mutating returned arrays must NOT mutate internal pack
+        metaRes.aliases[0].push('MUTATED');
+        metaRes.graphData[0].w = 999;
+        const metaAgain = globalThis.LoreCodexAPI.getCorpusMeta({ corpusId: 'rich-red-mock' });
+        assert.deepStrictEqual(metaAgain.aliases, [['林渊', '霜刃']]);
+        assert.strictEqual(metaAgain.graphData[0].w, 3);
+
+        // Test CHAT_CHANGED emits lorecodex:binding-changed when switching to a differently bound character
+        dispatched.length = 0;
+        const prevDoc = globalThis.document;
+        const prevName2 = lc.context.name2;
+        globalThis.document = { getElementById: () => null };
+        try {
+          settings.charBindings['苏璃-测试角色'] = { corpus: 'inspire-mock', maxOrder: 1, pov: '' };
+          lc.context.name2 = '苏璃-测试角色';
+          for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+          assert(dispatched.some((e) => e.type === 'lorecodex:binding-changed' && e.detail?.activeCorpusId === 'inspire-mock' && e.detail?.source === 'chat_changed'),
+            'CHAT_CHANGED switching character binding must dispatch lorecodex:binding-changed');
+          delete settings.charBindings['苏璃-测试角色'];
+          lc.context.name2 = prevName2;
+          for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        } finally {
+          if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+        }
+
+        // Restore oregairu-mock binding for subsequent tests
+        globalThis.LoreCodexAPI.setBindingState({ corpusId: 'oregairu-mock', maxOrder: 1, bindToCurrentChar: true });
+        lc.packs = [oregairuCorpus, inspireCorpus];
+        await globalThis.__loreCodexTestHooks.refreshCorpora();
+      } finally {
+        if (prevWin === undefined) delete globalThis.window; else globalThis.window = prevWin;
+        if (prevCE === undefined) delete globalThis.CustomEvent; else globalThis.CustomEvent = prevCE;
+      }
+      // Also confirm setBindingState does not throw when window is absent (Node env)
+      const beforeWin = globalThis.window;
+      delete globalThis.window;
+      try {
+        globalThis.LoreCodexAPI.setBindingState({ maxOrder: 1 });
+      } finally {
+        if (beforeWin !== undefined) globalThis.window = beforeWin;
+      }
     }
 
     delete globalThis.StoryOracleOutlineAPI;

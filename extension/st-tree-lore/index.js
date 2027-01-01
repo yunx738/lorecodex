@@ -3297,6 +3297,60 @@ function getBindingStateForApi() {
     };
 }
 
+function safeCloneJsonValue(val, fallback) {
+    if (val === undefined || val === null) return fallback;
+    try {
+        return JSON.parse(JSON.stringify(val));
+    } catch (_) {
+        return fallback;
+    }
+}
+
+function emitBindingChanged(detail = {}) {
+    try {
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('lorecodex:binding-changed', { detail }));
+        }
+    } catch (_) {}
+}
+
+function getCorpusMetaForApi(opts = {}) {
+    try {
+        const cfg = getSettings();
+        const ctx = getContext();
+        const reqCorpusId = opts && typeof opts === 'object' ? opts.corpusId : '';
+        const cid = String(resolveActiveCorpusIdForApi(cfg, ctx, reqCorpusId) || '').trim();
+        if (!cid || cid === NO_CORPUS_ID) {
+            return { ok: false, reason: 'no_active_corpus' };
+        }
+        const pack = localFullPacksCache.get(cid) || localPacksMap.get(cid) || null;
+        const meta = corporaMap.get(cid) || null;
+        if (!pack && !meta) {
+            return { ok: false, reason: 'no_active_corpus' };
+        }
+        const cfgCorpus = pack?.config || meta || {};
+        const rawGraph = Array.isArray(pack?.graphData)
+            ? pack.graphData
+            : (Array.isArray(meta?.graphData) ? meta.graphData : []);
+        return {
+            ok: true,
+            corpusId: cid,
+            corpusName: String(cfgCorpus.name || meta?.name || cid),
+            worldPremise: String(cfgCorpus.world_premise || meta?.world_premise || cfgCorpus.description || meta?.description || ''),
+            aliases: safeCloneJsonValue(cfgCorpus.aliases ?? meta?.aliases, []),
+            glossary: Array.isArray(cfgCorpus.glossary)
+                ? cfgCorpus.glossary.map((x) => String(x))
+                : (Array.isArray(meta?.glossary) ? meta.glossary.map((x) => String(x)) : []),
+            toneRoutingHints: String(cfgCorpus.tone_routing_hints ?? meta?.tone_routing_hints ?? ''),
+            spoilerGate: safeCloneJsonValue(cfgCorpus.spoiler_gate ?? meta?.spoiler_gate, null),
+            promptFraming: safeCloneJsonValue(cfgCorpus.prompt_framing ?? meta?.prompt_framing, null),
+            graphData: rawGraph.slice(0, 400).map((e) => safeCloneJsonValue(e, null)).filter(Boolean),
+        };
+    } catch (_) {
+        return { ok: false, reason: 'no_active_corpus' };
+    }
+}
+
 function setBindingStateForApi({ corpusId, maxOrder, lookaheadSteps, pov, bindToCurrentChar } = {}) {
     const cfg = getSettings();
     const ctx = getContext();
@@ -3335,13 +3389,24 @@ function setBindingStateForApi({ corpusId, maxOrder, lookaheadSteps, pov, bindTo
         $('#lorecodex_corpus').val(cfg.corpus || '');
         $('#lorecodex_lookahead_steps').val(normalizeLookaheadSteps(cfg.lookaheadSteps, 2));
     } catch (_) {}
-    return getBindingStateForApi();
+    const next = getBindingStateForApi();
+    emitBindingChanged({
+        activeCorpusId: next.activeCorpusId,
+        maxOrder: next.maxOrder,
+        effectiveMaxOrder: next.effectiveMaxOrder,
+        lookaheadSteps: next.lookaheadSteps,
+        pov: next.pov,
+        charBound: next.charBound,
+        source: 'setBindingState',
+    });
+    return next;
 }
 
 async function executeBookToolForApi(toolName, args = {}, {
     corpusId = '',
     maxOrder = undefined,
     lookaheadSteps = undefined,
+    strictSpoilerGate = undefined,
     ctx: overrideCtx = null,
 } = {}) {
     const cfg = getSettings();
@@ -3364,12 +3429,13 @@ async function executeBookToolForApi(toolName, args = {}, {
         wiki: wikiState.wiki,
         fateDirectorArc,
         authorStyleOverride,
+        strictSpoilerGate: Boolean(strictSpoilerGate ?? args?.strictSpoilerGate),
     });
 
     // If remote-only corpus (no local textsData) and reading a specific scene, fetch full verbatim prose from server
     if (
         String(toolName || '').toLowerCase() === 'lore_read_scene'
-        && res?.ok && !res.prose && !cfg.localMode && !localPacksMap.has(pack.id)
+        && res?.ok && !res.blocked && !res.prose && !cfg.localMode && !localPacksMap.has(pack.id)
     ) {
         const nid = String(args?.node_id ?? args?.nodeId ?? '').trim();
         const params = new URLSearchParams({ corpus: pack.id, id: nid, maxOrder: '0' });
@@ -4133,6 +4199,10 @@ const loreCodexApi = {
         supportsDualRole: true,
         supportsInspiration: true,
         supportsCallIndex: true,
+        supportsStructuredTimeline: true,
+        supportsCorpusMeta: true,
+        supportsLoreWindow: true,
+        supportsStrictSpoilerGate: true,
     }),
     async retrieveBeforePlot({ userMessage = '', hasExistingUserMessage = false, signal = null } = {}) {
         try {
@@ -4170,6 +4240,7 @@ const loreCodexApi = {
     listCorpora: (opts) => listCorporaForApi(opts),
     getBindingState: () => getBindingStateForApi(),
     setBindingState: (patch) => setBindingStateForApi(patch),
+    getCorpusMeta: (opts) => getCorpusMetaForApi(opts),
     askLibrarian: (opts) => askLibrarianForApi(opts),
     getPlanningMetadata: (opts) => getPlanningMetadataForApi(opts),
     executeBookTool: (toolName, args, opts) => executeBookToolForApi(toolName, args, opts),
@@ -4497,6 +4568,16 @@ jQuery(async () => {
         if (applyActiveCharBinding()) {
             syncUiFromCfg();
             renderStaticLlmWidget();
+            const next = getBindingStateForApi();
+            emitBindingChanged({
+                activeCorpusId: next.activeCorpusId,
+                maxOrder: next.maxOrder,
+                effectiveMaxOrder: next.effectiveMaxOrder,
+                lookaheadSteps: next.lookaheadSteps,
+                pov: next.pov,
+                charBound: next.charBound,
+                source: 'chat_changed',
+            });
         }
         updateBindingButton();
     });

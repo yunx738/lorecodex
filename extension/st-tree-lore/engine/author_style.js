@@ -87,7 +87,7 @@ export function normalizeAuthorStyleConfig(raw, fallbackWorkTitle = '') {
     return hasExplicitContent ? profile : null;
 }
 
-function isLoreWorldbookArc(arc) {
+export function isLoreWorldbookArc(arc) {
     return String(arc?.arc_key || '').startsWith('lore_')
         || /设定|档案|世界书/i.test(String(arc?.category || ''));
 }

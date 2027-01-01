@@ -13,7 +13,7 @@
  */
 
 import { isOrderAllowed, normalizeOrder, stripMarkup } from './engine/core_utils.js';
-import { deriveCorpusAuthorStyle, extractLookaheadHorizon } from './engine/author_style.js';
+import { deriveCorpusAuthorStyle, extractLookaheadHorizon, isLoreWorldbookArc } from './engine/author_style.js';
 import { canonPage } from './engine/role_wiki.js';
 
 const PLOT_ENTRY_RE = /^剧情指导(?:\d+)?$/;
@@ -24,6 +24,35 @@ export function normalizeLookaheadSteps(val, fallback = 2) {
     const n = Number(val);
     if (!Number.isFinite(n) || n < 1) return fallback;
     return Math.min(8, Math.floor(n));
+}
+
+function parseWindowBound(val) {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Math.floor(n);
+}
+
+function buildDirectorBrief(rawText, maxChars = 360) {
+    const limit = Math.min(1200, Math.max(80, Math.floor(Number(maxChars) || 360)));
+    const clean = stripMarkup(typeof rawText === 'string' ? rawText : String(rawText?.text || ''))
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!clean) return null;
+    let excerpt = clean;
+    if (clean.length > limit) {
+        const sep = ' … ';
+        const usable = Math.max(40, limit - sep.length);
+        const headLen = Math.ceil(usable * 0.6);
+        const tailLen = Math.max(0, usable - headLen);
+        excerpt = `${clean.slice(0, headLen).trim()}${sep}${tailLen > 0 ? clean.slice(clean.length - tailLen).trim() : ''}`;
+    }
+    return {
+        excerpt: excerpt.slice(0, limit),
+        forDirectorOnly: true,
+        sourceChars: clean.length,
+        truncated: clean.length > limit,
+    };
 }
 
 function scanOutlineTags(text) {
@@ -449,16 +478,17 @@ export function formatTimelineTag(ord, M, orderLabel = '章节进度') {
 }
 
 /**
- * Execute one of the 5 zero-LLM local book-reading tools (`<5ms`, 0 LoreCodex LLM calls):
+ * Execute one of the 6 zero-LLM local book-reading tools (`<5ms`, 0 LoreCodex LLM calls):
  *  - `lore_get_overview` (alias `getBookOverview`)
+ *  - `lore_get_window`
  *  - `lore_get_arc_scenes`
  *  - `lore_grep`
  *  - `lore_read_scene`
  *  - `lore_get_character`
  *
- * Story Oracle is the off-stage Director / Author: ALL chapters (past, current, and future) are 100% open
- * for full-book search and verbatim reading so foreshadowing, props, and character motives never conflict
- * with later original text. Every returned item is clearly tagged with its timeline status relative to `M`.
+ * By default (`strictSpoilerGate: false`), ALL chapters (past, current, and future) are open for
+ * full-book verification with timeline tags relative to `M`. When `strictSpoilerGate: true` and `M !== null`,
+ * prose/profile reads separate past established facts from future-only director hints.
  */
 export function executeLocalBookTool(toolName, args = {}, {
     pack = null,
@@ -467,6 +497,7 @@ export function executeLocalBookTool(toolName, args = {}, {
     wiki = null,
     fateDirectorArc = null,
     authorStyleOverride = null,
+    strictSpoilerGate = undefined,
 } = {}) {
     if (!pack || typeof pack !== 'object') {
         return { ok: false, error: '当前未加载可用的原著书库，请先选择或导入书库。' };
@@ -482,6 +513,7 @@ export function executeLocalBookTool(toolName, args = {}, {
     const expandAliases = buildAliasLookup(cfg.aliases);
     const corpusId = String(pack.id || cfg.id || '').trim();
     const corpusName = String(cfg.name || corpusId || '当前作品').trim();
+    const useStrictGate = Boolean(strictSpoilerGate ?? args?.strictSpoilerGate) && M !== null;
 
     // 1) lore_get_overview / getBookOverview
     if (name === 'lore_get_overview' || name === 'getbookoverview') {
@@ -503,6 +535,7 @@ export function executeLocalBookTool(toolName, args = {}, {
 
         const unlockedArcs = [];
         const upcomingArcs = [];
+        const loreArcs = [];
         const characterCounts = new Map();
 
         for (const arc of arcs) {
@@ -513,17 +546,25 @@ export function executeLocalBookTool(toolName, args = {}, {
                 const cn = String(c || '').trim();
                 if (cn) characterCounts.set(cn, (characterCounts.get(cn) || 0) + 1);
             }
+            const isLore = isLoreWorldbookArc(arc);
             const isFutureArc = M !== null && arcOrd !== null && arcOrd > M;
             const entry = {
                 arc_id: String(arc.arc_id || ''),
+                arc_key: String(arc.arc_key || ''),
+                category: String(arc.category || ''),
+                isLore,
                 order: arcOrd,
                 series: String(arc.series || ''),
                 title: String(arc.title || arc.arc_id || ''),
                 description: String(arc.description || scenes[0]?.summary || '').trim().slice(0, 140),
+                characters: Array.isArray(arc.characters) ? arc.characters : [],
+                tone_tags: Array.isArray(arc.tone_tags) ? arc.tone_tags : [],
+                key_items: Array.isArray(arc.key_items) ? arc.key_items : [],
                 sceneCount: scenes.length,
                 isFuture: isFutureArc,
                 timelineTag: formatTimelineTag(arcOrd, M, orderLabel),
             };
+            if (isLore) loreArcs.push(entry);
             if (isFutureArc) upcomingArcs.push(entry);
             else unlockedArcs.push(entry);
         }
@@ -599,6 +640,7 @@ export function executeLocalBookTool(toolName, args = {}, {
             unlockedArcs,
             upcomingArcs,
             upcomingLockedArcs: upcomingArcs,
+            loreArcs,
             contiguousWindow: {
                 currentMaxOrder: M,
                 lookaheadMaxOrder: temporalGate?.lookaheadMaxOrder ?? null,
@@ -606,6 +648,163 @@ export function executeLocalBookTool(toolName, args = {}, {
             },
             futureInvariants: temporalGate.futureInvariants,
             characters,
+            text: lines.join('\n'),
+        };
+    }
+
+    // 1b) lore_get_window — exact [fromOrder, toOrder] timeline window (no 25-chapter truncation) with optional directorBrief for future scenes
+    if (name === 'lore_get_window') {
+        const fromOrd = parseWindowBound(args?.fromOrder);
+        const toOrd = parseWindowBound(args?.toOrder);
+        const includeLore = Boolean(args?.includeLore);
+        const includeScenes = args?.includeScenes !== false;
+        const includeFutureExcerpts = Boolean(args?.includeFutureExcerpts);
+        const maxExcerptChars = Math.min(1200, Math.max(80, Math.floor(Number(args?.maxExcerptChars) || 360)));
+
+        const inRange = (ord) => {
+            if (ord === null) return false;
+            if (fromOrd !== null && ord < fromOrd) return false;
+            if (toOrd !== null && ord > toOrd) return false;
+            return true;
+        };
+
+        const windowArcs = [];
+        const flatScenes = [];
+        const hasBounds = fromOrd !== null || toOrd !== null;
+
+        for (const arc of arcs) {
+            if (!arc) continue;
+            const isLore = isLoreWorldbookArc(arc);
+            if (isLore && !includeLore) continue;
+
+            const arcId = String(arc.arc_id || '');
+            const arcKey = String(arc.arc_key || '');
+            const series = String(arc.series || '');
+            const category = String(arc.category || '');
+            const arcOrd = normalizeOrder(arc.order);
+            const rawScenes = Array.isArray(arc.scenes) ? arc.scenes : [];
+            const arcKeyItems = Array.isArray(arc.key_items) ? arc.key_items : [];
+            const arcChars = Array.isArray(arc.characters) ? arc.characters : [];
+            const arcTones = Array.isArray(arc.tone_tags) ? arc.tone_tags : [];
+
+            let arcIncluded = false;
+            const matchedScenes = [];
+
+            if (isLore) {
+                arcIncluded = true;
+                if (includeScenes) {
+                    for (const sc of rawScenes) {
+                        const ord = effectiveSceneOrder(sc, arc);
+                        const isFuture = M !== null && ord !== null && ord > M;
+                        matchedScenes.push({
+                            node_id: String(sc.node_id || ''),
+                            arc_id: arcId,
+                            arc_key: arcKey,
+                            series,
+                            order: ord,
+                            title: String(sc.title || sc.node_id || ''),
+                            summary: String(sc.summary || '').trim(),
+                            characters: Array.isArray(sc.characters) ? sc.characters : [],
+                            tone_tags: Array.isArray(sc.tone_tags) ? sc.tone_tags : [],
+                            key_items: Array.isArray(sc.key_items) ? sc.key_items : [],
+                            unlocked: !isFuture,
+                            isFuture,
+                            timelineTag: formatTimelineTag(ord, M, orderLabel),
+                        });
+                    }
+                }
+            } else if (!hasBounds) {
+                arcIncluded = true;
+            } else if (arcOrd !== null && inRange(arcOrd)) {
+                arcIncluded = true;
+            } else if (rawScenes.some((sc) => inRange(effectiveSceneOrder(sc, arc)))) {
+                arcIncluded = true;
+            }
+
+            if (!arcIncluded) continue;
+
+            if (!isLore && includeScenes) {
+                for (const sc of rawScenes) {
+                    const ord = effectiveSceneOrder(sc, arc);
+                    if (hasBounds && ord !== null && !inRange(ord) && !(arcOrd !== null && inRange(arcOrd))) {
+                        continue;
+                    }
+                    const isFuture = M !== null && ord !== null && ord > M;
+                    const sceneEntry = {
+                        node_id: String(sc.node_id || ''),
+                        arc_id: arcId,
+                        arc_key: arcKey,
+                        series,
+                        order: ord,
+                        title: String(sc.title || sc.node_id || ''),
+                        summary: String(sc.summary || '').trim(),
+                        characters: Array.isArray(sc.characters) ? sc.characters : [],
+                        tone_tags: Array.isArray(sc.tone_tags) ? sc.tone_tags : [],
+                        key_items: Array.isArray(sc.key_items) ? sc.key_items : [],
+                        unlocked: !isFuture,
+                        isFuture,
+                        timelineTag: formatTimelineTag(ord, M, orderLabel),
+                    };
+                    if (includeFutureExcerpts && isFuture && textsData[sc.node_id] !== undefined) {
+                        const brief = buildDirectorBrief(textsData[sc.node_id], maxExcerptChars);
+                        if (brief) sceneEntry.directorBrief = brief;
+                    }
+                    matchedScenes.push(sceneEntry);
+                }
+            }
+
+            const isFutureArc = M !== null && arcOrd !== null && arcOrd > M;
+            const arcSummary = String(arc.description || rawScenes[0]?.summary || '').trim();
+            windowArcs.push({
+                node_id: String(rawScenes[0]?.node_id || ''),
+                arc_id: arcId,
+                arc_key: arcKey,
+                series,
+                category,
+                isLore,
+                order: arcOrd,
+                title: String(arc.title || arcId),
+                summary: arcSummary,
+                description: arcSummary,
+                characters: arcChars,
+                tone_tags: arcTones,
+                key_items: arcKeyItems,
+                sceneCount: includeScenes ? matchedScenes.length : rawScenes.length,
+                unlocked: !isFutureArc,
+                isFuture: isFutureArc,
+                timelineTag: formatTimelineTag(arcOrd, M, orderLabel),
+                scenes: includeScenes ? matchedScenes : [],
+            });
+            if (includeScenes) flatScenes.push(...matchedScenes);
+        }
+
+        windowArcs.sort((a, b) => {
+            if (a.isLore !== b.isLore) return Number(a.isLore) - Number(b.isLore);
+            return (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER);
+        });
+
+        const rangeLabel = hasBounds
+            ? `${orderLabel} ${fromOrd ?? '起点'}..${toOrd ?? '末尾'}`
+            : `全书${includeLore ? '（含设定档案）' : '正文'}`;
+        const lines = [
+            `《${corpusName}》时间窗视图（${rangeLabel}，当前进度：${M !== null ? `${orderLabel} <= ${M}` : '全书开放'}，共 ${windowArcs.length} 卷章 / ${flatScenes.length} 幕）：`,
+            ...windowArcs.map((a) => `- [${a.arc_id}] ${a.timelineTag} ${a.title}（${a.sceneCount}幕）${a.summary ? `：${a.summary.slice(0, 120)}` : ''}`),
+        ];
+
+        return {
+            ok: true,
+            tool: 'lore_get_window',
+            corpusId,
+            corpusName,
+            orderLabel,
+            effectiveMaxOrder: M,
+            fromOrder: fromOrd,
+            toOrder: toOrd,
+            includeLore,
+            includeScenes,
+            includeFutureExcerpts,
+            arcs: windowArcs,
+            scenes: flatScenes,
             text: lines.join('\n'),
         };
     }
@@ -631,6 +830,7 @@ export function executeLocalBookTool(toolName, args = {}, {
                 title: String(sc.title || sc.node_id || ''),
                 summary: String(sc.summary || '').trim(),
                 characters: Array.isArray(sc.characters) ? sc.characters : [],
+                tone_tags: Array.isArray(sc.tone_tags) ? sc.tone_tags : [],
                 unlocked: !isFuture,
                 isFuture,
                 timelineTag,
@@ -644,6 +844,8 @@ export function executeLocalBookTool(toolName, args = {}, {
             ok: true,
             tool: 'lore_get_arc_scenes',
             arc_id: String(arc.arc_id || ''),
+            series: String(arc.series || ''),
+            tone_tags: Array.isArray(arc.tone_tags) ? arc.tone_tags : [],
             title: String(arc.title || ''),
             scenes: scenesOut,
             text,
@@ -701,14 +903,17 @@ export function executeLocalBookTool(toolName, args = {}, {
 
                 let excerpt = '';
                 if (score > 0) {
-                    if (cleanBody) {
-                        const start = firstPos >= 0 ? Math.max(0, firstPos - 80) : 0;
-                        const slice = cleanBody.slice(start, start + 260).replace(/\s+/g, ' ').trim();
-                        excerpt = `${start > 0 ? '…' : ''}${slice}${start + 260 < cleanBody.length ? '…' : ''}`;
-                    } else {
-                        excerpt = String(sc.summary || arc.description || '').trim().slice(0, 180);
+                    const blockedByGate = useStrictGate && isFuture;
+                    if (!blockedByGate) {
+                        if (cleanBody) {
+                            const start = firstPos >= 0 ? Math.max(0, firstPos - 80) : 0;
+                            const slice = cleanBody.slice(start, start + 260).replace(/\s+/g, ' ').trim();
+                            excerpt = `${start > 0 ? '…' : ''}${slice}${start + 260 < cleanBody.length ? '…' : ''}`;
+                        } else {
+                            excerpt = String(sc.summary || arc.description || '').trim().slice(0, 180);
+                        }
                     }
-                    hits.push({
+                    const hit = {
                         node_id: String(sc.node_id || ''),
                         arc_id: String(arc.arc_id || ''),
                         arc_title: String(arc.title || ''),
@@ -720,7 +925,9 @@ export function executeLocalBookTool(toolName, args = {}, {
                         score,
                         matchedTokens: matched.slice(0, 6),
                         excerpt,
-                    });
+                    };
+                    if (blockedByGate) hit.blocked = true;
+                    hits.push(hit);
                 }
             }
         }
@@ -730,13 +937,13 @@ export function executeLocalBookTool(toolName, args = {}, {
         const text = top.length
             ? [
                 `在《${corpusName}》全本中搜索「${query}」命中 ${top.length} 条：`,
-                ...top.map((h) => `- [${h.node_id}] ${h.timelineTag} ${h.arc_title} · ${h.title}：${h.excerpt}`),
+                ...top.map((h) => `- [${h.node_id}] ${h.timelineTag} ${h.arc_title} · ${h.title}${h.blocked ? '（后续章节正文已按严格防剧透隐藏）' : `：${h.excerpt}`}`),
             ].join('\n')
             : `在《${corpusName}》中未找到与「${query}」直接匹配的片段。`;
-        return { ok: true, tool: 'lore_grep', query, hits: top, text };
+        return { ok: true, tool: 'lore_grep', query, strictSpoilerGate: useStrictGate, hits: top, text };
     }
 
-    // 4) lore_read_scene — ALWAYS returns full verbatim original prose for ANY chapter, with timelineTag
+    // 4) lore_read_scene — returns verbatim original prose (or blocks future prose when strictSpoilerGate is true)
     if (name === 'lore_read_scene') {
         const nid = String(args?.node_id ?? args?.nodeId ?? '').trim();
         if (!nid) return { ok: false, tool: 'lore_read_scene', error: '请提供要阅读的场景编号 node_id。' };
@@ -756,6 +963,23 @@ export function executeLocalBookTool(toolName, args = {}, {
         const ord = effectiveSceneOrder(foundScene, foundArc);
         const isFuture = M !== null && ord !== null && ord > M;
         const timelineTag = formatTimelineTag(ord, M, orderLabel);
+        if (useStrictGate && isFuture) {
+            return {
+                ok: true,
+                tool: 'lore_read_scene',
+                blocked: true,
+                isFuture: true,
+                timelineTag,
+                node_id: nid,
+                arc_id: String(foundArc?.arc_id || ''),
+                arc_title: String(foundArc?.title || ''),
+                title: String(foundScene.title || nid),
+                order: ord,
+                characters: Array.isArray(foundScene.characters) ? foundScene.characters : [],
+                text: `【${foundArc?.title || ''} · ${foundScene.title || nid} (${nid})】\n${timelineTag}\n（严格防剧透模式已开启，后续章节正文已拦截，请仅使用窗口摘要或导演简报。）`,
+                prose: '',
+            };
+        }
         const rawEntry = textsData[nid];
         const cleanBody = stripMarkup(typeof rawEntry === 'string' ? rawEntry : String(rawEntry?.text || '')).trim();
         const maxChars = Math.min(12000, Math.max(800, Math.floor(Number(args?.maxChars) || 6000)));
@@ -777,7 +1001,7 @@ export function executeLocalBookTool(toolName, args = {}, {
         };
     }
 
-    // 5) lore_get_character — full appearances & full canon profiles across all chapters, clearly tagged by timeline
+    // 5) lore_get_character — appearances & canon profiles separated cleanly by timeline when strictSpoilerGate is true
     if (name === 'lore_get_character') {
         const charName = String(args?.name ?? args?.character ?? '').trim();
         if (!charName) return { ok: false, tool: 'lore_get_character', error: '请提供人物名称 name。' };
@@ -801,6 +1025,7 @@ export function executeLocalBookTool(toolName, args = {}, {
                 const isFuture = M !== null && ord !== null && ord > M;
                 const item = {
                     node_id: String(sc.node_id || ''),
+                    arc_id: String(arc.arc_id || ''),
                     arc_title: String(arc.title || ''),
                     title: String(sc.title || ''),
                     order: ord,
@@ -817,10 +1042,9 @@ export function executeLocalBookTool(toolName, args = {}, {
         const hiddenFutureNotes = [];
         for (const prof of Array.isArray(wiki?.canon) ? wiki.canon : []) {
             if (!matchesName(prof?.name)) continue;
-            // Full profile open for Director verification; annotate future facts clearly!
-            const fullPage = canonPage(prof, { maxOrder: null });
-            if (fullPage?.body) {
-                canonProfiles.push({ name: prof.name, body: String(fullPage.body).trim() });
+            const profilePage = canonPage(prof, { maxOrder: useStrictGate ? M : null });
+            if (profilePage?.body) {
+                canonProfiles.push({ name: prof.name, body: String(profilePage.body).trim() });
             }
             if (M !== null && Array.isArray(prof.facts)) {
                 const futureFacts = prof.facts.filter((f) => {
@@ -828,7 +1052,11 @@ export function executeLocalBookTool(toolName, args = {}, {
                     return fOrd !== null && fOrd > M;
                 });
                 if (futureFacts.length) {
-                    hiddenFutureNotes.push(`${prof.name} 在 ${orderLabel} > ${M} 仍有 ${futureFacts.length} 条后续经历（已完整开放给导演核对伏笔与人物底牌，请勿在当前章让角色提前知晓或点破）。`);
+                    hiddenFutureNotes.push(
+                        useStrictGate
+                            ? `${prof.name} 在 ${orderLabel} > ${M} 仍有 ${futureFacts.length} 条后续经历（已从角色当前考据档案中剥离，防止角色认知越界）。`
+                            : `${prof.name} 在 ${orderLabel} > ${M} 仍有 ${futureFacts.length} 条后续经历（已完整开放给导演核对伏笔与人物底牌，请勿在当前章让角色提前知晓或点破）。`,
+                    );
                 }
             }
         }
@@ -837,11 +1065,13 @@ export function executeLocalBookTool(toolName, args = {}, {
         for (const pg of Array.isArray(wiki?.pages) ? wiki.pages : []) {
             if (!matchesName(pg?.title)) continue;
             const isFuture = M !== null && Number.isFinite(Number(pg.order)) && Number(pg.order) > M;
+            const blockedByGate = useStrictGate && isFuture;
             wikiPages.push({
                 title: pg.title,
                 order: pg.order ?? null,
                 isFuture,
-                body: String(pg.body || '').trim().slice(0, 1200),
+                ...(blockedByGate ? { blocked: true } : {}),
+                body: blockedByGate ? '' : String(pg.body || '').trim().slice(0, 1200),
             });
         }
 
@@ -850,8 +1080,16 @@ export function executeLocalBookTool(toolName, args = {}, {
         }
 
         const lines = [`【人物全本资料：${charName}${aliases.length > 1 ? `（别名：${aliases.join(' / ')}）` : ''}】`];
-        for (const cp of canonProfiles) lines.push(`- 原作人物完整档案（供导演核对性格底色与伏笔）：\n${cp.body.slice(0, 1500)}`);
-        for (const wp of wikiPages) lines.push(`- 角色设定页《${wp.title}》${wp.isFuture ? '（后续阶段设定，暂不提前公开）' : ''}：\n${wp.body}`);
+        for (const cp of canonProfiles) {
+            lines.push(`- ${useStrictGate ? `原作人物当前已知档案（${orderLabel} <= ${M}，已剥离未来经历）` : '原作人物完整档案（供导演核对性格底色与伏笔）'}：\n${cp.body.slice(0, 1500)}`);
+        }
+        for (const wp of wikiPages) {
+            lines.push(
+                wp.blocked
+                    ? `- 角色设定页《${wp.title}》（后续阶段设定，严格防剧透模式已隐藏正文）`
+                    : `- 角色设定页《${wp.title}》${wp.isFuture ? '（后续阶段设定，暂不提前公开）' : ''}：\n${wp.body}`,
+            );
+        }
         if (unlockedAppearances.length) {
             lines.push(`- 当前及过往已发生章节出场记录（共 ${unlockedAppearances.length} 幕）：`);
             for (const ap of unlockedAppearances.slice(0, 8)) {
@@ -859,7 +1097,7 @@ export function executeLocalBookTool(toolName, args = {}, {
             }
         }
         if (futureAppearances.length) {
-            lines.push(`- 后续原著章节出场记录（共 ${futureAppearances.length} 幕，可用 lore_read_scene 查阅原文核对伏笔）：`);
+            lines.push(`- 后续原著章节出场记录（共 ${futureAppearances.length} 幕，仅限幕后导演核对伏笔与后续戏份）：`);
             for (const ap of futureAppearances.slice(0, 8)) {
                 lines.push(`  · [${ap.node_id}] ${ap.timelineTag} ${ap.arc_title} · ${ap.title}${ap.summary ? `：${ap.summary}` : ''}`);
             }
@@ -871,6 +1109,7 @@ export function executeLocalBookTool(toolName, args = {}, {
         return {
             ok: true,
             tool: 'lore_get_character',
+            strictSpoilerGate: useStrictGate,
             name: charName,
             aliases,
             unlockedAppearances: unlockedAppearances.slice(0, 16),
@@ -884,7 +1123,7 @@ export function executeLocalBookTool(toolName, args = {}, {
 
     return {
         ok: false,
-        error: `未知的书库查询工具「${toolName}」，可用工具：lore_get_overview、lore_get_arc_scenes、lore_grep、lore_read_scene、lore_get_character。`,
+        error: `未知的书库查询工具「${toolName}」，可用工具：lore_get_overview、lore_get_window、lore_get_arc_scenes、lore_grep、lore_read_scene、lore_get_character。`,
     };
 }
 
