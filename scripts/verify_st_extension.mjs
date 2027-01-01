@@ -3308,6 +3308,35 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
       // Defensive clone check
       fromMeta.divergenceNotes.push('MUTATED');
       assert.deepStrictEqual(globalThis.LoreCodexAPI.getSyncedDirectorPlan().divergenceNotes, ['比企谷提前答应帮忙准备茶点']);
+      // Real red-fork schema: random_event_director_v1 + wrapped lorecodexEpisode.event
+      lc.context.chatMetadata = {
+        random_event_director_v1: {
+          ...metaRaw,
+          pendingEvent: null,
+          lorecodexEpisode: {
+            id: 'ep_v1',
+            turns: 1,
+            duration: 2,
+            event: {
+              id: 'ev_v1',
+              title: '旧船坞灯火',
+              summary: '夜雾中栈桥亮起一盏马灯。',
+              core: '确认来人身份',
+              development: '马灯熄灭又亮起三下',
+              closing: '暂告一段落',
+              nodeId: 0,
+              arcId: 'arc_2',
+            },
+          },
+        },
+      };
+      const fromMetaV1 = globalThis.LoreCodexAPI.getSyncedDirectorPlan();
+      assert(fromMetaV1 && fromMetaV1.source === 'metadata');
+      assert.strictEqual(fromMetaV1.activeEvent?.title, '旧船坞灯火');
+      assert.strictEqual(fromMetaV1.activeEvent?.stage, 'closing');
+      assert.strictEqual(fromMetaV1.activeEvent?.guidance, '暂告一段落');
+      assert.strictEqual(fromMetaV1.activeEvent?.isInterlude, true);
+      lc.context.chatMetadata = { random_event_director: metaRaw };
 
       // 3. Bridge precedence, error fallback, and explicit null respect
       const bridgePlan = {

@@ -1551,13 +1551,30 @@ function findChuyueBridge() {
 }
 
 function readChuyuePlanFromMetadata(ctx) {
-    const raw = ctx?.chatMetadata?.random_event_director || ctx?.chat_metadata?.random_event_director;
+    const meta = ctx?.chatMetadata || ctx?.chat_metadata;
+    const raw = meta?.random_event_director_v1 || meta?.random_event_director;
     if (!raw || typeof raw !== 'object' || !raw.enabled || !raw.lorecodexMode) return null;
     const st = raw.lorecodexState && typeof raw.lorecodexState === 'object' ? raw.lorecodexState : {};
     const nodeEntries = st.nodeStates && typeof st.nodeStates === 'object' ? Object.values(st.nodeStates) : [];
     const completedArcs = nodeEntries.filter((n) => n?.status === 'done');
     const divergedArcs = nodeEntries.filter((n) => n?.status === 'diverged' || n?.status === 'blocked_broken');
-    const activeEpOrPending = raw.lorecodexEpisode || raw.pendingEvent || null;
+    const ep = raw.lorecodexEpisode && typeof raw.lorecodexEpisode === 'object' ? raw.lorecodexEpisode : null;
+    const pending = !ep && raw.pendingEvent && typeof raw.pendingEvent === 'object' ? raw.pendingEvent : null;
+    let activeEpOrPending = null;
+    if (ep) {
+        const inner = ep.event && typeof ep.event === 'object' ? ep.event : ep;
+        const turns = Math.max(0, Number(ep.turns) || 0);
+        const duration = Math.max(1, Number(ep.duration ?? inner.duration) || 1);
+        activeEpOrPending = {
+            ...inner,
+            id: ep.id || inner.id || '',
+            turns,
+            duration,
+            due: turns + 1 >= duration,
+        };
+    } else if (pending) {
+        activeEpOrPending = pending.event && typeof pending.event === 'object' ? pending.event : pending;
+    }
     return normalizeChuyuePlan({
         active: true,
         chatId: ctx?.chatId || '',
