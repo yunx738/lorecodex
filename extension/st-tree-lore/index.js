@@ -1,5 +1,5 @@
 import { wikiStorageKey, canonStorageKey, canonPage, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles } from './engine/role_wiki.js';
-import { createStoryOracleBridge, executeLocalBookTool, formatTimelineTag, normalizeLookaheadSteps } from './oracle_bridge.js';
+import { createStoryOracleBridge, executeLocalBookTool, formatTimelineTag, normalizeLookaheadSteps, readChuyueDirectorPlan } from './oracle_bridge.js';
 import { createResultProcessorRegistry, deepFreeze, installGlobalApi, normalizeProcessorSettings, projectTurnSnapshot, runResultProcessors } from './engine/result_processors.js';
 import { applyWorldbookSelection, isLoreSenseSelectableEntry, updateWorldbookSelection } from './engine/loresense/worldbook_scope.js';
 
@@ -1431,18 +1431,75 @@ function recordExternalLibrarianRun(cfg, {
     return summary;
 }
 
+function getChuyueAnchorOrder(plan) {
+    if (!plan) return null;
+    return plan.subMode === 'sandbox'
+        ? (plan.baselineOrder || plan.cursorOrder || null)
+        : (plan.cursorOrder || plan.baselineOrder || null);
+}
+
+function buildChuyueEventFallbackQuery(plan) {
+    const ev = plan?.activeEvent;
+    if (!ev) return '';
+    const parts = [];
+    if (ev.title) parts.push(ev.title);
+    const detail = ev.summary || ev.guidance || ev.core || '';
+    if (detail && detail !== ev.title) parts.push(detail);
+    return parts.join('：').replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+
+function buildChuyueDirectorNote(plan) {
+    if (!plan) return '';
+    const lines = [];
+    const modeLabel = plan.subModeLabel || '半还原';
+    const anchorOrder = getChuyueAnchorOrder(plan);
+    const anchorText = plan.subMode === 'sandbox' && plan.baselineOrder
+        ? `起跑线第 ${plan.baselineOrder} 章`
+        : (anchorOrder ? `第 ${anchorOrder} 章` : '');
+    lines.push(`当前参考进度：${anchorText ? `${anchorText}（${modeLabel}）` : modeLabel}`);
+    const branchParts = [];
+    if (Array.isArray(plan.divergenceNotes) && plan.divergenceNotes.length) {
+        branchParts.push(...plan.divergenceNotes.slice(-3));
+    }
+    if (Array.isArray(plan.divergedArcs) && plan.divergedArcs.length) {
+        for (const a of plan.divergedArcs.slice(-3)) {
+            const label = [a.title || a.arcId, a.reason].filter(Boolean).join('：');
+            if (label && !branchParts.includes(label)) branchParts.push(label);
+        }
+    }
+    if (branchParts.length) {
+        lines.push(`本局已发生分支：${branchParts.join('；').slice(0, 200)}（冲突处以当前聊天正文与事件走向为准，原著资料供还原人物神态、关系底色与设定细节）`);
+    }
+    return lines.join('\n');
+}
+
+function buildChuyuePlanStatusHtml(plan) {
+    if (!plan) return '';
+    const modeLabel = plan.subModeLabel || '半还原';
+    const anchorOrder = getChuyueAnchorOrder(plan);
+    const parts = ['初月·典籍协同', modeLabel];
+    if (anchorOrder) parts.push(`参考锚点第 ${anchorOrder} 章`);
+    const evTitle = String(plan.activeEvent?.title || '').trim();
+    if (evTitle) parts.push(`《${evTitle}》`);
+    return `<div class="lorecodex-chuyue-sync lorecodex-muted" style="font-size:0.84em;line-height:1.45;padding:4px 8px;margin-bottom:6px;border-radius:6px;background:rgba(128,128,160,0.10);border:1px solid var(--lc-hairline, rgba(128,128,160,0.2));">${escHtml(parts.join(' · '))}</div>`;
+}
+
 function renderLastPreview(cfg) {
     renderReuse(cfg);
     $('#lorecodex_wiki_open').text(lastInjectionSnapshot?.wikiDraft ? '审阅改稿' : '打开 Wiki');
     $('#lorecodex_canon_open').text(lastInjectionSnapshot?.canonDraft ? '审阅档案' : '打开图鉴');
     const box = $('#lorecodex_last_preview');
     if (!box.length) return;
+    let chuyueHtml = '';
+    try {
+        chuyueHtml = buildChuyuePlanStatusHtml(readChuyueDirectorPlan(getContext()));
+    } catch (_) { chuyueHtml = ''; }
     if (!lastInjectionSnapshot && !lastExternalLibrarianRun) {
-        box.html('<div class="lorecodex-last-empty">尚未触发检索 · 发送对话后将在此显示命中状态</div>');
+        box.html(chuyueHtml || '<div class="lorecodex-last-empty">尚未触发检索 · 发送对话后将在此显示命中状态</div>');
         return;
     }
     if (!lastInjectionSnapshot) {
-        box.html(buildExternalLibrarianPreviewHtml(lastExternalLibrarianRun, { hasMainSnapshot: false }));
+        box.html(`${chuyueHtml}${buildExternalLibrarianPreviewHtml(lastExternalLibrarianRun, { hasMainSnapshot: false })}`);
         return;
     }
     const snap = lastInjectionSnapshot;
@@ -1492,7 +1549,7 @@ function renderLastPreview(cfg) {
         </div>
     `).join('');
 
-    box.html(`
+    box.html(`${chuyueHtml}
         <details class="lorecodex-last-details">
             <summary class="lorecodex-last-summary">
                 <span class="lorecodex-row" style="gap:5px;flex-wrap:wrap;min-width:0;">
@@ -2019,7 +2076,12 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
     const taggedRetrieved = (data.skip ? [] : scenes.filter(s => !extra.some(e => e.node_id === s.node_id)))
         .map((s) => ({ ...s, _lcSource: 'retrieved' }));
     const mergedScenes = [...taggedCarry, ...taggedRetrieved];
-    const dataForAssemble = { ...(data.skip ? { max_order: data.max_order } : data), scenes: mergedScenes };
+    const chuyueDirectorNote = buildChuyueDirectorNote(readChuyueDirectorPlan(ctx));
+    const dataForAssemble = {
+        ...(data.skip ? { max_order: data.max_order } : data),
+        scenes: mergedScenes,
+        ...(chuyueDirectorNote ? { director_note: chuyueDirectorNote } : {}),
+    };
     const assembled = assembleUnifiedPrompt({
         framing,
         data: dataForAssemble,
@@ -2133,13 +2195,26 @@ function decisionMemoryActive() {
  * 只用字面内容构造检索输入：最后一条用户消息（清理后）。
  * @returns {{ query: string, onDemand: string, sessionRecall: string[], externalRecall: boolean }}
  */
-function buildRetrievalInput(chat, stripTags = '') {
+function buildRetrievalInput(chat, stripTags = '', chuyuePlan = null) {
     const lastUserMsg = filterEffectiveMessages(chat).filter(m => m && m.is_user && !m.is_system && m.mes).slice(-1)[0];
     const rawQ = lastUserMsg ? cleanMessage(lastUserMsg.mes, stripTags) : '';
-    const query = rawQ.length <= 3500 ? rawQ : (rawQ.slice(0, 1200) + '\n…\n' + rawQ.slice(-2300));
-    const onDemand = query && USER_QUOTE_RE.test(query) ? query : '';
+    const baseQuery = rawQ.length <= 3500 ? rawQ : (rawQ.slice(0, 1200) + '\n…\n' + rawQ.slice(-2300));
+    const eventHint = buildChuyueEventFallbackQuery(chuyuePlan);
+    const strippedLen = baseQuery.replace(/[\s，。！？,.!?~…—\-]+/g, '').length;
+    const usedChuyueFallback = Boolean(eventHint && (!baseQuery || strippedLen <= 16));
+    const query = usedChuyueFallback
+        ? (baseQuery ? `${baseQuery}\n【当轮事件参考】${eventHint}` : eventHint)
+        : baseQuery;
+    const onDemand = baseQuery && USER_QUOTE_RE.test(baseQuery) ? baseQuery : '';
     const sessionRecall = lastUserMsg ? extractSessionRecall(lastUserMsg.mes) : [];
-    return { query, onDemand, sessionRecall, externalRecall: decisionMemoryActive() || /# 记忆召回|<recall\b/i.test(lastUserMsg?.mes || '') };
+    return {
+        query,
+        rawQuery: baseQuery,
+        chuyueEventFallback: usedChuyueFallback,
+        onDemand,
+        sessionRecall,
+        externalRecall: decisionMemoryActive() || /# 记忆召回|<recall\b/i.test(lastUserMsg?.mes || ''),
+    };
 }
 
 async function loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall) {
@@ -2261,7 +2336,7 @@ async function runLoreRetrieval(chat, signal, {
         const msgs = preloaded?.msgs || (forPrePlot
             ? (Array.isArray(chat) ? chat : [])
             : (Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : [])));
-        const { query, onDemand, sessionRecall, externalRecall } = preloaded?.input || buildRetrievalInput(msgs, cfg.stripTags);
+        const { query, onDemand, sessionRecall, externalRecall } = preloaded?.input || buildRetrievalInput(msgs, cfg.stripTags, readChuyueDirectorPlan(ctx));
         if (!query) {
             if (!forPrePlot && !lastRetrievalCache?.forceFresh && !lastRetrievalCache?.reuseMode && lastRetrievalCache?.pendingPlotReuse && cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
                 lastRetrievalCache.pendingPlotReuse = false;
@@ -2981,10 +3056,11 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
     const rewrite = !forPrePlot && autoRewriteAction(ctx, msgs, chat, type);
     if (rewrite === 'keep') return;
     const cfg = getSettings();
+    const chuyuePlan = readChuyueDirectorPlan(ctx);
     if (rewrite === 'replay') {
         if (!cfg.enabled || !cachedTurnMatches(lastRetrievalCache, cfg, ctx)) return;
         // Exclude the draft or temporary feedback even when only the prompt copy carries the marker.
-        if (lastRetrievalCache.cleanQuery !== buildRetrievalInput(msgs.slice(0, -1), cfg.stripTags).query) return;
+        if (lastRetrievalCache.cleanQuery !== buildRetrievalInput(msgs.slice(0, -1), cfg.stripTags, chuyuePlan).query) return;
     }
 
     const timer = startTurnTimer();
@@ -3054,7 +3130,7 @@ async function runUnifiedTurnPipeline(chat, { type = 'normal', externalSignal = 
 
         const floorMeta = resolveTurnFloorMeta(ctx, msgs, generationType);
         const scope = retrievalScope(cfg, ctx);
-        const input = buildRetrievalInput(msgs, cfg.stripTags);
+        const input = buildRetrievalInput(msgs, cfg.stripTags, chuyuePlan);
         const carry = !forPrePlot && carryScope === carryKey(cfg) ? [...carriedNodes.keys()] : [];
         if (!forPrePlot && !carry.length && !lastRetrievalCache?.forceFresh && !lastRetrievalCache?.reuseMode && lastRetrievalCache?.pendingPlotReuse && cachedTurnMatches(lastRetrievalCache, cfg, ctx)) {
             if (!input.query || (lastRetrievalCache.cleanQuery && input.query === lastRetrievalCache.cleanQuery)) {
@@ -3177,13 +3253,39 @@ function collectActivePlotGuidanceString(ctx) {
         parts.push(activeGuide.compactRetrievalHint);
     }
     try {
+        const chuyuePlan = readChuyueDirectorPlan(ctx);
+        if (chuyuePlan) {
+            const anchorOrder = getChuyueAnchorOrder(chuyuePlan);
+            const modeText = chuyuePlan.subModeLabel || '半还原';
+            const anchorText = chuyuePlan.subMode === 'sandbox' && chuyuePlan.baselineOrder
+                ? `起跑线第 ${chuyuePlan.baselineOrder} 章`
+                : (anchorOrder ? `参考进度第 ${anchorOrder} 章` : '');
+            const chunks = [`【初月·典籍协同】${modeText}${anchorText ? ` · ${anchorText}` : ''}`];
+            const ev = chuyuePlan.activeEvent;
+            if (ev && (ev.title || ev.guidance || ev.summary)) {
+                const stageMap = { opening: '刚开幕', ongoing: '推进中', closing: '收束中' };
+                const evMeta = [
+                    ev.order ? `原著第 ${ev.order} 章` : '',
+                    ev.arcId ? `[${ev.arcId}]` : '',
+                    stageMap[ev.stage] || '',
+                ].filter(Boolean).join(' ');
+                const evBody = String(ev.guidance || ev.summary || ev.core || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+                chunks.push(`当轮事件：${ev.title ? `《${ev.title}》` : '当前事件'}${evMeta ? `（${evMeta}）` : ''}${evBody ? ` — ${evBody}` : ''}`);
+            }
+            if (Array.isArray(chuyuePlan.divergenceNotes) && chuyuePlan.divergenceNotes.length) {
+                chunks.push(`近期分支：${chuyuePlan.divergenceNotes.slice(-3).join('；').slice(0, 140)}`);
+            }
+            parts.push(chunks.join('\n'));
+        }
+    } catch (_) {}
+    try {
         const soGuidance = globalThis.StoryOracleAPI?.guidance?.getActive?.()?.directive
             || ctx?.extensionPrompts?.story_oracle_plan?.value
             || '';
         const cleaned = String(soGuidance || '').replace(/\s+/g, ' ').trim();
         if (cleaned) parts.push(`【单轮导演微调】${cleaned.slice(0, 240)}`);
     } catch (_) {}
-    return parts.join('\n').slice(0, 800);
+    return parts.join('\n').slice(0, 900);
 }
 
 function buildUnlockedEvidenceDigest(data) {
@@ -4394,12 +4496,32 @@ const oracleBridge = createStoryOracleBridge({
     isCanonActive: () => getLoreModesForApi().enableCanonLookup,
 });
 
+const chuyuePlanListenerTargets = new WeakSet();
+function refreshChuyuePlanPreview() {
+    try {
+        if (typeof $ === 'function') renderLastPreview(getSettings());
+    } catch (_) { /* ignore in non-DOM environments */ }
+}
+function attachChuyuePlanListener() {
+    try {
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+        if (chuyuePlanListenerTargets.has(window)) return;
+        chuyuePlanListenerTargets.add(window);
+        window.addEventListener('chuyue:lorecodex-plan-changed', () => {
+            refreshChuyuePlanPreview();
+        });
+    } catch (_) { /* ignore in non-DOM environments */ }
+}
+attachChuyuePlanListener();
+
 oracleBridge.registerContextProvider();
 if (eventSource && typeof eventSource.on === 'function' && event_types?.CHAT_CHANGED) {
     eventSource.on(event_types.CHAT_CHANGED, () => {
         lastOrchestrationSnapshot = null;
         librarianResultCache.clear();
         oracleBridge.onChatChanged();
+        attachChuyuePlanListener();
+        refreshChuyuePlanPreview();
     });
 }
 
@@ -4473,6 +4595,7 @@ const loreCodexApi = {
     getCorpusMeta: (opts) => getCorpusMetaForApi(opts),
     askLibrarian: (opts) => askLibrarianForApi(opts),
     getLastExternalLibrarianRun: () => cloneExternalLibrarianSummary(lastExternalLibrarianRun),
+    getSyncedDirectorPlan: (opts = {}) => readChuyueDirectorPlan(opts?.ctx || getContext()),
     getPlanningMetadata: (opts) => getPlanningMetadataForApi(opts),
     executeBookTool: (toolName, args, opts) => executeBookToolForApi(toolName, args, opts),
     getBookOverview: (opts) => executeBookToolForApi('lore_get_overview', {}, opts),
@@ -4778,6 +4901,7 @@ jQuery(async () => {
         return false;
     };
 
+    attachChuyuePlanListener();
     eventSource.on(event_types.CHAT_CHANGED, () => {
         dataVersion++;
         carriedNodes.clear();

@@ -350,8 +350,9 @@ export function buildOracleOrchestrationXml(planCtx, { fateDirectorArc = null } 
     const microSubs = Array.isArray(tg.microSubtractions) && tg.microSubtractions.length
         ? `- 写作细节注意事项：${tg.microSubtractions.join('；')}。`
         : '';
+    const fdLabel = fateDirectorArc?.source === 'chuyue_lorecodex' ? '初月·典籍' : 'Fate & Weave';
     const fdLine = fateDirectorArc && !fateDirectorArc.paused && (fateDirectorArc.arcGravity || fateDirectorArc.beatTitle)
-        ? `- 当前并行剧情方向参考（Fate & Weave）：主线方向「${fateDirectorArc.arcGravity || ''}」${fateDirectorArc.beatTitle ? ` · 当前阶段「${fateDirectorArc.beatTitle}」` : ''}${fateDirectorArc.structuralTask ? `（${fateDirectorArc.structuralTask}）` : ''}，请保持方向协调一致。`
+        ? `- 当前并行剧情方向参考（${fdLabel}）：主线方向「${fateDirectorArc.arcGravity || ''}」${fateDirectorArc.beatTitle ? ` · 当前阶段「${fateDirectorArc.beatTitle}」` : ''}${fateDirectorArc.structuralTask ? `（${fateDirectorArc.structuralTask}）` : ''}，请保持方向协调一致。`
         : '';
 
     const ceilingRule = maxOrd !== null && maxOrd !== undefined
@@ -1350,14 +1351,33 @@ export function createStoryOracleBridge({
     function readFateDirectorActiveArc(ctx = getContext()) {
         const fd = ctx?.chatMetadata?.fate_director || ctx?.chat_metadata?.fate_director;
         const arc = fd?.activeArc;
-        if (!arc || typeof arc !== 'object') return null;
-        const curBeat = Array.isArray(arc.beats) ? arc.beats[arc.stageIndex ?? arc.currentBeatIdx ?? 0] : (arc.currentBeat || null);
+        if (arc && typeof arc === 'object') {
+            const curBeat = Array.isArray(arc.beats) ? arc.beats[arc.stageIndex ?? arc.currentBeatIdx ?? 0] : (arc.currentBeat || null);
+            return {
+                paused: Boolean(arc.paused),
+                arcGravity: String(arc.arcGravity || arc.title || '').trim(),
+                beatTitle: String(curBeat?.title || arc.currentBeatTitle || '').trim(),
+                structuralTask: String(curBeat?.structuralTask || '').trim(),
+                onionLockMode: String(curBeat?.onionLockMode || arc.onionLockMode || '').trim(),
+            };
+        }
+        const chuyuePlan = readChuyueDirectorPlan(ctx);
+        if (!chuyuePlan) return null;
+        const ev = chuyuePlan.activeEvent;
+        const anchor = chuyuePlan.subMode === 'sandbox' && chuyuePlan.baselineOrder
+            ? `起跑线第 ${chuyuePlan.baselineOrder} 章`
+            : (chuyuePlan.cursorOrder ? `第 ${chuyuePlan.cursorOrder} 章` : '');
+        const gravityParts = [
+            `初月·典籍（${chuyuePlan.subModeLabel || '半还原'}${anchor ? ` · ${anchor}` : ''}）`,
+            chuyuePlan.currentArcTitle || '',
+        ].filter(Boolean);
         return {
-            paused: Boolean(arc.paused),
-            arcGravity: String(arc.arcGravity || arc.title || '').trim(),
-            beatTitle: String(curBeat?.title || arc.currentBeatTitle || '').trim(),
-            structuralTask: String(curBeat?.structuralTask || '').trim(),
-            onionLockMode: String(curBeat?.onionLockMode || arc.onionLockMode || '').trim(),
+            paused: false,
+            arcGravity: gravityParts.join(' · '),
+            beatTitle: ev?.title || chuyuePlan.phaseLabel || '',
+            structuralTask: ev?.guidance ? String(ev.guidance).trim().slice(0, 180) : '',
+            onionLockMode: '',
+            source: 'chuyue_lorecodex',
         };
     }
 
@@ -1406,3 +1426,169 @@ export function createStoryOracleBridge({
         onChatChanged,
     };
 }
+
+const CHUYUE_SUBMODE_LABELS = Object.freeze({
+    canon: '还原原作',
+    semi: '半还原',
+    sandbox: '沙盒',
+});
+
+const CHUYUE_PHASE_LABELS = Object.freeze({
+    interlude: '卷间休整',
+    foreshadow: '山雨欲来',
+    window: '原典窗口',
+    aftermath: '余波未平',
+    active: '事件进行中',
+});
+
+function normalizeChuyueOrder(val) {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return Math.floor(n);
+}
+
+function normalizeChuyueEvent(ev) {
+    if (!ev || typeof ev !== 'object') return null;
+    const turnsRaw = Number(ev.turns);
+    const turns = Number.isFinite(turnsRaw) && turnsRaw >= 0 ? Math.floor(turnsRaw) : 0;
+    const durationRaw = Number(ev.duration);
+    const duration = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.floor(durationRaw) : 0;
+    const due = Boolean(ev.due || (duration > 0 && turns >= duration));
+    const title = String(ev.title || '').trim();
+    const summary = String(ev.summary || '').trim();
+    const core = String(ev.core || '').trim();
+    const content = String(ev.content || '').trim();
+    const development = String(ev.development || '').trim();
+    const closing = String(ev.closing || '').trim();
+    const guidance = String(
+        ev.guidance
+        || (due ? (closing || core || summary) : (turns > 0 ? (development || core || summary) : (core || summary || content)))
+    ).trim();
+    if (!title && !summary && !guidance) return null;
+    const stage = String(ev.stage || (turns === 0 ? 'opening' : (due ? 'closing' : 'ongoing'))).trim();
+    const nodeIdNum = Number(ev.nodeId ?? ev.canonRef?.nodeId ?? 0);
+    const arcId = String(ev.arcId || ev.canonRef?.arcId || '').trim();
+    const order = normalizeChuyueOrder(ev.order ?? ev.canonRef?.order);
+    return {
+        id: String(ev.id || '').trim(),
+        title,
+        summary,
+        core,
+        guidance,
+        stage,
+        turns,
+        duration,
+        isInterlude: ev.isInterlude !== undefined ? Boolean(ev.isInterlude) : !(nodeIdNum > 0),
+        arcId,
+        order,
+    };
+}
+
+function normalizeChuyueArcList(list, includeReason = false) {
+    if (!Array.isArray(list)) return [];
+    return list
+        .filter((item) => item && typeof item === 'object')
+        .slice(-8)
+        .map((item) => {
+            const base = {
+                arcId: String(item.arcId || '').trim(),
+                order: normalizeChuyueOrder(item.order),
+                title: String(item.title || '').trim(),
+            };
+            if (includeReason) base.reason = String(item.reason || '').trim();
+            return base;
+        });
+}
+
+function normalizeChuyueNotes(notes) {
+    if (!Array.isArray(notes)) return [];
+    return notes
+        .slice(-6)
+        .map((n) => (typeof n === 'string' ? n.trim() : String(n?.summary || n?.text || '').trim()))
+        .filter(Boolean);
+}
+
+function normalizeChuyuePlan(raw, source = 'bridge') {
+    if (!raw || typeof raw !== 'object' || raw.active === false) return null;
+    const subModeRaw = String(raw.subMode || 'semi').trim();
+    const subMode = CHUYUE_SUBMODE_LABELS[subModeRaw] ? subModeRaw : 'semi';
+    const phase = String(raw.phase || 'interlude').trim() || 'interlude';
+    const baselineOrder = normalizeChuyueOrder(raw.baselineOrder);
+    const cursorOrder = normalizeChuyueOrder(raw.cursorOrder) ?? baselineOrder;
+    return {
+        active: true,
+        source,
+        chatId: String(raw.chatId || ''),
+        owner: String(raw.owner || ''),
+        corpusId: String(raw.corpusId || '').trim(),
+        corpusName: String(raw.corpusName || '').trim(),
+        subMode,
+        subModeLabel: String(raw.subModeLabel || CHUYUE_SUBMODE_LABELS[subMode]).trim(),
+        phase,
+        phaseLabel: String(raw.phaseLabel || CHUYUE_PHASE_LABELS[phase] || phase).trim(),
+        cursorOrder,
+        baselineOrder,
+        orderLabel: String(raw.orderLabel || '章节进度').trim(),
+        currentArcTitle: String(raw.currentArcTitle || '').trim(),
+        activeEvent: normalizeChuyueEvent(raw.activeEvent),
+        divergenceNotes: normalizeChuyueNotes(raw.divergenceNotes),
+        completedArcs: normalizeChuyueArcList(raw.completedArcs, false),
+        divergedArcs: normalizeChuyueArcList(raw.divergedArcs, true),
+    };
+}
+
+function findChuyueBridge() {
+    const candidates = [];
+    try { if (globalThis?.ChuyueLoreCodexBridge) candidates.push(globalThis.ChuyueLoreCodexBridge); } catch (_) {}
+    try { if (typeof window !== 'undefined' && window?.ChuyueLoreCodexBridge) candidates.push(window.ChuyueLoreCodexBridge); } catch (_) {}
+    try {
+        if (typeof window !== 'undefined' && window.parent && window.parent !== window && window.parent?.ChuyueLoreCodexBridge) {
+            candidates.push(window.parent.ChuyueLoreCodexBridge);
+        }
+    } catch (_) {}
+    return candidates.find((b) => typeof b?.getActivePlan === 'function') || null;
+}
+
+function readChuyuePlanFromMetadata(ctx) {
+    const raw = ctx?.chatMetadata?.random_event_director || ctx?.chat_metadata?.random_event_director;
+    if (!raw || typeof raw !== 'object' || !raw.enabled || !raw.lorecodexMode) return null;
+    const st = raw.lorecodexState && typeof raw.lorecodexState === 'object' ? raw.lorecodexState : {};
+    const nodeEntries = st.nodeStates && typeof st.nodeStates === 'object' ? Object.values(st.nodeStates) : [];
+    const completedArcs = nodeEntries.filter((n) => n?.status === 'done');
+    const divergedArcs = nodeEntries.filter((n) => n?.status === 'diverged' || n?.status === 'blocked_broken');
+    const activeEpOrPending = raw.lorecodexEpisode || raw.pendingEvent || null;
+    return normalizeChuyuePlan({
+        active: true,
+        chatId: ctx?.chatId || '',
+        owner: raw.owner || '',
+        corpusId: st.corpusId || '',
+        corpusName: st.corpusName || '',
+        subMode: raw.lorecodexSubMode || 'semi',
+        phase: st.phase || 'interlude',
+        cursorOrder: st.canonCursorOrder,
+        baselineOrder: raw.lorecodexBaselineOrder,
+        orderLabel: st.orderLabel || '章节进度',
+        currentArcTitle: raw.currentArcTitle || st.currentArcTitle || '',
+        activeEvent: activeEpOrPending,
+        divergenceNotes: st.divergenceNotes,
+        completedArcs,
+        divergedArcs,
+    }, 'metadata');
+}
+
+export function readChuyueDirectorPlan(ctx = null) {
+    const bridge = findChuyueBridge();
+    if (bridge) {
+        try {
+            const plan = bridge.getActivePlan(ctx || undefined);
+            if (plan !== undefined) {
+                return plan ? normalizeChuyuePlan(plan, 'bridge') : null;
+            }
+        } catch (_) {
+            // Bridge call failed; fall through to pure chatMetadata read.
+        }
+    }
+    return readChuyuePlanFromMetadata(ctx);
+}
+

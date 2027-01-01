@@ -399,9 +399,12 @@ export function assembleUnifiedPrompt({
         ? `\n【防剧透进度锁定】当前仅解锁至进度序 <= ${data.max_order} 的已知章节，请严守角色当下认知边界。`
         : '';
 
+    const directorNoteText = typeof data.director_note === 'string' ? data.director_note.trim() : '';
+    const directorNoteBlock = directorNoteText ? `\n${directorNoteText}` : '';
+
     const hasCanonEvidence = Boolean(scenes.length || chunks.length || outlines.length || data.guide);
     const canonBlock = hasCanonEvidence
-        ? `${framing.header || ''}\n${framing.priorityRule || ''}${spoilerNote}${guideBlock}${outlineBlock}${profBlock}${sceneBlock}${chunkBlock}${relBlock}`.trim()
+        ? `${framing.header || ''}\n${framing.priorityRule || ''}${spoilerNote}${directorNoteBlock}${guideBlock}${outlineBlock}${profBlock}${sceneBlock}${chunkBlock}${relBlock}`.trim()
         : '';
 
     const sections = [
@@ -411,6 +414,9 @@ export function assembleUnifiedPrompt({
         ...canonProfileBlocks,
         canonBlock,
     ].filter(Boolean);
+    if (!hasCanonEvidence && directorNoteText && sections.length) {
+        sections.unshift(directorNoteText);
+    }
 
     const extraRefItems = [];
     for (const item of Array.isArray(processorSections) ? processorSections : []) {

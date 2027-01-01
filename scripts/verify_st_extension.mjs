@@ -3237,6 +3237,214 @@ async function testStoryOracleAndStyleHorizonIntegration(lc, settings, run) {
     lc.searchResult = prevSr;
   }
 
+  // (j) Bidirectional Chuyue director sync: dual-path reader (Bridge + chatMetadata fallback),
+  //     short-reply & empty-reply wakeup via activeEvent, preserving user maxOrder (no forced truncation),
+  //     natural coordination note (no MUST/SHOULD, no forbidden word), readFateDirectorActiveArc fallback,
+  //     and live panel sync on chuyue:lorecodex-plan-changed / CHAT_CHANGED.
+  {
+    const prevBridge = globalThis.ChuyueLoreCodexBridge;
+    const prevMeta = lc.context.chatMetadata;
+    const prevSrJ = lc.searchResult;
+    const prevBinding = globalThis.LoreCodexAPI.getBindingState();
+    const prevWindow = globalThis.window;
+    const prevDoc = globalThis.document;
+    const prevDollar = globalThis.$;
+    const jBridge = globalThis.__loreCodexTestHooks.getOracleBridge();
+    try {
+      // 1. Absent or disabled -> null
+      delete globalThis.ChuyueLoreCodexBridge;
+      lc.context.chatMetadata = {};
+      assert.strictEqual(globalThis.LoreCodexAPI.getSyncedDirectorPlan(), null);
+
+      lc.context.chatMetadata = {
+        random_event_director: { enabled: true, lorecodexMode: false },
+      };
+      assert.strictEqual(globalThis.LoreCodexAPI.getSyncedDirectorPlan(), null, 'lorecodexMode=false must return null');
+
+      // 2. Pure chatMetadata.random_event_director fallback (no global Bridge)
+      const metaRaw = {
+        enabled: true,
+        lorecodexMode: true,
+        lorecodexSubMode: 'semi',
+        lorecodexBaselineOrder: 1,
+        owner: '雪乃',
+        lorecodexState: {
+          corpusId: 'oregairu-mock',
+          corpusName: '我的青春恋爱喜剧果然有问题',
+          canonCursorOrder: 1,
+          phase: 'window',
+          orderLabel: '卷序',
+          divergenceNotes: [{ id: 'd1', summary: '比企谷提前答应帮忙准备茶点' }],
+          nodeStates: {
+            a1: { arcId: 'arc_1', order: 1, title: '社团开端', status: 'done' },
+            a2: { arcId: 'arc_2', order: 2, title: '委托分岔', status: 'diverged', reason: '改去了旧书店' },
+          },
+        },
+        pendingEvent: {
+          id: 'ep_1',
+          title: '雨夜社团室',
+          summary: '放学后暴雨忽至，两人留在活动室里聊起各自的心事。',
+          core: '围绕暴雨停电展开一段坦诚对话',
+          turns: 0,
+          duration: 3,
+          canonRef: { arcId: 'arc_2', order: 2, nodeId: 12 },
+        },
+      };
+      lc.context.chatMetadata = { random_event_director: metaRaw };
+      const fromMeta = globalThis.LoreCodexAPI.getSyncedDirectorPlan();
+      assert(fromMeta && fromMeta.active === true && fromMeta.source === 'metadata');
+      assert.strictEqual(fromMeta.subMode, 'semi');
+      assert.strictEqual(fromMeta.subModeLabel, '半还原');
+      assert.strictEqual(fromMeta.cursorOrder, 1);
+      assert.strictEqual(fromMeta.baselineOrder, 1);
+      assert.strictEqual(fromMeta.activeEvent?.title, '雨夜社团室');
+      assert.strictEqual(fromMeta.activeEvent?.stage, 'opening');
+      assert.strictEqual(fromMeta.activeEvent?.arcId, 'arc_2');
+      assert.strictEqual(fromMeta.activeEvent?.order, 2);
+      assert.strictEqual(fromMeta.activeEvent?.isInterlude, false);
+      assert.deepStrictEqual(fromMeta.divergenceNotes, ['比企谷提前答应帮忙准备茶点']);
+      assert.strictEqual(fromMeta.completedArcs.length, 1);
+      assert.strictEqual(fromMeta.divergedArcs.length, 1);
+      // Defensive clone check
+      fromMeta.divergenceNotes.push('MUTATED');
+      assert.deepStrictEqual(globalThis.LoreCodexAPI.getSyncedDirectorPlan().divergenceNotes, ['比企谷提前答应帮忙准备茶点']);
+
+      // 3. Bridge precedence, error fallback, and explicit null respect
+      const bridgePlan = {
+        active: true,
+        chatId: lc.context.chatId,
+        subMode: 'semi',
+        subModeLabel: '半还原',
+        phase: 'active',
+        phaseLabel: '原典窗口',
+        cursorOrder: 2,
+        baselineOrder: 1,
+        currentArcTitle: '第一卷：侍奉部',
+        activeEvent: {
+          id: 'ep_bridge',
+          title: '雨夜社团室',
+          summary: '暴雨敲窗，茶香弥漫，雪乃说起姐姐。',
+          guidance: '承接暴雨停电的安静氛围自然聊开',
+          stage: 'opening',
+          turns: 0,
+          duration: 3,
+          arcId: 'arc_2',
+          order: 2,
+        },
+        divergenceNotes: ['提前认识了户塚'],
+        completedArcs: [],
+        divergedArcs: [{ arcId: 'arc_2', order: 2, title: '委托分岔', reason: '改去了旧书店' }],
+      };
+      globalThis.ChuyueLoreCodexBridge = {
+        apiVersion: 1,
+        getActivePlan: () => bridgePlan,
+      };
+      const fromBridge = globalThis.LoreCodexAPI.getSyncedDirectorPlan();
+      assert.strictEqual(fromBridge.source, 'bridge');
+      assert.strictEqual(fromBridge.cursorOrder, 2, 'bridge plan must take precedence over metadata');
+
+      globalThis.ChuyueLoreCodexBridge = { getActivePlan: () => null };
+      assert.strictEqual(globalThis.LoreCodexAPI.getSyncedDirectorPlan(), null, 'explicit bridge null must be respected');
+
+      globalThis.ChuyueLoreCodexBridge = { getActivePlan: () => { throw new Error('boom'); } };
+      assert.strictEqual(globalThis.LoreCodexAPI.getSyncedDirectorPlan().source, 'metadata', 'throwing bridge must fall back to metadata');
+
+      globalThis.ChuyueLoreCodexBridge = { apiVersion: 1, getActivePlan: () => bridgePlan };
+
+      // 4. readFateDirectorActiveArc fallback (lightweight, no onionLockMode: 'full')
+      const fallbackArc = jBridge.readFateDirectorActiveArc(lc.context);
+      assert(fallbackArc && fallbackArc.source === 'chuyue_lorecodex');
+      assert.strictEqual(fallbackArc.onionLockMode, '', 'Chuyue fallback must never impose onionLockMode=full');
+      assert(fallbackArc.arcGravity.includes('半还原') && fallbackArc.arcGravity.includes('第 2 章'));
+      assert.strictEqual(fallbackArc.beatTitle, '雨夜社团室');
+      assert(fallbackArc.structuralTask.includes('暴雨停电'));
+
+      // 5. Pipeline integration: short-reply & empty-reply wakeup, NO maxOrder truncation, natural coordination note
+      globalThis.LoreCodexAPI.setBindingState({ maxOrder: 0 });
+      lc.searchResult = (pl) => ({
+        corpus_id: pl.corpus,
+        engine: 'agent',
+        guide: '社团室的安静氛围与角色底色参考',
+        scenes: [
+          { node_id: 'o_001', arc_title: '第一卷', title: '活动室红茶', order: 1, text: '雪乃泡了一杯红茶。' },
+          { node_id: 'o_003', arc_title: '第三卷', title: '后期伏笔', order: 3, text: '后续章节的深层性格剖析。' },
+        ],
+        outlines: [],
+        took_ms: 8,
+        turns: 1,
+      });
+
+      // Short reply ("好啊，走吧") must wake up activeEvent context & keep maxOrder open
+      lc.payloads.length = 0;
+      lc.prompts.length = 0;
+      await run([...lc.context.chat, userMsg('好啊，走吧')]);
+      assert.strictEqual(lc.payloads.length, 1, 'short reply must trigger tree-search');
+      assert(lc.payloads[0].query.includes('雨夜社团室'), 'short reply query must include activeEvent title');
+      assert(lc.payloads[0].query.includes('暴雨敲窗'), 'short reply query must include activeEvent summary');
+      assert(lc.payloads[0].plotGuidance.includes('初月·典籍协同'), 'plotGuidance must include Chuyue header');
+      assert(lc.payloads[0].plotGuidance.includes('第 2 章'), 'plotGuidance must include cursor anchor');
+      assert(lc.payloads[0].plotGuidance.includes('雨夜社团室'), 'plotGuidance must include event title');
+      assert(lc.payloads[0].plotGuidance.includes('提前认识了户塚'), 'plotGuidance must include divergence note');
+      assert(!lc.payloads[0].maxOrder || lc.payloads[0].maxOrder === 0, 'open maxOrder=0 must NOT be truncated to Chuyue cursorOrder=2');
+      const injectedPrompt = lc.prompts.at(-1)?.text || '';
+      assert(injectedPrompt.includes('后期伏笔'), 'open retrieval must keep later scenes intact');
+      assert(injectedPrompt.includes('当前参考进度：第 2 章（半还原）'), 'injected prompt must include concise progress anchor');
+      assert(injectedPrompt.includes('本局已发生分支：提前认识了户塚'), 'injected prompt must include concise branch note');
+      assert(injectedPrompt.includes('冲突处以当前聊天正文与事件走向为准'), 'branch note must naturally clarify priority');
+      assert(!/\b(?:MUST|SHOULD)\b/.test(injectedPrompt), 'coordination note must not add MUST/SHOULD preaching');
+      assert(!injectedPrompt.includes('账'), 'coordination note must not contain forbidden character');
+
+      // Empty/whitespace reply with activeEvent still wakes up retrieval
+      lc.payloads.length = 0;
+      await run([...lc.context.chat, userMsg('   ')]);
+      assert.strictEqual(lc.payloads.length, 1, 'whitespace reply with activeEvent must still trigger retrieval');
+      assert(lc.payloads[0].query.includes('雨夜社团室'), 'empty reply fallback query must carry activeEvent title');
+
+      // 6. Mock DOM live panel sync on CHAT_CHANGED & chuyue:lorecodex-plan-changed
+      const winListeners = {};
+      const previewState = { html: '' };
+      globalThis.window = {
+        addEventListener(ev, fn) { (winListeners[ev] ||= []).push(fn); },
+        dispatchEvent(ev) { for (const fn of winListeners[ev?.type] || []) fn(ev); },
+      };
+      globalThis.document = { getElementById: () => null };
+      globalThis.$ = (sel) => ({
+        length: sel === '#lorecodex_last_preview' ? 1 : 0,
+        html(val) { if (sel === '#lorecodex_last_preview' && val !== undefined) previewState.html = String(val); return previewState.html; },
+        text() { return this; },
+        val() { return this; },
+        toggle() { return this; },
+        find() { return this; },
+        prop() { return this; },
+        attr() { return this; },
+        on() { return this; },
+      });
+      // CHAT_CHANGED attaches listener to the new mock window and renders current Chuyue sync line
+      for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+      assert(previewState.html.includes('初月·典籍协同 · 半还原 · 参考锚点第 2 章 · 《雨夜社团室》'),
+        `panel preview must show Chuyue sync status, got: ${previewState.html}`);
+      assert(!previewState.html.includes('账'), 'panel status must not contain forbidden character');
+
+      // Updating bridge plan and firing chuyue:lorecodex-plan-changed refreshes panel immediately
+      globalThis.ChuyueLoreCodexBridge = {
+        apiVersion: 1,
+        getActivePlan: () => ({ ...bridgePlan, subMode: 'canon', subModeLabel: '还原原作', cursorOrder: 5, activeEvent: { ...bridgePlan.activeEvent, title: '烟火大会前夜' } }),
+      };
+      globalThis.window.dispatchEvent({ type: 'chuyue:lorecodex-plan-changed' });
+      assert(previewState.html.includes('初月·典籍协同 · 还原原作 · 参考锚点第 5 章 · 《烟火大会前夜》'),
+        `chuyue:lorecodex-plan-changed must refresh panel sync status, got: ${previewState.html}`);
+    } finally {
+      if (prevBridge === undefined) delete globalThis.ChuyueLoreCodexBridge; else globalThis.ChuyueLoreCodexBridge = prevBridge;
+      lc.context.chatMetadata = prevMeta;
+      lc.searchResult = prevSrJ;
+      if (prevBinding) globalThis.LoreCodexAPI.setBindingState({ maxOrder: prevBinding.maxOrder });
+      if (prevWindow === undefined) delete globalThis.window; else globalThis.window = prevWindow;
+      if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+      if (prevDollar === undefined) delete globalThis.$; else globalThis.$ = prevDollar;
+      lc.payloads.length = 0;
+    }
+  }
+
   // Restore lookaheadSteps=2 and verify prepareOraclePlanning works with ZERO LoreCodex LLM configured
   globalThis.LoreCodexAPI.setBindingState({ lookaheadSteps: 2 });
   const planPacket = await globalThis.LoreCodexAPI.prepareOraclePlanning({
